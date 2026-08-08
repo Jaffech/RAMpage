@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/RAMpage.png" alt="RAMpage Logo" width="500">
+</p>
+
 # RAMpage – RAM Stability Tester for Linux & Windows
 
 Aggressiver userspace RAM-Stabilitätstest, inspiriert von der Härte der
