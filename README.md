@@ -1,4 +1,4 @@
-# ramstress – RAM Stability Tester for Linux & Windows
+# RAMpage – RAM Stability Tester for Linux & Windows
 
 Aggressiver userspace RAM-Stabilitätstest, inspiriert von der Härte der
 TestMem5 "DDR5 Ryzen3D"-Konfiguration. Zielt auf y-cruncher-ähnliche
@@ -10,13 +10,13 @@ und Windows (identische Test-Logik, gleiche Ergebnisse).
 
 **Linux:**
 ```bash
-gcc -O2 -march=native -Wall -Wextra -std=c11 -o ramstress ramstress.c -lpthread -lm
+gcc -O2 -march=native -Wall -Wextra -std=c11 -o rampage rampage.c -lpthread -lm
 ```
 
 **Windows (Cross-Compile unter Linux mit MinGW-w64):**
 ```bash
 sudo apt install gcc-mingw-w64-x86-64
-x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o ramstress.exe ramstress.c -lpthread -lm
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o rampage.exe rampage.c -lpthread -lm
 ```
 `-static` bindet `libwinpthread` fest ein — die `.exe` ist damit eigenständig
 lauffähig, ohne dass Nutzer zusätzliche DLLs installieren müssen. Für native
@@ -26,8 +26,8 @@ Befehl.
 ## Verwendung
 
 ```
-sudo ./ramstress [Optionen]          (Linux)
-ramstress.exe [Optionen]             (Windows, als Administrator empfohlen)
+sudo ./rampage [Optionen]          (Linux)
+rampage.exe [Optionen]             (Windows, als Administrator empfohlen)
 
 Optionen:
   -m <%>    % des freien RAMs (Standard: 90)
@@ -43,22 +43,22 @@ Optionen:
 
 **Schnelltest – nur die 12 härtesten Tests (~60 min):**
 ```bash
-sudo ./ramstress -d 300 -T 0,1,2,3,4,5,6,7,8,9,10,11
+sudo ./rampage -d 300 -T 0,1,2,3,4,5,6,7,8,9,10,11
 ```
 
 **Standardtest – alle Tests, 2 Passes (~3,8 h):**
 ```bash
-sudo ./ramstress
+sudo ./rampage
 ```
 
 **Overnight-Burnin (~11,5 h):**
 ```bash
-sudo ./ramstress -p 3 -d 600
+sudo ./rampage -p 3 -d 600
 ```
 
 **Nur FCLK-Tests (~25 min):**
 ```bash
-sudo ./ramstress -d 300 -T 7,8,9,10,11
+sudo ./rampage -d 300 -T 7,8,9,10,11
 ```
 
 ## Tests (Index 0–22, sortiert nach Härtegrad)
@@ -94,7 +94,7 @@ sudo ./ramstress -d 300 -T 7,8,9,10,11
 Das Programm bricht beim **ersten Fehler sofort ab** — kein unkontrolliertes
 Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 - Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem und tatsächlichem Wert
-- `ramstress_errors.log` im aktuellen Verzeichnis (sofort geflusht, überlebt Systemabsturz)
+- `rampage_errors.log` im aktuellen Verzeichnis (sofort geflusht, überlebt Systemabsturz)
 
 Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 

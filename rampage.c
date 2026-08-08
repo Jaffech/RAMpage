@@ -1,10 +1,10 @@
 /*
- * ramstress - Aggressive userspace RAM stability tester for Linux
+ * RAMpage - Aggressive userspace RAM stability tester for Linux & Windows
  *
  * Tests: Walking Bits, Random, Checkerboard, Address XOR, Inversion,
  *        Modulo-X, Row Hammer, Bit-Fade, Stride, RowCross, SeqStorm, TwoLane
  *
- * Build: gcc -O2 -march=native -o ramstress ramstress.c -lpthread -lm
+ * Build: gcc -O2 -march=native -o rampage ramstress.c -lpthread -lm
  */
 
 #define _GNU_SOURCE
@@ -33,7 +33,7 @@
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
  *
- * ramstress war ursprünglich reines Linux (mmap, get_nprocs, sched_setaffinity,
+ * RAMpage war ursprünglich reines Linux (mmap, get_nprocs, sched_setaffinity,
  * cpu_set_t). Für Windows-Support (MinGW-w64, winpthreads liefert die
  * pthread-API selbst) werden hier nur die vier tatsächlich OS-spezifischen
  * Operationen gekapselt: großer anonymer Speicherblock, logische CPU-Anzahl,
@@ -228,7 +228,7 @@ static unsigned        g_errlog_idx = 0;
 static int             g_passes     = DEFAULT_PASSES;
 static int             g_test_secs  = DEFAULT_TEST_SECS;
 static FILE           *g_logfile    = NULL;
-static const char     *g_logpath    = "ramstress_errors.log";
+static const char     *g_logpath    = "rampage_errors.log";
 static volatile uint64_t g_iter_done  = 0;
 static volatile uint64_t g_iter_total = 0;
 
@@ -269,6 +269,51 @@ static uint64_t xorshift64(uint64_t *state)
     return x;
 }
 
+/* Wahrscheinliche Ursache pro Test — Spiegel der README-Tabelle
+ * "Was der Test-Name bei einem Fehler verrät", damit man das nicht mehr
+ * manuell nachschlagen muss. Exakter String-Vergleich (keine Prefix-
+ * Heuristik), da z.B. "Hammer" sonst fälschlich auf "HammerStorm" matchen
+ * würde. Sub-Varianten (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) sind deshalb
+ * explizit mit aufgeführt statt über Prefix abgeleitet. */
+static const struct { const char *name; const char *cause; } DIAGNOSIS[] = {
+    { "DepChain",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal" },
+    { "PtrChase",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal" },
+    { "BitReversal",  "Adressbit-Fehler, Dual-Channel-Interleave-Problem" },
+    { "RMWStorm",     "Write-Combining-Buffer-Fehler, tWR zu eng" },
+    { "HammerStorm",  "IMC-Command-Queue-Ueberlauf, tRRD zu eng" },
+    { "CacheEvict",   "Write-Back-Timing-Problem, tWTR zu eng" },
+    { "WriteStorm",   "tWR / tWTR zu eng, IMC-Write-Queue-Ueberlauf" },
+    { "FabricFld",    "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur" },
+    { "ProdCons",     "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur" },
+    { "FabChain",     "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten" },
+    { "LLCThrash",    "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten" },
+    { "ShareStorm",   "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten" },
+    { "RefreshStr",   "tREFI zu aggressiv, Retention-Problem (temperaturabhaengig)" },
+    { "BusTurn",      "tRDWR / tWRRD zu eng - Bus-Kollision bei Richtungswechsel" },
+    { "RdRdStr",      "tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng" },
+    { "WrWrStr",      "tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng" },
+    { "BankConfl",    "tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last" },
+    { "TLBStress",    "Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff" },
+    { "SeqStorm",     "tRFC zu eng, IMC-Write-Buffer-Ueberlauf" },
+    { "SeqStormInv",  "tRFC zu eng, IMC-Write-Buffer-Ueberlauf" },
+    { "RowCross",     "tRAS / tRC / tRRD_S zu aggressiv" },
+    { "TwoLaneHi",    "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
+    { "TwoLaneLo",    "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
+    { "TwoLaneSwHi",  "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
+    { "TwoLaneSwLo",  "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
+    { "Hammer",       "Refresh-Marginal, tREFI zu aggressiv" },
+    { "Random",       "Allgemeine Datenkorruption, breites Timing-Spektrum" },
+};
+#define NUM_DIAGNOSIS (sizeof(DIAGNOSIS) / sizeof(DIAGNOSIS[0]))
+
+static const char *diagnose_cause(const char *name)
+{
+    for (size_t i = 0; i < NUM_DIAGNOSIS; i++)
+        if (strcmp(name, DIAGNOSIS[i].name) == 0)
+            return DIAGNOSIS[i].cause;
+    return "Unbekannter Test - siehe README fuer Details";
+}
+
 static void log_error(int tid, const char *name, uint64_t off,
                       uint64_t exp, uint64_t got)
 {
@@ -300,24 +345,28 @@ static void log_error(int tid, const char *name, uint64_t off,
         char ts[32];
         strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
 
+        const char *cause = diagnose_cause(name);
+
         fprintf(stderr,
                 "\n\033[1;31m"
                 "[FAIL] First error detected! Stopping all threads.\n"
-                "       Time   : %s\n"
-                "       Test   : %s\n"
-                "       Thread : %d\n"
-                "       Offset : 0x%016" PRIx64 "\n"
-                "       Expect : 0x%016" PRIx64 "\n"
-                "       Got    : 0x%016" PRIx64 "\n"
-                "       Log    : %s\n"
+                "       Time    : %s\n"
+                "       Test    : %s\n"
+                "       Thread  : %d\n"
+                "       Offset  : 0x%016" PRIx64 "\n"
+                "       Expect  : 0x%016" PRIx64 "\n"
+                "       Got     : 0x%016" PRIx64 "\n"
+                "       Vermutung: %s\n"
+                "       Log     : %s\n"
                 "\033[0m",
-                ts, name, tid, off, exp, got, g_logpath);
+                ts, name, tid, off, exp, got, cause, g_logpath);
 
         if (g_logfile) {
             fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
                     "  exp=0x%016" PRIx64 "  got=0x%016" PRIx64
-                    "  time=%s\n",
-                    tid, name, off, exp, got, ts);
+                    "  time=%s\n"
+                    "       Vermutete Ursache: %s\n",
+                    tid, name, off, exp, got, ts, cause);
             fflush(g_logfile);
         }
         g_stop = 1;
@@ -2292,7 +2341,7 @@ int main(int argc, char **argv)
                 g_logpath, strerror(errno));
     } else {
         time_t now = time(NULL);
-        fprintf(g_logfile, "ramstress started: %s", ctime(&now));
+        fprintf(g_logfile, "RAMpage started: %s", ctime(&now));
         fprintf(g_logfile, "%-6s  %-4s  %-12s  %-18s  %-18s  %-18s\n",
                 "STATUS", "T#", "Test", "Offset", "Expected", "Got");
         fflush(g_logfile);
@@ -2321,7 +2370,7 @@ int main(int argc, char **argv)
 
     printf(COL_BOLD COL_CYAN
            "╔══════════════════════════════════════════════════╗\n"
-           "║          ramstress – RAM Stability Tester        ║\n"
+           "║          RAMpage – RAM Stability Tester          ║\n"
            "╚══════════════════════════════════════════════════╝\n"
            COL_RESET);
     printf("  Threads    : %d\n", nthreads);
