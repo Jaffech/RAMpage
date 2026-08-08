@@ -251,64 +251,6 @@ static uint64_t test_random(ThreadCtx *ctx)
     return err;
 }
 
-/* --- 2. Checkerboard ------------------------------------------------------ */
-static uint64_t test_checkerboard(ThreadCtx *ctx)
-{
-    uint64_t *p = (uint64_t *)ctx->buf;
-    size_t    n = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-
-    do {
-        int flip = (int)(iter & 1);
-        uint64_t pats[2] = { 0xAAAAAAAAAAAAAAAAULL, 0x5555555555555555ULL };
-        for (int ph = 0; ph < 2 && !g_stop; ph++) {
-            uint64_t a = pats[(ph+flip)&1], b = pats[(ph+flip+1)&1];
-            for (size_t i = 0; i < n; i++) p[i] = (i&1) ? b : a;
-            flush_buffer(ctx->buf, ctx->size);
-            for (size_t i = 0; i < n && !g_stop; i++) {
-                uint64_t exp = (i&1) ? b : a;
-                if (p[i] != exp) {
-                    log_error(ctx->thread_id, "Checker", i*8, exp, p[i]);
-                    err++;
-                }
-            }
-        }
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-
-    ctx->errors += err;
-    return err;
-}
-
-/* --- 3. Address XOR ------------------------------------------------------- */
-static uint64_t test_address_xor(ThreadCtx *ctx)
-{
-    uint64_t *p = (uint64_t *)ctx->buf;
-    size_t    n = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-
-    do {
-        uint64_t key = 0xDEADBEEFCAFEBABEULL
-                       ^ (iter * 0x517CC1B727220A95ULL)
-                       ^ ((uint64_t)ctx->thread_id * 0xBEEF000000000000ULL);
-        for (size_t i = 0; i < n; i++) p[i] = (i*8) ^ key;
-        flush_buffer(ctx->buf, ctx->size);
-        for (size_t i = 0; i < n && !g_stop; i++) {
-            uint64_t exp = (i*8) ^ key;
-            if (p[i] != exp) {
-                log_error(ctx->thread_id, "AddrXOR", i*8, exp, p[i]);
-                err++;
-            }
-        }
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-
-    ctx->errors += err;
-    return err;
-}
-
 /* --- 4. Inversion --------------------------------------------------------- */
 static uint64_t test_inversion(ThreadCtx *ctx)
 {
@@ -340,45 +282,6 @@ static uint64_t test_inversion(ThreadCtx *ctx)
     return err;
 }
 
-/* --- 5. Modulo-X ---------------------------------------------------------- */
-static uint64_t test_modulo(ThreadCtx *ctx)
-{
-    uint64_t *p = (uint64_t *)ctx->buf;
-    size_t    n = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-
-    do {
-        size_t   off = iter % MODULO_X;
-        uint64_t A   = 0xFFFFFFFFFFFFFFFFULL;
-        uint64_t B   = 0x0000000000000000ULL;
-        for (size_t i = 0; i < n; i++)
-            p[i] = ((i+off) % MODULO_X == 0) ? A : B;
-        flush_buffer(ctx->buf, ctx->size);
-        for (size_t i = 0; i < n && !g_stop; i++) {
-            uint64_t exp = ((i+off) % MODULO_X == 0) ? A : B;
-            if (p[i] != exp) {
-                log_error(ctx->thread_id, "Modulo", i*8, exp, p[i]);
-                err++;
-            }
-        }
-        for (size_t i = 0; i < n; i++)
-            p[i] = ((i+off) % MODULO_X == 0) ? B : A;
-        flush_buffer(ctx->buf, ctx->size);
-        for (size_t i = 0; i < n && !g_stop; i++) {
-            uint64_t exp = ((i+off) % MODULO_X == 0) ? B : A;
-            if (p[i] != exp) {
-                log_error(ctx->thread_id, "ModuloInv", i*8, exp, p[i]);
-                err++;
-            }
-        }
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-
-    ctx->errors += err;
-    return err;
-}
-
 /* --- 6. Row Hammer -------------------------------------------------------- */
 static uint64_t test_rowhammer(ThreadCtx *ctx)
 {
@@ -390,6 +293,9 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
     do {
         size_t start = (iter * 3) % (rows - 2);
         for (size_t r = start; r + 2 < rows && !g_stop; r++) {
+            /* Check deadline between rows — avoids overshooting by minutes */
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) goto hammer_done;
+
             volatile uint64_t *agg1 = (uint64_t *)(ctx->buf + r       * DRAM_ROW);
             volatile uint64_t *vict = (uint64_t *)(ctx->buf + (r+1)   * DRAM_ROW);
             volatile uint64_t *agg2 = (uint64_t *)(ctx->buf + (r+2)   * DRAM_ROW);
@@ -397,7 +303,7 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
 
             for (size_t i = 0; i < words; i++) vict[i] = 0xFFFFFFFFFFFFFFFFULL;
             _mm_mfence();
-            for (int h = 0; h < HAMMER_REPS; h++) {
+            for (int h = 0; h < HAMMER_REPS / 10; h++) {
                 _mm_clflush((void*)agg1);
                 _mm_clflush((void*)agg2);
                 _mm_mfence();
@@ -416,6 +322,7 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+hammer_done:;
 
     ctx->errors += err;
     return err;
@@ -1258,6 +1165,483 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
     return err;
 }
 
+
+/* --- BankConflict ----------------------------------------------------------
+ * Gezielte Zugriffe auf dieselbe DRAM-Bank aus verschiedenen Rows.
+ * Erzwingt maximale tRC/tRAS-Last: jeder Zugriff erfordert Precharge der
+ * alten Row + Activate der neuen Row in derselben Bank.
+ * Stresst tRC, tRAS, tRP unter kontinuierlicher Konflikt-Last.
+ * Bank-Mapping: typisch Bits 13–15 der physischen Adresse → wir nutzen
+ * Vielfache der DRAM-Row-Größe um gezielt in derselben Bank zu landen.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_bankconflict(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    uint64_t  err = 0, iter = 0;
+
+    /* Stride zwischen zwei Rows in derselben Bank: typisch 8 Rows Abstand
+     * (abhängig vom Bank-Interleave). Wir testen mehrere Stride-Größen. */
+    static const size_t bank_strides[] = { 8, 16, 32, 64 }; /* in DRAM_ROW units */
+    const int n_strides = 4;
+
+    size_t rows = ctx->size / DRAM_ROW;
+    if (rows < 64) { ctx->errors += err; return err; }
+
+    do {
+        size_t   stride_rows = bank_strides[iter % n_strides];
+        uint64_t seed = ctx->seed ^ (iter * 0xBA0000CAFE000000ULL);
+        uint64_t key  = seed ^ 0xC0DEBABE00000000ULL;
+
+        /* Phase 1: write alternating rows in same bank */
+        for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
+            uint64_t *rowA = p + r            * (DRAM_ROW / sizeof(uint64_t));
+            uint64_t *rowB = p + (r + stride_rows) * (DRAM_ROW / sizeof(uint64_t));
+            size_t    wpr  = DRAM_ROW / sizeof(uint64_t);
+
+            /* Write rowA */
+            for (size_t i = 0; i < wpr; i++)
+                rowA[i] = (uint64_t)(r * wpr + i) ^ key;
+            _mm_clflush(rowA);
+            _mm_mfence();
+
+            /* Immediately activate rowB (forces precharge+activate of same bank) */
+            for (size_t i = 0; i < wpr; i++)
+                rowB[i] = (uint64_t)((r + stride_rows) * wpr + i) ^ key;
+            _mm_clflush(rowB);
+            _mm_mfence();
+
+            /* Re-activate rowA — this is the bank conflict */
+            volatile uint64_t *va = (volatile uint64_t *)rowA;
+            (void)*va;
+            _mm_mfence();
+        }
+        flush_buffer(ctx->buf, ctx->size);
+
+        /* Phase 2: verify */
+        for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
+            uint64_t *rowA = p + r * (DRAM_ROW / sizeof(uint64_t));
+            uint64_t *rowB = p + (r + stride_rows) * (DRAM_ROW / sizeof(uint64_t));
+            size_t    wpr  = DRAM_ROW / sizeof(uint64_t);
+
+            for (size_t i = 0; i < wpr && !g_stop; i++) {
+                uint64_t expA = (uint64_t)(r * wpr + i) ^ key;
+                if (rowA[i] != expA) {
+                    log_error(ctx->thread_id, "BankConfl",
+                              (uint64_t)((uint8_t*)rowA - ctx->buf) + i*8, expA, rowA[i]);
+                    err++;
+                }
+            }
+            for (size_t i = 0; i < wpr && !g_stop; i++) {
+                uint64_t expB = (uint64_t)((r + stride_rows) * wpr + i) ^ key;
+                if (rowB[i] != expB) {
+                    log_error(ctx->thread_id, "BankConfl",
+                              (uint64_t)((uint8_t*)rowB - ctx->buf) + i*8, expB, rowB[i]);
+                    err++;
+                }
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- TLBStress -------------------------------------------------------------
+ * Stresst den TLB durch Zugriffe auf viele verschiedene 4K-Pages.
+ * Bei großem RAM überschreitet der Buffer die TLB-Kapazität bei weitem
+ * (typisch 1024–4096 Einträge = 4–16 MiB coverage).
+ * Jeder TLB-Miss erzwingt einen Page-Walk, der seinerseits den IMC belastet
+ * (Page-Tables liegen im RAM). Deckt Fehler auf die nur unter kombinierter
+ * Page-Walk + Datenzugriff Last entstehen.
+ * Zugriffsmuster: springt in 4K-Page-Schritten durch den Buffer.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_tlbstress(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    static const size_t PAGE = 4096;
+    size_t page_words  = PAGE / sizeof(uint64_t);
+    size_t n_pages     = ctx->size / PAGE;
+
+    if (n_pages < 2) { ctx->errors += err; return err; }
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0x71B5E3C9A2D40F86ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 36);
+        uint64_t key  = seed ^ 0xABCDEF0000000000ULL;
+
+        /* Phase 1: write every page sequentially — content = (index ^ key).
+         * Simple sequential write so the data is deterministic and verifiable. */
+        for (size_t pg = 0; pg < n_pages && !g_stop; pg++) {
+            uint64_t *page_ptr = p + pg * page_words;
+            for (size_t w = 0; w < page_words; w++)
+                page_ptr[w] = (uint64_t)(pg * page_words + w) ^ key;
+        }
+        flush_buffer(ctx->buf, ctx->size);
+
+        /* Phase 2: verify in LCG-shuffled order — every access is a TLB miss
+         * because we jump between distant pages unpredictably. */
+        uint64_t rng = seed;
+        for (size_t pg = 0; pg < n_pages && !g_stop; pg++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            size_t tgt = (size_t)(rng >> 33) % n_pages;
+            uint64_t *page_ptr = p + tgt * page_words;
+            for (size_t w = 0; w < page_words && !g_stop; w++) {
+                uint64_t exp = (uint64_t)(tgt * page_words + w) ^ key;
+                uint64_t got = *(volatile uint64_t *)(page_ptr + w);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "TLBStress",
+                              (uint64_t)(tgt * page_words + w) * 8, exp, got);
+                    err++;
+                }
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    (void)n;
+    return err;
+}
+
+/* --- WriteStorm ------------------------------------------------------------
+ * Alle Threads schreiben gleichzeitig in verschränkte Cache-Lines.
+ * Maximiert den Write-Queue-Druck des IMC: viele gleichzeitige Dirty-Lines
+ * aus verschiedenen Threads erzwingen Write-Combining und Flush-Entscheidungen
+ * im IMC-Scheduler. Deckt Fehler auf die nur bei maximalem gleichzeitigem
+ * Schreibdruck entstehen — besonders relevant bei DDR5 mit engen tWR/tWTR.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_writestorm(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    /* Interleave granularity: 1 Cache-Line = 8 uint64 words */
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0xD3ADBEEF0C0FFEEULL ^ 0xD3ADBEEF00FFEEULL);
+        uint64_t key  = seed ^ ((uint64_t)ctx->thread_id * 0x1111111111111111ULL);
+
+        /* Phase 1: NT-store every cache line with unique pattern
+         * Non-temporal so all lines hit the write buffer simultaneously */
+        uint64_t s = seed;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t val = xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS);
+            _mm_stream_si64((long long*)(p + i), (long long)val);
+        }
+        _mm_sfence();
+
+        /* Phase 2: immediately read back — IMC must drain write buffer */
+        _mm_mfence();
+        s = seed;
+        for (size_t i = 0; i < n && !g_stop; i++) {
+            uint64_t exp = xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS);
+            uint64_t got = *(volatile uint64_t *)(p + i);
+            if (got != exp) {
+                log_error(ctx->thread_id, "WriteStorm",
+                          (uint64_t)i * 8, exp, got);
+                err++;
+            }
+        }
+
+        /* Phase 3: inverted NT-store pass */
+        if (!g_stop) {
+            s = seed;
+            for (size_t i = 0; i < n; i++) {
+                uint64_t val = ~(xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS));
+                _mm_stream_si64((long long*)(p + i), (long long)val);
+            }
+            _mm_sfence();
+            _mm_mfence();
+
+            s = seed;
+            for (size_t i = 0; i < n && !g_stop; i++) {
+                uint64_t exp = ~(xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS));
+                uint64_t got = *(volatile uint64_t *)(p + i);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "WriteStorm",
+                              (uint64_t)i * 8, exp, got);
+                    err++;
+                }
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
+
+/* --- BusTurnaround ---------------------------------------------------------
+ * Stresst tRDWR und tWRRD: den Switching-Delay zwischen Read- und Write-
+ * Bursts auf demselben Speicherbus.
+ * Der IMC muss beim Wechsel von Reads zu Writes (und zurück) eine
+ * Totzeit einhalten — tRDWR (Read→Write) und tWRRD (Write→Read).
+ * Zu enge Werte führen zu Bus-Kollisionen die sich als Datenfehler zeigen.
+ * Wir erzwingen maximale Bus-Turnarounds durch schnell wechselnde
+ * Read/Write-Sequenzen auf demselben Speicherbereich.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_busturnaround(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    /* Chunk size: small enough to fit in LLC so the bottleneck is the
+     * bus turnaround, not DRAM latency. 1 MiB = 128K uint64 words. */
+    static const size_t CHUNK = 128 * 1024;
+    size_t chunks = n / CHUNK;
+    if (chunks < 2) chunks = 1;
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0xB057A000B057A000ULL);
+        uint64_t key  = seed ^ 0x5A5A5A5A5A5A5A5AULL;
+
+        /* Process buffer in small chunks, alternating W→R→W→R rapidly
+         * to maximize bus direction changes per unit time */
+        for (size_t c = 0; c < chunks && !g_stop; c++) {
+            uint64_t *wp   = p + c * CHUNK;
+            size_t    cn   = (c == chunks - 1) ? (n - c * CHUNK) : CHUNK;
+            uint64_t  cseed = seed ^ (uint64_t)c;
+
+            /* Write burst (tWRRD will be stressed on next read) */
+            uint64_t s = cseed;
+            for (size_t i = 0; i < cn; i++)
+                wp[i] = xorshift64(&s) ^ key;
+            _mm_sfence();
+
+            /* Immediate read burst — forces tWRRD turnaround */
+            s = cseed;
+            for (size_t i = 0; i < cn && !g_stop; i++) {
+                uint64_t exp = xorshift64(&s) ^ key;
+                uint64_t got = *(volatile uint64_t *)(wp + i);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "BusTurn",
+                              (uint64_t)(c * CHUNK + i) * 8, exp, got);
+                    err++;
+                }
+            }
+            _mm_mfence();
+
+            /* Write again with inverted pattern (forces tRDWR turnaround) */
+            s = cseed;
+            for (size_t i = 0; i < cn; i++)
+                wp[i] = ~(xorshift64(&s) ^ key);
+            _mm_sfence();
+
+            /* Read again — another tWRRD */
+            s = cseed;
+            for (size_t i = 0; i < cn && !g_stop; i++) {
+                uint64_t exp = ~(xorshift64(&s) ^ key);
+                uint64_t got = *(volatile uint64_t *)(wp + i);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "BusTurn",
+                              (uint64_t)(c * CHUNK + i) * 8, exp, got);
+                    err++;
+                }
+            }
+            _mm_mfence();
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- RdRdStress ------------------------------------------------------------
+ * Stresst tRDRD_SC (Same Chip), tRDRD_SD (Same DIMM), tRDRD_DD (Diff DIMM).
+ * Diese Timings regeln den Mindestabstand zwischen aufeinanderfolgenden
+ * Read-Kommandos je nach Quelle (Sub-Channel / DIMM).
+ * Zu enge Werte führen zu Bus-Konflikten bei schnellen Read-Sequenzen.
+ * Strategie: mehrere Threads lesen gleichzeitig aus verschiedenen
+ * Speicherbereichen die verschiedene Sub-Channels / DIMMs repräsentieren,
+ * mit minimalen Abständen zwischen den Reads.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_rdrdstress(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    /* Split buffer into 4 regions to simulate SC/SD/DD access patterns.
+     * In practice userspace can't control physical bank/rank mapping, but
+     * rapid interleaved reads across distant regions forces the IMC to
+     * schedule tRDRD delays between them. */
+    size_t region = n / 4;
+    if (region < 1024) { ctx->errors += err; return err; }
+
+    uint64_t *r0 = p;
+    uint64_t *r1 = p + region;
+    uint64_t *r2 = p + region * 2;
+    uint64_t *r3 = p + region * 3;
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0x4D4D4D4D4D4D4D4DULL)
+                                  ^ ((uint64_t)ctx->thread_id << 28);
+        uint64_t key  = seed ^ 0x1234ABCD5678EF01ULL;
+
+        /* Phase 1: write all 4 regions with known patterns */
+        uint64_t s = seed;
+        for (size_t i = 0; i < region; i++) {
+            r0[i] = xorshift64(&s) ^ key;
+            r1[i] = xorshift64(&s) ^ ~key;
+            r2[i] = xorshift64(&s) ^ (key << 1);
+            r3[i] = xorshift64(&s) ^ (key >> 1);
+        }
+        flush_buffer(ctx->buf, ctx->size);
+
+        /* Phase 2: interleaved reads across all 4 regions — one word from
+         * each region per loop iteration → forces rapid cross-region reads
+         * stressing tRDRD_SC/SD/DD scheduling in the IMC */
+        s = seed;
+        for (size_t i = 0; i < region && !g_stop; i++) {
+            uint64_t e0 = xorshift64(&s) ^ key;
+            uint64_t e1 = xorshift64(&s) ^ ~key;
+            uint64_t e2 = xorshift64(&s) ^ (key << 1);
+            uint64_t e3 = xorshift64(&s) ^ (key >> 1);
+
+            uint64_t g0 = *(volatile uint64_t *)(r0 + i);
+            uint64_t g1 = *(volatile uint64_t *)(r1 + i);
+            uint64_t g2 = *(volatile uint64_t *)(r2 + i);
+            uint64_t g3 = *(volatile uint64_t *)(r3 + i);
+
+            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)i*8, e0, g0); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region+i)*8, e1, g1); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*2+i)*8, e2, g2); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*3+i)*8, e3, g3); err++; }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- WrWrStress ------------------------------------------------------------
+ * Stresst tWRWR_SC (Same Chip), tWRWR_SD (Same DIMM), tWRWR_DD (Diff DIMM).
+ * Analog zu RdRdStress, aber für Write-to-Write Scheduling-Delays.
+ * Zu enge tWRWR-Werte führen zu Write-Bus-Kollisionen: zwei Writes landen
+ * gleichzeitig auf dem Bus und überlagern sich — klassisches Symptom sind
+ * Fehler die nur bei parallelen Schreibzugriffen auftreten.
+ * Strategie: rapid interleaved Writes in 4 Regionen, dann Verify.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_wrwrstress(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    size_t region = n / 4;
+    if (region < 1024) { ctx->errors += err; return err; }
+
+    uint64_t *r0 = p;
+    uint64_t *r1 = p + region;
+    uint64_t *r2 = p + region * 2;
+    uint64_t *r3 = p + region * 3;
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0x5757575757575757ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 24);
+        uint64_t key  = seed ^ 0xFEDCBA9876543210ULL;
+
+        /* Phase 1: interleaved writes across all 4 regions — one word per
+         * region per loop step → forces rapid cross-region writes, stressing
+         * tWRWR_SC/SD/DD scheduling. No flush between words so the IMC
+         * must schedule all four writes in rapid succession. */
+        uint64_t s = seed;
+        for (size_t i = 0; i < region && !g_stop; i++) {
+            uint64_t v0 = xorshift64(&s) ^ key;
+            uint64_t v1 = xorshift64(&s) ^ ~key;
+            uint64_t v2 = xorshift64(&s) ^ (key << 1);
+            uint64_t v3 = xorshift64(&s) ^ (key >> 1);
+
+            *(volatile uint64_t *)(r0 + i) = v0;
+            *(volatile uint64_t *)(r1 + i) = v1;
+            *(volatile uint64_t *)(r2 + i) = v2;
+            *(volatile uint64_t *)(r3 + i) = v3;
+        }
+        _mm_sfence();
+        flush_buffer(ctx->buf, ctx->size);
+
+        /* Phase 2: verify all regions */
+        s = seed;
+        for (size_t i = 0; i < region && !g_stop; i++) {
+            uint64_t e0 = xorshift64(&s) ^ key;
+            uint64_t e1 = xorshift64(&s) ^ ~key;
+            uint64_t e2 = xorshift64(&s) ^ (key << 1);
+            uint64_t e3 = xorshift64(&s) ^ (key >> 1);
+
+            uint64_t g0 = *(volatile uint64_t *)(r0 + i);
+            uint64_t g1 = *(volatile uint64_t *)(r1 + i);
+            uint64_t g2 = *(volatile uint64_t *)(r2 + i);
+            uint64_t g3 = *(volatile uint64_t *)(r3 + i);
+
+            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)i*8, e0, g0); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+i)*8, e1, g1); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+i)*8, e2, g2); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+i)*8, e3, g3); err++; }
+        }
+
+        /* Phase 3: inverted interleaved write + verify (different bit patterns) */
+        if (!g_stop) {
+            s = seed;
+            for (size_t i = 0; i < region && !g_stop; i++) {
+                uint64_t v0 = ~(xorshift64(&s) ^ key);
+                uint64_t v1 = ~(xorshift64(&s) ^ ~key);
+                uint64_t v2 = ~(xorshift64(&s) ^ (key << 1));
+                uint64_t v3 = ~(xorshift64(&s) ^ (key >> 1));
+                *(volatile uint64_t *)(r0 + i) = v0;
+                *(volatile uint64_t *)(r1 + i) = v1;
+                *(volatile uint64_t *)(r2 + i) = v2;
+                *(volatile uint64_t *)(r3 + i) = v3;
+            }
+            _mm_sfence();
+            flush_buffer(ctx->buf, ctx->size);
+
+            s = seed;
+            for (size_t i = 0; i < region && !g_stop; i++) {
+                uint64_t e0 = ~(xorshift64(&s) ^ key);
+                uint64_t e1 = ~(xorshift64(&s) ^ ~key);
+                uint64_t e2 = ~(xorshift64(&s) ^ (key << 1));
+                uint64_t e3 = ~(xorshift64(&s) ^ (key >> 1));
+
+                uint64_t g0 = *(volatile uint64_t *)(r0 + i);
+                uint64_t g1 = *(volatile uint64_t *)(r1 + i);
+                uint64_t g2 = *(volatile uint64_t *)(r2 + i);
+                uint64_t g3 = *(volatile uint64_t *)(r3 + i);
+
+                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)i*8, e0, g0); err++; }
+                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+i)*8, e1, g1); err++; }
+                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+i)*8, e2, g2); err++; }
+                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+i)*8, e3, g3); err++; }
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
 /* =========================================================================
  * Test table
  * ========================================================================= */
@@ -1275,18 +1659,21 @@ static const struct {
     { "RMWStorm",   "Read-modify-write storm (cache coherency / write-combine)",  test_rmwstorm     },
     { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm  },
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict   },
+    { "WriteStorm", "NT-store write-queue flood (tWR/tWTR stress)",               test_writestorm   },
     /* --- Mid: temperature-sensitive, refresh margin --- */
     { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress},
-    /* --- Classic pattern tests --- */
+    /* --- IMC scheduling / bus timing stress --- */
+    { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround},
+    { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress   },
+    { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress   },
+    { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict },
+    { "TLBStress",  "TLB thrash + page-walk IMC load (4K page stride)",           test_tlbstress    },
     { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm     },
     { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross     },
     { "TwoLane",    "Dual-buffer interleave (DDR5 sub-channel IMC)",              test_twolane      },
     { "Stride",     "Variable stride R/W (IMC prefetcher, tRCD/tRP)",             test_stride       },
-    { "Invert",     "Write → invert in-place → verify",                           test_inversion    },
-    { "Modulo",     "Modulo-20 stride (rotating offset, column coupling)",        test_modulo       },
     { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer    },
-    { "AddrXOR",    "Address-XOR keyed pattern",                                  test_address_xor  },
-    { "Checker",    "Checkerboard 0xAA/0x55 (alternating)",                      test_checkerboard },
+    { "Invert",     "Write → invert in-place → verify",                           test_inversion    },
     { "Random",     "Pseudo-random data (new seed each iter)",                    test_random       },
     /* --- Lightest --- */
     { "WalkBit",    "Walking 0/1 through all bits",                               test_walking_bit  },
