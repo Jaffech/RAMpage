@@ -123,38 +123,42 @@ Samples. Für Vergleiche zwischen Testläufen oder Systemen ist dieser
 
 Das Programm bricht beim **ersten Fehler sofort ab** — kein unkontrolliertes
 Weiterschreiben bei instabilem RAM. Bei einem Fehler:
-- Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem und tatsächlichem Wert
+- Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem und tatsächlichem Wert, vermuteter Ursache und einem in 4 Unterkategorien (Timings/Voltages/Misc/Resistance) aufgeschlüsselten Lösungsvorschlag
 - `rampage_errors.log` im aktuellen Verzeichnis (sofort geflusht, überlebt Systemabsturz)
 
 Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 
 ## Was der Test-Name bei einem Fehler verrät
 
-| #  | Test                     | Wahrscheinliche Ursache | Mögliche Lösung |
-|----|--------------------------|--------------------------|------------------|
-| 0  | DepChain                 | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 |
-| 1  | PtrChase                 | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 |
-| 2  | BitReversal              | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +1 und tFAW +4 (tFAW hängt von tRRD ab) oder VDDIO_MEM/VDDQ leicht erhöhen |
-| 3  | RMWStorm                 | Write-Combining-Buffer-Fehler, tWR zu eng | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60) |
-| 4  | HammerStorm              | IMC-Command-Queue-Überlauf, tRRD zu eng | tRRD_S / tRRD_L +1 und tFAW +4 |
-| 5  | CacheEvict               | Write-Back-Timing-Problem, tWTR zu eng | tWTR_S / tWTR_L +1 |
-| 6  | WriteStorm               | tWR / tWTR zu eng, IMC-Write-Queue-Überlauf | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60), danach tWTR_S / tWTR_L +1 |
-| 7  | FabricFld                | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhöhen |
-| 8  | ProdCons                 | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhöhen |
-| 9  | FabChain                 | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhöhen |
-| 10 | LLCThrash                | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhöhen |
-| 11 | ShareStorm               | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhöhen |
-| 12 | RefreshStr               | tREFI zu aggressiv, Retention-Problem (temperaturabhängig) | tREFI senken (häufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow) |
-| 13 | BusTurn                  | tRDWR / tWRRD zu eng — Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +1 |
-| 14 | RdRdStr                  | tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng | tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1 |
-| 15 | WrWrStr                  | tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng | tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1 |
-| 16 | BankConfl                | tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last | tRP / tRAS +1 und tRC +1/2 (tRC = tRAS + tRP) |
-| 17 | TLBStress                | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | Primäre Timings lockern (tCL/tRCD/tRP) oder VDD/VDDQ leicht erhöhen |
-| 18 | SeqStorm                 | tRFC zu eng, IMC-Write-Buffer-Überlauf | tRFC +15 (bei 6000 MT/s ca. 5 ns) — bei Hynix-Chips mit 120–160ns Basis meist unproblematisch |
-| 19 | RowCross                 | tRAS / tRC / tRRD_S zu aggressiv | tRAS / tRC / tRRD_S +1, ggf. zusätzlich tFAW +4 |
-| 20 | TwoLane                  | Dual-Channel-Synchronisation, Sub-Channel-Timing | Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhöhen |
-| 21 | Hammer                   | Refresh-Marginal, tREFI zu aggressiv | tREFI senken (häufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow) |
-| 22 | Random                   | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten, oder VDD/VDDQ leicht erhöhen |
+Die "Lösung" ist in 4 Unterkategorien aufgeteilt. `-` bedeutet: für diesen
+Test bisher kein Vorschlag in dieser Kategorie (kein Freitext-Feld leer
+lassen wäre unübersichtlicher als ein klares "nichts hier").
+
+| #  | Test        | Wahrscheinliche Ursache | Timings | Voltages | Misc | Resistance |
+|----|-------------|--------------------------|---------|----------|------|------------|
+| 0  | DepChain    | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 | - | - | - |
+| 1  | PtrChase    | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 | - | - | - |
+| 2  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +1 und tFAW +4 (tFAW hängt von tRRD ab) | VDDIO_MEM/VDDQ leicht erhöhen | - | - |
+| 3  | RMWStorm    | Write-Combining-Buffer-Fehler, tWR zu eng | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60) | - | - | - |
+| 4  | HammerStorm | IMC-Command-Queue-Überlauf, tRRD zu eng | tRRD_S / tRRD_L +1 und tFAW +4 | - | - | - |
+| 5  | CacheEvict  | Write-Back-Timing-Problem, tWTR zu eng | tWTR_S / tWTR_L +1 | - | - | - |
+| 6  | WriteStorm  | tWR / tWTR zu eng, IMC-Write-Queue-Überlauf | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60), danach tWTR_S / tWTR_L +1 | - | - | - |
+| 7  | FabricFld   | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 8  | ProdCons    | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 9  | FabChain    | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 10 | LLCThrash   | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 11 | ShareStorm  | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 12 | RefreshStr  | tREFI zu aggressiv, Retention-Problem (temperaturabhängig) | tREFI senken (häufigerer Refresh = stabiler) | - | RAM-Temperatur senken (Airflow) | - |
+| 13 | BusTurn     | tRDWR / tWRRD zu eng — Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +1 | - | - | - |
+| 14 | RdRdStr     | tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng | tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1 | - | - | - |
+| 15 | WrWrStr     | tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng | tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1 | - | - | - |
+| 16 | BankConfl   | tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last | tRP / tRAS +1 und tRC +1/2 (tRC = tRAS + tRP) | - | - | - |
+| 17 | TLBStress   | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | Primäre Timings lockern (tCL/tRCD/tRP) | VDD/VDDQ leicht erhöhen | - | - |
+| 18 | SeqStorm    | tRFC zu eng, IMC-Write-Buffer-Überlauf | tRFC +15 (bei 6000 MT/s ca. 5 ns) — bei Hynix-Chips mit 120–160ns Basis meist unproblematisch | - | - | - |
+| 19 | RowCross    | tRAS / tRC / tRRD_S zu aggressiv | tRAS / tRC / tRRD_S +1, ggf. zusätzlich tFAW +4 | - | - | - |
+| 20 | TwoLane     | Dual-Channel-Synchronisation, Sub-Channel-Timing | Sub-Channel-Timings angleichen | VDDQ/VDDIO_MEM leicht erhöhen | - | - |
+| 21 | Hammer      | Refresh-Marginal, tREFI zu aggressiv | tREFI senken (häufigerer Refresh = stabiler) | - | RAM-Temperatur senken (Airflow) | - |
+| 22 | Random      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - | - |
 
 
 ## Exit-Codes

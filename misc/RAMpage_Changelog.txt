@@ -446,6 +446,38 @@ RAMpage Changelog (erweitert, technisch)
     Fix bestand im Wiedereinfügen der Zeile. Betraf nur einen internen
     Zwischenstand, nie einen ausgelieferten Build.
 
-3.9: Erweiterung des Error Logs um Timing, Voltage, Resistance, Misc
-3.10: Anpassung des Error Logs mit der richtigen Kategorisierung was bereits bekannt ist
+3.9 — Lösung in 4 Unterkategorien aufgeteilt (Timings/Voltages/Misc/Resistance)
+  - Motivation: ein Community-Mitglied erstellt aktuell eine detaillierte
+    Tabelle mit weiteren Fehlerursachen, aufgeschlüsselt nach Primary/
+    Secondary Timings, Voltages, Drive Strength, Signal Conditioning,
+    Termination, Fabric und Cooling. Die bisherige einzelne
+    "Loesung"-Spalte war dafür zu grob strukturiert, um die Tabelle später
+    sauber einzupflegen.
+  - DIAGNOSIS[]-Struct von {name, cause, fix} auf {name, cause, timings,
+    voltages, misc, resistance} erweitert — als benannter DiagEntry-Typedef
+    statt anonymem Struct, um Inkonsistenzen bei mehrfacher
+    Struct-Definition (Tabelle vs. Lookup-Funktion vs. lokale Variable in
+    log_error()) von vornherein auszuschließen.
+  - Erster Durchlauf bewusst konservativ: bisheriger Text 1:1 unverändert in
+    timings übernommen, voltages/misc/resistance zunächst für alle 23 Tests
+    leer gelassen (Platzhalter, bis die externe Tabelle fertig ist) — keine
+    Vorab-Kategorisierung, um der finalen Tabelle nicht vorzugreifen.
+  - Ausgabe in [FAIL]-Block und Error-Log auf 4 Zeilen umgestellt; leere
+    Felder werden als "-" dargestellt statt einer leeren Zeile.
+
+3.10 — Korrekte Kategorisierung der bereits bekannten Vorschläge
+  - Klarstellung: die "1:1 übernehmen"-Vorgabe aus 3.9 bezog sich nur auf
+    die reinen Timing-Werte, nicht auf ohnehin schon eindeutig zuordenbare
+    Inhalte, die zufällig im selben Freitext standen. FCLK-Empfehlungen
+    gehören inhaltlich in Misc (kein Timing-Parameter), Spannungsempfehlungen
+    (VDD/VDDQ/VDDIO_MEM/VDDCR_SOC) gehören in Voltages.
+  - 14 der 27 DIAGNOSIS-Einträge betroffen (alle mit bis dahin gemischtem
+    Text): BitReversal, die 5 FCLK-Tests (FabricFld/ProdCons/FabChain/
+    LLCThrash/ShareStorm), RefreshStr, TLBStress, die 4 TwoLane-Varianten,
+    Hammer, Random. Reine Timing-Tests (RMWStorm, BusTurn, RdRdStr,
+    WrWrStr, BankConfl, SeqStorm/SeqStormInv, RowCross, DepChain, PtrChase,
+    HammerStorm, CacheEvict, WriteStorm) blieben unverändert, da dort nichts
+    zu trennen war.
+  - resistance bleibt für alle 23 Tests weiterhin leer — bisher kein
+    RTT/ProcODT-Vorschlag im Bestand, wartet auf die externe Tabelle.
 
