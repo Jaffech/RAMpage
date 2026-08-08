@@ -143,9 +143,17 @@ static void log_error(int tid, const char *name, uint64_t off,
     }
 
     if (!g_stop) {
+        /* Timestamp for correlation with external temperature loggers */
+        time_t    now = time(NULL);
+        struct tm tm_info;
+        localtime_r(&now, &tm_info);
+        char ts[32];
+        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
+
         fprintf(stderr,
                 "\n\033[1;31m"
                 "[FAIL] First error detected! Stopping all threads.\n"
+                "       Time   : %s\n"
                 "       Test   : %s\n"
                 "       Thread : %d\n"
                 "       Offset : 0x%016" PRIx64 "\n"
@@ -153,7 +161,15 @@ static void log_error(int tid, const char *name, uint64_t off,
                 "       Got    : 0x%016" PRIx64 "\n"
                 "       Log    : %s\n"
                 "\033[0m",
-                name, tid, off, exp, got, g_logpath);
+                ts, name, tid, off, exp, got, g_logpath);
+
+        if (g_logfile) {
+            fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
+                    "  exp=0x%016" PRIx64 "  got=0x%016" PRIx64
+                    "  time=%s\n",
+                    tid, name, off, exp, got, ts);
+            fflush(g_logfile);
+        }
         g_stop = 1;
     }
 
