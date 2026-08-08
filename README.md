@@ -1,20 +1,33 @@
-# ramstress – RAM Stability Tester for Linux
+# ramstress – RAM Stability Tester for Linux & Windows
 
 Aggressiver userspace RAM-Stabilitätstest, inspiriert von der Härte der
 TestMem5 "DDR5 Ryzen3D"-Konfiguration. Zielt auf y-cruncher-ähnliche
 Testtiefe ab mit abhängigen Zugriffsmustern, FFT-Patterns, IMC-Stress
-und Infinity-Fabric-spezifischen Tests (FCLK).
+und Infinity-Fabric-spezifischen Tests (FCLK). Läuft nativ unter Linux
+und Windows (identische Test-Logik, gleiche Ergebnisse).
 
 ## Build
 
+**Linux:**
 ```bash
-gcc -O2 -march=native -o ramstress ramstress.c -lpthread -lm
+gcc -O2 -march=native -Wall -Wextra -std=c11 -o ramstress ramstress.c -lpthread -lm
 ```
+
+**Windows (Cross-Compile unter Linux mit MinGW-w64):**
+```bash
+sudo apt install gcc-mingw-w64-x86-64
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o ramstress.exe ramstress.c -lpthread -lm
+```
+`-static` bindet `libwinpthread` fest ein — die `.exe` ist damit eigenständig
+lauffähig, ohne dass Nutzer zusätzliche DLLs installieren müssen. Für native
+Builds direkt unter Windows funktioniert auch MSYS2/MinGW-w64 mit demselben
+Befehl.
 
 ## Verwendung
 
 ```
-sudo ./ramstress [Optionen]
+sudo ./ramstress [Optionen]          (Linux)
+ramstress.exe [Optionen]             (Windows, als Administrator empfohlen)
 
 Optionen:
   -m <%>    % des freien RAMs (Standard: 90)
@@ -127,3 +140,9 @@ Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Tempe
   thermische Coverage ist damit gewährleistet (spätere Passes laufen auf warmen DIMMs)
 - RefreshStr (Test 12) ist bewusst in der Mitte platziert — greift bei warmem RAM
   besser als kalt, da Retention-Fehler temperaturabhängig sind
+- **Windows:** administrative Rechte werden nicht zwingend benötigt, aber
+  empfohlen (größerer nutzbarer Testpuffer, ansonsten begrenzt Windows das
+  Working Set des Prozesses stärker). Große Buffer (mehrere GiB) werden über
+  `VirtualAlloc` reserviert und committet — kein Huge-Pages-Support wie unter
+  Linux (`MADV_HUGEPAGE`), da das unter Windows `SeLockMemoryPrivilege`
+  voraussetzen würde. Testtiefe/-verhalten ist ansonsten identisch zu Linux.

@@ -19,10 +19,160 @@
 #include <unistd.h>
 #include <signal.h>
 #include <math.h>
-#include <sched.h>
-#include <sys/mman.h>
-#include <sys/sysinfo.h>
 #include <immintrin.h>
+
+#ifdef _WIN32
+  #define WIN32_LEAN_AND_MEAN
+  #include <windows.h>
+#else
+  #include <sched.h>
+  #include <sys/mman.h>
+  #include <sys/sysinfo.h>
+#endif
+
+/* -------------------------------------------------------------------------
+ * Plattform-Abstraktionsschicht (Linux <-> Windows)
+ *
+ * ramstress war ursprünglich reines Linux (mmap, get_nprocs, sched_setaffinity,
+ * cpu_set_t). Für Windows-Support (MinGW-w64, winpthreads liefert die
+ * pthread-API selbst) werden hier nur die vier tatsächlich OS-spezifischen
+ * Operationen gekapselt: großer anonymer Speicherblock, logische CPU-Anzahl,
+ * Thread-CPU-Affinität, und (nur Windows) ANSI-Escape-Codes im Terminal
+ * aktivieren. Der Rest des Programms (Tests, CLI, Logging) bleibt unverändert
+ * und plattformneutral.
+ * ---------------------------------------------------------------------- */
+
+#ifdef _WIN32
+
+static void *ram_alloc_buffer(size_t size)
+{
+    /* MEM_COMMIT|MEM_RESERVE reserviert und committet direkt; große Buffer
+     * (mehrere GiB) sind das Äquivalent zu mmap(MAP_ANONYMOUS). Large Pages
+     * würden SeLockMemoryPrivilege erfordern (i.d.R. nicht ohne Admin-Setup
+     * vorhanden) — daher hier bewusst normale Pages, funktioniert ohne
+     * Sonderrechte. */
+    void *p = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE,
+                            PAGE_READWRITE);
+    return p; /* NULL bei Fehler, analog zu mmap MAP_FAILED-Handling im Aufrufer */
+}
+
+static void ram_free_buffer(void *p, size_t size)
+{
+    (void)size;
+    if (p) VirtualFree(p, 0, MEM_RELEASE);
+}
+
+static size_t ram_get_free_bytes(void)
+{
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    return (size_t)ms.ullAvailPhys;
+}
+
+static int ram_get_ncpus(void)
+{
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+    return n > 0 ? n : 1;
+}
+
+static void ram_set_thread_affinity(int cpu_id)
+{
+    DWORD_PTR mask = (DWORD_PTR)1 << (cpu_id % (sizeof(DWORD_PTR) * 8));
+    SetThreadAffinityMask(GetCurrentThread(), mask);
+}
+
+static void *ram_aligned_alloc(size_t alignment, size_t size)
+{
+    return _aligned_malloc(size, alignment);
+}
+
+static void ram_aligned_free(void *p)
+{
+    _aligned_free(p);
+}
+
+/* Windows-Konsolen unterstützen ANSI-Escape-Codes erst nach explizitem Opt-in
+ * (Windows 10+). Ohne das erscheinen die Farbcodes als Rohtext.
+ * Zusätzlich: die Ausgabe-Codepage steht standardmäßig NICHT auf UTF-8
+ * (meist 850/1252) -> die UTF-8-kodierten Box-Zeichen (╔═╗ etc.) im
+ * Programm werden dann als Mojibake fehlinterpretiert. CP_UTF8 behebt das. */
+static void ram_enable_ansi_console(void)
+{
+    SetConsoleOutputCP(CP_UTF8);
+
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD mode = 0;
+    if (!GetConsoleMode(h, &mode)) return;
+    SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+static void ram_localtime(const time_t *t, struct tm *out)
+{
+    localtime_s(out, t); /* Windows-CRT-Reihenfolge: Ziel zuerst, dann Zeit */
+}
+
+#else /* Linux / POSIX */
+
+static void *ram_alloc_buffer(size_t size)
+{
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    madvise(p, size, MADV_HUGEPAGE);
+    return p;
+}
+
+static void ram_free_buffer(void *p, size_t size)
+{
+    if (p) munmap(p, size);
+}
+
+static size_t ram_get_free_bytes(void)
+{
+    struct sysinfo si;
+    if (sysinfo(&si) != 0) return 0;
+    return (size_t)si.freeram * (size_t)si.mem_unit;
+}
+
+static int ram_get_ncpus(void)
+{
+    int n = get_nprocs();
+    return n > 0 ? n : 1;
+}
+
+static void ram_set_thread_affinity(int cpu_id)
+{
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(cpu_id, &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
+}
+
+static void *ram_aligned_alloc(size_t alignment, size_t size)
+{
+    return aligned_alloc(alignment, size);
+}
+
+static void ram_aligned_free(void *p)
+{
+    free(p);
+}
+
+static void ram_enable_ansi_console(void)
+{
+    /* Linux-Terminals verstehen ANSI ohnehin nativ, nichts zu tun. */
+}
+
+static void ram_localtime(const time_t *t, struct tm *out)
+{
+    localtime_r(t, out);
+}
+
+#endif
 
 /* -------------------------------------------------------------------------
  * Configuration / Defaults
@@ -146,7 +296,7 @@ static void log_error(int tid, const char *name, uint64_t off,
         /* Timestamp for correlation with external temperature loggers */
         time_t    now = time(NULL);
         struct tm tm_info;
-        localtime_r(&now, &tm_info);
+        ram_localtime(&now, &tm_info);
         char ts[32];
         strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
 
@@ -1684,7 +1834,7 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
     /* Allocate shared slots: 64K slots = 4 MiB (fits in LLC, stresses Fabric) */
     size_t nslots = 64 * 1024;
-    ProdConsSlot *slots = aligned_alloc(CACHE_LINE,
+    ProdConsSlot *slots = ram_aligned_alloc(CACHE_LINE,
                                         nslots * sizeof(ProdConsSlot));
     if (!slots) { ctx->errors += err; return err; }
     memset(slots, 0, nslots * sizeof(ProdConsSlot));
@@ -1694,14 +1844,14 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     g_pc_running = 1;
 
     /* Use half logical CPUs as producers, half as consumers */
-    int ncpus    = get_nprocs();
+    int ncpus    = ram_get_ncpus();
     int npc      = (ncpus < 2) ? 2 : ncpus;
     int nproducers = npc / 2;
     int nconsumers = npc - nproducers;
 
     PCThreadArg *args = calloc(npc, sizeof(PCThreadArg));
     pthread_t   *tids = calloc(npc, sizeof(pthread_t));
-    if (!args || !tids) { free(slots); free(args); free(tids); return err; }
+    if (!args || !tids) { ram_aligned_free(slots); free(args); free(tids); return err; }
 
     for (int i = 0; i < npc; i++) {
         args[i].is_producer = (i < nproducers) ? 1 : 0;
@@ -1732,7 +1882,7 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
     __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
 
-    free(slots);
+    ram_aligned_free(slots);
     free(args);
     free(tids);
     g_pc_slots  = NULL;
@@ -2047,10 +2197,7 @@ static void *thread_worker(void *arg)
     ThreadCtx *ctx = w->ctx;
 
     if (ctx->cpu_id >= 0) {
-        cpu_set_t cs;
-        CPU_ZERO(&cs);
-        CPU_SET(ctx->cpu_id, &cs);
-        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
+        ram_set_thread_affinity(ctx->cpu_id);
     }
 
     TESTS[w->test_idx].fn(ctx);
@@ -2096,6 +2243,8 @@ static void usage(const char *prog)
 
 int main(int argc, char **argv)
 {
+    ram_enable_ansi_console();
+
     int mem_pct   = DEFAULT_MEM_PERCENT;
     int nthreads  = DEFAULT_THREADS;
     int passes    = DEFAULT_PASSES;
@@ -2150,13 +2299,15 @@ int main(int argc, char **argv)
     }
 
     if (nthreads <= 0) {
-        nthreads = get_nprocs();
+        nthreads = ram_get_ncpus();
         if (nthreads <= 0) nthreads = 1;
     }
 
-    struct sysinfo si;
-    sysinfo(&si);
-    size_t avail   = si.freeram * si.mem_unit;
+    size_t avail   = ram_get_free_bytes();
+    if (avail == 0) {
+        fprintf(stderr, COL_RED "Error: could not determine free RAM.\n" COL_RESET);
+        return 1;
+    }
     size_t bufsize = (size_t)((double)avail * mem_pct / 100.0);
     bufsize &= ~((size_t)(2 * 1024 * 1024 - 1));
     if (bufsize < 64 * 1024 * 1024) {
@@ -2184,12 +2335,8 @@ int main(int argc, char **argv)
         if (test_mask[i]) printf("%s ", TESTS[i].name);
     printf("\n\n");
 
-    uint8_t *buf = mmap(NULL, bufsize,
-                        PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE,
-                        -1, 0);
-    if (buf == MAP_FAILED) { perror("mmap"); return 1; }
-    madvise(buf, bufsize, MADV_HUGEPAGE);
+    uint8_t *buf = ram_alloc_buffer(bufsize);
+    if (!buf) { perror("alloc"); return 1; }
 
     size_t    chunk  = bufsize / nthreads;
     ThreadCtx *ctxs  = calloc(nthreads, sizeof(ThreadCtx));
@@ -2212,7 +2359,7 @@ int main(int argc, char **argv)
                 ctxs[t].size         = (t == nthreads-1)
                                        ? (bufsize - t * chunk) : chunk;
                 ctxs[t].thread_id    = t;
-                ctxs[t].cpu_id       = t % get_nprocs();
+                ctxs[t].cpu_id       = t % ram_get_ncpus();
                 ctxs[t].seed         = 0x123456789ABCDEFULL
                                        ^ ((uint64_t)t  << 32)
                                        ^ ((uint64_t)pass << 16)
@@ -2287,7 +2434,7 @@ int main(int argc, char **argv)
             printf("  Log file    : %s\n", g_logpath);
     }
 
-    munmap(buf, bufsize);
+    ram_free_buffer(buf, bufsize);
     free(ctxs); free(tids); free(works);
     return (g_errors > 0) ? 2 : 0;
 }
