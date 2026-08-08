@@ -93,6 +93,16 @@ sudo ./rampage -d 300 -T 7,8,9,10,11
 | 21 | Hammer      | Isolierter Row-Hammer-Aggressor-Stress — Refresh-Marginals ohne anderen Traffic |
 | 22 | Random      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
 
+## Live-Anzeige
+
+Während ein Test läuft, zeigt die Fortschrittszeile neben Prozent, verbleibender
+Zeit und Fehlerzähler auch den aktuellen Durchsatz in GB/s an — berechnet aus
+den tatsächlich pro Test gelesenen/geschriebenen Bytes, nicht aus einer
+pauschalen Schätzung. Die Zahl variiert stark zwischen Tests: latenzgebundene
+Tests (DepChain, PtrChase) zeigen bewusst niedrige Werte, da sie auf
+Zufallszugriffe statt Durchsatz optimiert sind; reine Bandbreiten-Tests
+(Random, WriteStorm) zeigen Werte nahe der tatsächlichen Speicherbandbreite.
+
 ## Fehlerverhalten
 
 Das Programm bricht beim **ersten Fehler sofort ab** — kein unkontrolliertes

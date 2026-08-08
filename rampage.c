@@ -230,6 +230,7 @@ static int             g_test_secs  = DEFAULT_TEST_SECS;
 static FILE           *g_logfile    = NULL;
 static const char     *g_logpath    = "rampage_errors.log";
 static volatile uint64_t g_iter_done  = 0;
+static volatile uint64_t g_bytes_done = 0; /* fuer GB/s-Anzeige - reale gelesene+geschriebene Bytes */
 static volatile uint64_t g_iter_total = 0;
 
 /* -------------------------------------------------------------------------
@@ -428,7 +429,7 @@ static void flush_buffer(const uint8_t *buf, size_t size)
  * Progress display
  * ---------------------------------------------------------------------- */
 static void print_progress(int pass, int total_passes, const char *test,
-                            double elapsed, double total_secs)
+                            double elapsed, double total_secs, double gbps)
 {
     int pct = (total_secs > 0) ? (int)(elapsed / total_secs * 100.0) : 0;
     if (pct > 100) pct = 100;
@@ -438,9 +439,9 @@ static void print_progress(int pass, int total_passes, const char *test,
 
     printf("\r  Pass %d/%d  [", pass, total_passes);
     for (int i = 0; i < 20; i++) putchar(i < bar ? '#' : '.');
-    printf("] %3d%%  %-10s  %3ds left  Errors: %s%"PRIu64"%s   ",
+    printf("] %3d%%  %-10s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
            pct, test, remaining,
-           g_errors ? COL_RED : COL_GREEN, g_errors, COL_RESET);
+           g_errors ? COL_RED : COL_GREEN, g_errors, COL_RESET, gbps);
     fflush(stdout);
 }
 
@@ -471,6 +472,7 @@ static uint64_t test_random(ThreadCtx *ctx)
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, 2ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -487,6 +489,7 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
 
     do {
         size_t start = (iter * 3) % (rows - 2);
+        uint64_t bytes_iter = 0;
         for (size_t r = start; r + 2 < rows && !g_stop; r++) {
             /* Check deadline between rows — avoids overshooting by minutes */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) goto hammer_done;
@@ -513,9 +516,15 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
                     err++;
                 }
             }
+            /* Victim-Write + Victim-Verify-Read (voller Row-Scan) plus die
+             * eigentlichen Hammer-Pulse (je 8 Byte auf agg1/agg2, durch
+             * clflush erzwungenermassen echte DRAM-Zugriffe). */
+            bytes_iter += 2ULL * DRAM_ROW
+                        + 2ULL * 8 * (HAMMER_REPS / 10);
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 hammer_done:;
 
@@ -544,6 +553,7 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
         if (gap >= rows) gap = 1;
 
         uint64_t seed = ctx->seed ^ (iter * 0xFEDCBA9876543210ULL);
+        uint64_t bytes_iter = 0;
 
         /* Phase 1: Write even rows, immediately read odd rows
          * → zwingt den IMC zu häufigen Row-Precharge/Activate-Zyklen */
@@ -562,6 +572,8 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
             _mm_mfence();
             (void)rd[0];
             _mm_mfence();
+
+            bytes_iter += DRAM_ROW + 8; /* Row-Write + 8-Byte Precharge-Probe */
         }
         flush_buffer(ctx->buf, ctx->size);
 
@@ -578,10 +590,12 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
                     err++;
                 }
             }
+            bytes_iter += DRAM_ROW; /* Verify-Read */
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -648,6 +662,8 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Normale + invertierte Passe: je 1x NT-Write + 1x Verify-Read = 4x ctx->size */
+        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -725,6 +741,8 @@ static uint64_t test_twolane(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Haupt- + Swap-Pass: je 1x Voll-Write + 1x Voll-Verify = 4x ctx->size */
+        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -815,6 +833,10 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Victim-Write + Victim-Verify (Aggressor-Subthread-Pulses laufen
+         * asynchron im Hintergrund und werden hier bewusst nicht mitgezaehlt,
+         * da sie nicht deterministisch pro Iteration quantifizierbar sind). */
+        __atomic_fetch_add(&g_bytes_done, 2ULL * n_victim * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     hctx.stop = 1;
@@ -896,6 +918,8 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* writeA + writeB + verifyA + writeA(erneut) + verifyB = 5x halbe Groesse */
+        __atomic_fetch_add(&g_bytes_done, 5ULL * half * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -986,6 +1010,10 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* memset(1x) + invert(read+write=2x) + verify1(1x) + random-write(1x)
+         * + verify2(1x) = 6x ctx->size. Test ist bewusst durch nanosleep()
+         * ausgebremst - niedrige GB/s hier sind erwartet, kein Bug. */
+        __atomic_fetch_add(&g_bytes_done, 6ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1056,6 +1084,9 @@ static uint64_t test_depchain(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Write-Pass + Pointer-Chase-Read-Pass ueber das (ggf. gefensterte)
+         * wn-Fenster - bei grossen Buffern kleiner als ctx->size, korrekt so. */
+        __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     free(perm);
@@ -1117,6 +1148,7 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     free(perm);
@@ -1197,6 +1229,8 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* write + read-reversed + write-reversed + read = 4x n_pow2 */
+        __atomic_fetch_add(&g_bytes_done, 4ULL * n_pow2 * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1227,26 +1261,31 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
         flush_buffer(ctx->buf, ctx->size);
 
         /* Phase 2: apply RMW operation — vary by iteration */
+        size_t rmw_ops = 0;
         switch (phase) {
         case 0: /* XOR storm */
             for (size_t i = 0; i < n; i++)
                 __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
+            rmw_ops = n;
             break;
         case 1: /* ADD storm */
             for (size_t i = 0; i < n; i++)
                 __atomic_fetch_add(p + i, key, __ATOMIC_RELAXED);
+            rmw_ops = n;
             break;
         case 2: /* AND storm (clears bits) then OR (restores) */
             for (size_t i = 0; i < n; i++)
                 __atomic_fetch_and(p + i, ~key, __ATOMIC_RELAXED);
             for (size_t i = 0; i < n; i++)
                 __atomic_fetch_or(p + i, key, __ATOMIC_RELAXED);
+            rmw_ops = 2 * n;
             break;
         case 3: /* XOR twice = identity, verifiable */
             for (size_t i = 0; i < n; i++)
                 __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
             for (size_t i = 0; i < n; i++)
                 __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
+            rmw_ops = 2 * n;
             break;
         }
         _mm_mfence();
@@ -1273,6 +1312,10 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Init-Write(n) + RMW-Ops(rmw_ops, je read+write=2x) + Verify-Read(n) */
+        __atomic_fetch_add(&g_bytes_done,
+                            (uint64_t)(n + 2 * rmw_ops + n) * sizeof(uint64_t),
+                            __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1305,6 +1348,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         size_t   stride_rows = bank_strides[iter % n_strides];
         uint64_t seed = ctx->seed ^ (iter * 0xBA0000CAFE000000ULL);
         uint64_t key  = seed ^ 0xC0DEBABE00000000ULL;
+        uint64_t bytes_iter = 0;
 
         /* Phase 1: write alternating rows in same bank */
         for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
@@ -1328,6 +1372,8 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
             volatile uint64_t *va = (volatile uint64_t *)rowA;
             (void)*va;
             _mm_mfence();
+
+            bytes_iter += 2ULL * wpr * sizeof(uint64_t) + sizeof(uint64_t);
         }
         flush_buffer(ctx->buf, ctx->size);
 
@@ -1353,10 +1399,12 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
                     err++;
                 }
             }
+            bytes_iter += 2ULL * wpr * sizeof(uint64_t);
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1418,6 +1466,9 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done,
+                            2ULL * n_pages * page_words * sizeof(uint64_t),
+                            __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1491,6 +1542,7 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1571,6 +1623,8 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Summe ueber alle Chunks: write+read+write+read = 4x ctx->size */
+        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1642,6 +1696,8 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* write(4 Regionen) + read(4 Regionen) = 2x ctx->size */
+        __atomic_fetch_add(&g_bytes_done, 2ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1750,6 +1806,8 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* write+read normal + write+read invertiert = 4x ctx->size */
+        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1822,6 +1880,10 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* 2x Voll-Write (Pattern + Adress-Rewrite) + n_cls Flood-Reads a CL Worte */
+        __atomic_fetch_add(&g_bytes_done,
+                            2ULL * ctx->size + (uint64_t)n_cls * CL * sizeof(uint64_t),
+                            __ATOMIC_RELAXED);
         (void)s;
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
@@ -1877,6 +1939,7 @@ static void *pc_worker(void *arg)
                 _mm_clflush(&g_pc_slots[i]);
                 _mm_sfence();
             }
+            __atomic_fetch_add(&g_bytes_done, (uint64_t)ns * sizeof(uint64_t), __ATOMIC_RELAXED);
             seq++;
         }
     } else {
@@ -1907,6 +1970,7 @@ static void *pc_worker(void *arg)
                     last_seq = seq_got;
                 }
             }
+            __atomic_fetch_add(&g_bytes_done, (uint64_t)ns * sizeof(uint64_t), __ATOMIC_RELAXED);
         }
     }
     a->errors = err;
@@ -2052,10 +2116,12 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
         continue;
 next_iter_fc:
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -2120,6 +2186,11 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Writer: NT-Write + Verify-Read = 2x ctx->size. Reader: n zufaellige
+         * 8-Byte-Reads durch den gesamten Buffer = 1x ctx->size. */
+        __atomic_fetch_add(&g_bytes_done,
+                            is_writer ? (2ULL * ctx->size) : ctx->size,
+                            __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -2230,6 +2301,10 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* SHARE_ROUNDS x (Kopf+Fuss Write) + 1x (Kopf+Fuss Verify-Read) */
+        __atomic_fetch_add(&g_bytes_done,
+                            (uint64_t)(2 * SHARE_ROUNDS + 2) * boundary_words * sizeof(uint64_t),
+                            __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -2463,9 +2538,12 @@ int main(int argc, char **argv)
             }
 
             __atomic_store_n(&g_iter_done, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_bytes_done, 0, __ATOMIC_RELAXED);
 
-            double t0 = now_secs();
-            print_progress(pass, passes, TESTS[ti].name, 0, test_secs);
+            double   t0          = now_secs();
+            double   last_sample_t = t0;
+            uint64_t last_bytes    = 0;
+            print_progress(pass, passes, TESTS[ti].name, 0, test_secs, 0.0);
 
             for (int t = 0; t < nthreads; t++)
                 pthread_create(&tids[t], NULL, thread_worker, &works[t]);
@@ -2474,15 +2552,31 @@ int main(int argc, char **argv)
                 usleep(500000);
                 double elapsed = now_secs() - t0;
                 if (elapsed >= test_secs) break;
+
+                double now = now_secs();
+                uint64_t bytes_now = __atomic_load_n(&g_bytes_done, __ATOMIC_RELAXED);
+                double   dt         = now - last_sample_t;
+                double   gbps       = (dt > 0)
+                    ? (double)(bytes_now - last_bytes) / dt / 1e9 : 0.0;
+                last_sample_t = now;
+                last_bytes    = bytes_now;
+
                 print_progress(pass, passes, TESTS[ti].name,
-                               elapsed, (double)test_secs);
+                               elapsed, (double)test_secs, gbps);
             }
 
             for (int t = 0; t < nthreads; t++)
                 pthread_join(tids[t], NULL);
 
-            print_progress(pass, passes, TESTS[ti].name,
-                           now_secs() - t0, (double)test_secs);
+            {
+                double now = now_secs();
+                uint64_t bytes_now = __atomic_load_n(&g_bytes_done, __ATOMIC_RELAXED);
+                double   dt         = now - last_sample_t;
+                double   gbps       = (dt > 0)
+                    ? (double)(bytes_now - last_bytes) / dt / 1e9 : 0.0;
+                print_progress(pass, passes, TESTS[ti].name,
+                               now - t0, (double)test_secs, gbps);
+            }
             printf("\n");
         }
     }
