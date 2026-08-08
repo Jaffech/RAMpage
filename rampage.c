@@ -2540,9 +2540,18 @@ int main(int argc, char **argv)
             __atomic_store_n(&g_iter_done, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bytes_done, 0, __ATOMIC_RELAXED);
 
-            double   t0          = now_secs();
+            double   t0            = now_secs();
             double   last_sample_t = t0;
             uint64_t last_bytes    = 0;
+
+            /* Gleitender Mittelwert der letzten GBPS_WINDOW Samples (alle
+             * ~500ms eins) — glättet die stark schwankende Momentanmessung
+             * fuer die Live-Anzeige. */
+            #define GBPS_WINDOW 10
+            double gbps_hist[GBPS_WINDOW] = {0};
+            int    gbps_hist_n   = 0;
+            int    gbps_hist_pos = 0;
+
             print_progress(pass, passes, TESTS[ti].name, 0, test_secs, 0.0);
 
             for (int t = 0; t < nthreads; t++)
@@ -2556,28 +2565,38 @@ int main(int argc, char **argv)
                 double now = now_secs();
                 uint64_t bytes_now = __atomic_load_n(&g_bytes_done, __ATOMIC_RELAXED);
                 double   dt         = now - last_sample_t;
-                double   gbps       = (dt > 0)
+                double   inst_gbps  = (dt > 0)
                     ? (double)(bytes_now - last_bytes) / dt / 1e9 : 0.0;
                 last_sample_t = now;
                 last_bytes    = bytes_now;
 
+                gbps_hist[gbps_hist_pos] = inst_gbps;
+                gbps_hist_pos = (gbps_hist_pos + 1) % GBPS_WINDOW;
+                if (gbps_hist_n < GBPS_WINDOW) gbps_hist_n++;
+                double sum = 0;
+                for (int i = 0; i < gbps_hist_n; i++) sum += gbps_hist[i];
+                double smoothed_gbps = (gbps_hist_n > 0) ? sum / gbps_hist_n : 0.0;
+
                 print_progress(pass, passes, TESTS[ti].name,
-                               elapsed, (double)test_secs, gbps);
+                               elapsed, (double)test_secs, smoothed_gbps);
             }
 
             for (int t = 0; t < nthreads; t++)
                 pthread_join(tids[t], NULL);
 
-            {
-                double now = now_secs();
-                uint64_t bytes_now = __atomic_load_n(&g_bytes_done, __ATOMIC_RELAXED);
-                double   dt         = now - last_sample_t;
-                double   gbps       = (dt > 0)
-                    ? (double)(bytes_now - last_bytes) / dt / 1e9 : 0.0;
-                print_progress(pass, passes, TESTS[ti].name,
-                               now - t0, (double)test_secs, gbps);
-            }
-            printf("\n");
+            /* Echter Durchschnitt ueber die GESAMTE Testlaufzeit (nicht nur
+             * die letzten 10 Samples) — praezise, da aus Gesamt-Bytes /
+             * Gesamt-Zeit berechnet, kein gleitender Mittelwert. */
+            double now_final       = now_secs();
+            uint64_t bytes_final   = __atomic_load_n(&g_bytes_done, __ATOMIC_RELAXED);
+            double   total_elapsed_test = now_final - t0;
+            double   avg_gbps      = (total_elapsed_test > 0)
+                ? (double)bytes_final / total_elapsed_test / 1e9 : 0.0;
+
+            print_progress(pass, passes, TESTS[ti].name,
+                           total_elapsed_test, (double)test_secs, avg_gbps);
+            printf("\n   Ø %.1f GB/s ueber %.0fs\n", avg_gbps, total_elapsed_test);
+            #undef GBPS_WINDOW
         }
     }
 

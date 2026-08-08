@@ -2,8 +2,8 @@ CC      = gcc
 CFLAGS  = -O2 -march=native -Wall -Wextra -std=c11
 LDFLAGS = -lpthread -lm
 
-TARGET  = ramstress
-SRC     = ramstress.c
+TARGET  = rampage
+SRC     = rampage.c
 
 .PHONY: all clean install
 

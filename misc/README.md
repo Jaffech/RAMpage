@@ -12,7 +12,14 @@ und Windows (identische Test-Logik, gleiche Ergebnisse).
 
 ## Build
 
-**Linux:**
+**Linux (per Makefile, empfohlen):**
+```bash
+make
+```
+Baut `rampage` im aktuellen Ordner. `make clean` räumt auf, `make install`
+kopiert nach `/usr/local/bin/`.
+
+**Linux (manuell, ohne Makefile):**
 ```bash
 gcc -O2 -march=native -Wall -Wextra -std=c11 -o rampage rampage.c -lpthread -lm
 ```
@@ -25,7 +32,8 @@ x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o rampage.exe rampage
 `-static` bindet `libwinpthread` fest ein — die `.exe` ist damit eigenständig
 lauffähig, ohne dass Nutzer zusätzliche DLLs installieren müssen. Für native
 Builds direkt unter Windows funktioniert auch MSYS2/MinGW-w64 mit demselben
-Befehl.
+Befehl. Der Windows-Build ist bewusst nicht im Makefile — er wird nicht
+parallel zur Linux-Version gepflegt, sondern nur bei Bedarf einmalig erzeugt.
 
 ## Verwendung
 
@@ -102,6 +110,14 @@ pauschalen Schätzung. Die Zahl variiert stark zwischen Tests: latenzgebundene
 Tests (DepChain, PtrChase) zeigen bewusst niedrige Werte, da sie auf
 Zufallszugriffe statt Durchsatz optimiert sind; reine Bandbreiten-Tests
 (Random, WriteStorm) zeigen Werte nahe der tatsächlichen Speicherbandbreite.
+
+Damit die Anzeige während des Laufs nicht bei jedem Refresh springt, wird ein
+gleitender Mittelwert der letzten 10 Messungen (alle ~500ms eine) angezeigt.
+Nach Abschluss eines Tests erscheint zusätzlich eine Zeile
+`Ø X.X GB/s über Ys` — das ist der echte Durchschnitt über die komplette
+Testlaufzeit (Gesamt-Bytes ÷ Gesamt-Zeit), nicht nur über die letzten 10
+Samples. Für Vergleiche zwischen Testläufen oder Systemen ist dieser
+Ø-Wert die belastbarere Zahl.
 
 ## Fehlerverhalten
 

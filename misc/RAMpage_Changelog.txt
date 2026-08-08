@@ -1,0 +1,450 @@
+RAMpage Changelog (erweitert, technisch)
+==========================================
+
+1.0 — Erstversion (9 Tests)
+  Tests: WalkBit, Random, Checker, AddrXOR, Invert, Modulo, Gallop, Hammer, BitFade
+  - Jeder Test läuft einmal komplett durch den Speicherpuffer (Write-Pass,
+    dann Verify-Pass). Kein Zeit- oder Iterationskonzept — ein Testlauf
+    entspricht exakt einem Durchlauf über den Buffer.
+  - Buffer via mmap(MAP_ANONYMOUS|MAP_POPULATE), CPU-Affinity pro Thread via
+    pthread_setaffinity_np.
+
+1.1 — Fail-Fast + persistentes Error-Log
+  - Größte Verhaltensänderung im ganzen Projekt: bis dahin sammelte das
+    Programm alle Fehler und lief bis zum Ende durch. Auf Wunsch umgestellt
+    auf Abbruch beim ALLERERSTEN Fehler (g_stop-Flag, von allen Threads via
+    !g_stop in der inneren Verify-Schleife geprüft).
+    Hintergrund: bei instabilem RAM können sich Massenfehler potenziell auf
+    laufende Prozesse/Dateisystem auswirken — ein einzelner erkannter Fehler
+    reicht als Stabilitätsaussage, Weiterlaufen bringt kein zusätzliches
+    Erkenntnisgewinn, aber Risiko.
+  - ramstress_errors.log wird bei Programmstart neu angelegt (fopen "w") und
+    bei jedem Fehler sofort per fflush() auf Platte geschrieben — überlebt
+    damit auch einen Systemabsturz/Reset direkt nach dem Fehler.
+
+2.0 — Neuentwicklung: Zeit-pro-Test statt Einmal-Durchlauf
+  - Kompletter Umbau der Testschleifen-Architektur: jeder Test läuft jetzt
+    in einer do-while-Schleife mit struct timespec deadline
+    (CLOCK_MONOTONIC), bis die per -d gesetzte Zeit abgelaufen ist.
+  - Wichtig: jede Iteration nutzt einen NEUEN Seed (iter-Variable in den Key
+    gemischt, z.B. seed ^ (iter * KONSTANTE)), damit nicht wiederholt exakt
+    dasselbe Datenmuster getestet wird — sonst würde Wiederholung keine
+    zusätzliche Fehlerabdeckung bringen.
+  - Fortschrittsbalken im Terminal, aktualisiert per usleep(500000) im
+    Main-Thread parallel zu den Worker-Threads, zeigt Prozent, verbleibende
+    Zeit und laufenden Error-Counter in Echtzeit.
+
+2.1 — Gallop entfernt, 4 neue Tests
+  - Gallop (Galloping-Bit-Test) wurde als schwächster Test identifiziert:
+    inhaltlich von Checker/Modulo bereits abgedeckt, und technisch
+    problematisch (derselbe Deadline-Blockierungsbug wie später bei Hammer
+    in 2.8 trat hier zuerst auf, wurde aber durch Entfernen statt Fixen
+    gelöst).
+  - Stride: variable Sprungweiten (64B–512B) vorwärts/rückwärts, stresst
+    IMC-Prefetcher-Logik und tRCD/tRP unter nicht-linearem Zugriff.
+  - RowCross: schreibt Row A, aktiviert sofort Row B (zwingt Precharge von
+    A) — stresst tRAS/tRC/tRRD direkt über Row-Aktivierungsrate.
+  - SeqStorm: non-temporal Stores (_mm_stream_si64) umgehen den Cache
+    komplett, gefolgt von Reads — stresst IMC-Write-Buffer und tRFC.
+  - TwoLane: Buffer in zwei Hälften mit komplementären Patterns, interleaved
+    verifiziert — zielt auf DDR5-Sub-Channel-Interleave (2×32-bit pro DIMM).
+
+2.2 — 3 neue Tests (HammerStorm, CacheEvict, RefreshStr)
+  - HammerStorm: kombiniert Row-Hammer (Subthread hämmert Aggressor-Rows)
+    mit simultanem Random-Write/Verify im Hauptthread auf demselben Buffer —
+    IMC muss Row-Aktivierung und normale R/W-Kommandos gleichzeitig
+    schedulen (härter als isoliertes Hammering).
+  - CacheEvict: schreibt zwei Fenster ohne expliziten clflush, sodass sich
+    der Cache durch Kapazitätsüberschreitung selbst leert — erzeugt
+    organische, unvorhersehbare Write-Back-Bursts statt kontrolliertem Flush.
+  - RefreshStr: nanosleep-Wartezeiten in Vielfachen von tREFI (7.8µs Basis,
+    bis 62.4µs = 8×) um gezielt Refresh-Fenster-Grenzen zu treffen.
+
+2.3 — 4 neue Tests (DepChain, PtrChase, BitReversal, RMWStorm)
+  - Ziel: y-cruncher-Härte annähern durch abhängige, nicht prefetchbare
+    Zugriffsmuster statt unabhängiger Reads/Writes.
+  - DepChain: verkettete Leseliste (jede gelesene Adresse bestimmt die
+    nächste) — ein einzelner Bitfehler bricht die gesamte Kette und wird
+    dadurch garantiert sichtbar (im Gegensatz zu unabhängigen Reads, wo ein
+    Fehler isoliert bleibt).
+  - PtrChase: Fisher-Yates-Permutation, Pointer-Chasing durch zufällige
+    Reihenfolge — kein Prefetch möglich, maximiert reine IMC-Zugriffslatenz.
+  - BitReversal: FFT-typisches Bit-Reversal-Zugriffsmuster, stresst
+    Adressbits die für Dual-Channel-Interleave/Bank-Mapping relevant sind.
+  - RMWStorm: atomare Read-Modify-Write-Operationen (XOR/ADD/AND/OR über
+    __atomic_fetch_*) unter Volllast — Cache-Coherency und
+    Write-Combining-Buffer.
+
+2.4 — Sortierung nach Härtegrad
+  - Testtabelle komplett umsortiert: härtester Test zuerst (Index 0).
+  - Grund: bei mehreren Passes (-p) soll thermische Coverage über die GANZE
+    Suite entstehen (Pass 1 = kalte DIMMs, Pass 2 = warme DIMMs), nicht durch
+    Wiederholung eines einzelnen Tests. Die Reihenfolge innerhalb eines
+    Passes ist deshalb fix nach Härte, nicht nach Test-Typ gruppiert.
+  - RefreshStr bewusst in die Mitte der Reihenfolge gesetzt, da
+    Retention-Fehler temperaturabhängig sind und der Test dadurch bei
+    mittlerer Aufwärmung am aussagekräftigsten ist.
+
+2.5 — Neue Defaults (300s, 90% RAM)
+  - DEFAULT_TEST_SECS von 600 auf 300 (5 statt 10 Minuten pro Test),
+    DEFAULT_MEM_PERCENT von 85 auf 90 — beide Änderungen spiegeln die
+    tatsächlich vom Anwender verwendeten Standard-Aufrufparameter, damit
+    kürzere Kommandozeilen ohne explizite Flags möglich sind.
+
+2.6 — DepChain-Fix (False Positive nach 2 Sekunden)
+  - Root Cause: Der ursprüngliche DepChain-Aufbau nutzte ein simples LCG
+    (Linear Congruential Generator) zur Erzeugung der Kettenindizes statt
+    einer echten Permutation. Ein LCG über einen begrenzten Modulus erzeugt
+    zwangsläufig Duplikate — bei n=16 Testwerten waren nur 11 von 16 Indizes
+    einzigartig. Mehrere Kettenglieder zeigten dadurch auf denselben Slot,
+    spätere Writes überschrieben frühere, und die Kette war strukturell
+    unbrauchbar — unabhängig vom tatsächlichen RAM-Zustand.
+  - Wurde vom Anwender empirisch entdeckt: Timings die nachweislich seit
+    über einem Jahr stabil liefen (auch mit erhöhter Spannung bis 1.41V)
+    scheiterten reproduzierbar nach exakt 2 Sekunden — ein klares Zeichen
+    für einen Logikfehler statt eines echten Hardwarebefunds.
+  - Fix: Fisher-Yates-Shuffle erzeugt eine garantiert bijektive Permutation
+    (jeder Index kommt exakt einmal vor), wie bereits bei PtrChase verwendet.
+
+2.7 — SIGKILL-Fix (OOM) bei DepChain und PtrChase
+  - Root Cause: beide Tests allokierten nach dem 2.6-Fix ein
+    Permutations-Array der Größe n (= komplette Buffergröße in
+    8-Byte-Worten) zusätzlich zum bereits belegten Hauptbuffer. Bei z.B.
+    32 GiB Testbuffer und 16 Threads bedeutete das ~2 GiB Zusatzallokation
+    pro Thread → 32 GiB zusätzlicher RAM-Bedarf gesamt → Kernel-OOM-Killer
+    beendete den Prozess nach ca. 20–25 Sekunden mit SIGKILL.
+  - Fix: Permutationsgröße auf ein festes Fenster von 32 Mio. Einträgen
+    (= 256 MiB pro Thread) gecappt. Das Fenster gleitet pro Iteration durch
+    den Gesamtbuffer (window_start rotiert), sodass über die Testlaufzeit
+    trotzdem der komplette Speicher abgedeckt wird — nur in Blöcken statt
+    auf einen Schlag.
+
+2.8 — Deadline-Check ergänzt (Hammer hing bei 99% / "0s left")
+  - Root Cause: die Deadline wurde bis dahin nur zwischen kompletten
+    Testdurchläufen geprüft, nicht innerhalb der Row-Iterationsschleife von
+    test_rowhammer(). Bei großem Buffer (viele tausend DRAM-Rows) und vollem
+    HAMMER_REPS (500.000 Zugriffe pro Row) konnte eine einzelne Iteration
+    mehrere Minuten dauern, wodurch der Test weit über die eingestellte Zeit
+    hinaus lief, ohne dass von außen ein Hängenbleiben vs. normaler Betrieb
+    unterscheidbar war (Sorge: könnte für andere Nutzer wie ein Absturz
+    wirken).
+  - Fix: deadline_passed()-Prüfung zusätzlich zwischen jeder einzelnen Row
+    (goto hammer_done bei Überschreitung), UND HAMMER_REPS pro Row von
+    500.000 auf 50.000 reduziert — verteilt dieselbe Gesamt-Hammer-Last
+    gleichmäßiger über mehr, kürzere Row-Durchläufe, sodass der
+    Deadline-Check öfter greifen kann ohne die Teststärke zu verringern.
+
+2.9 — 3 neue harte Tests (TLBStress, BankConflict, WriteStorm)
+  - Ausgelöst durch AM5-CBS-Timingliste des Anwenders (Primary/Secondary
+    Timings inkl. tRTP, tWTRS/L, tRDWR, tWRRD, tRDRD_SC/SD/DD,
+    tWRWR_SC/SD/DD) — Ziel war es, bis dahin ungetestete Timing-Klassen
+    gezielt abzudecken.
+  - BankConflict: gezielte Zugriffe auf dieselbe DRAM-Bank aus
+    verschiedenen Rows mit rotierenden Row-Abständen (8/16/32/64) — jeder
+    Zugriff erzwingt Precharge+Activate in derselben Bank, stresst
+    tRC/tRAS/tRP unter kontinuierlichem Konflikt statt gelegentlichem.
+  - TLBStress: schreibt sequentiell, liest in LCG-zufälliger 4K-Page-
+    Reihenfolge — jeder Lesezugriff ist ein TLB-Miss und erzwingt einen
+    Page-Table-Walk (zusätzliche RAM-Zugriffe parallel zum eigentlichen
+    Datenzugriff).
+  - WriteStorm: NT-Store-Flood über den gesamten Buffer, direkt gefolgt von
+    Verify (mit invertiertem Zweitpass) — maximaler IMC-Write-Queue-Druck,
+    stresst tWR/tWTR.
+
+2.10 — 3 redundante Tests entfernt (Modulo, AddrXOR, Checker)
+  - Bereinigung: alle drei Testklassen wurden als von neueren, härteren
+    Tests hinreichend mitabgedeckt eingeschätzt (Modulo/Checker durch
+    Stride/RowCross, AddrXOR durch DepChain/BitReversal) und entfernt, um
+    Gesamtlaufzeit ohne Verlust an Fehlerabdeckung zu reduzieren.
+  - Hielt die Gesamtzahl bei 19 Tests (3 raus, 3 aus 2.9 reingekommen).
+
+2.11 — 3 neue Tests für bis dahin ungetestete Timings (BusTurn, RdRdStr, WrWrStr)
+  - Schließt die verbleibende Lücke aus der CBS-Timingliste (tRDWR/tWRRD,
+    tRDRD_SC/SD/DD, tWRWR_SC/SD/DD) — tWRPRE/tRDPRE ausgenommen, da laut
+    Anwender ohnehin nicht im BIOS einstellbar und damit nicht testrelevant.
+  - BusTurn: schnelle Write→Read→Write-Sequenzen in kleinen (1 MiB) Chunks,
+    die klein genug für den LLC sind, damit der Flaschenhals gezielt der
+    Bus-Richtungswechsel ist statt DRAM-Latenz — stresst tRDWR/tWRRD direkt.
+  - RdRdStr / WrWrStr: Buffer in 4 Regionen geteilt, pro Loop-Schritt wird
+    ein Wort aus/in JEDE Region gleichzeitig gelesen/geschrieben
+    (interleaved) — erzwingt schnelle Folgen von Read-Read bzw.
+    Write-Write-Kommandos über verschiedene Speicherbereiche hinweg.
+
+2.12 — 2 spezielle FCLK-Tests (FabricFlood, ProducerConsumer)
+  - Hintergrund: klassische RAM-Stresstests (auch TM5, y-cruncher) können
+    FCLK-Instabilität (Infinity-Fabric-Takt zwischen CCD und IOD/IMC, auch
+    bei Single-CCD-CPUs wie dem 9800X3D relevant) oft nicht zuverlässig
+    aufdecken, da der Fabric einzelne Übertragungsfehler durch eingebaute
+    Fehlerkorrektur still repariert, bevor sie als Datenfehler sichtbar
+    werden. Vom Anwender bestätigt via journalctl/MCE-Logs
+    (MC27_STATUS, "CMCI storm detected") bei einem FCLK-Takt, der unter
+    Windows WHEA-ID-19-Fehler (Interconnect) produzierte, aber TM5 und
+    y-cruncher sauber durchlief.
+  - FabricFlood: alle Threads feuern gleichzeitig unabhängige,
+    zufällige Cache-Line-Requests durch den gesamten Buffer — kein
+    Prefetch, keine Burst-Optimierung möglich, füllt die
+    Fabric-Request-Queue von allen Threads simultan.
+  - ProducerConsumer: eigene Producer/Consumer-Threads (unabhängig von den
+    normalen Worker-Threads) — Producer schreiben kontinuierlich in
+    64K Shared-Slots, Consumer lesen sofort dieselben Slots. Jeder
+    Producer-Write invalidiert die Cache-Line beim Consumer, was
+    Coherency-Invalidierungstraffic in beide Richtungen über den Fabric
+    erzeugt.
+  - Ausdrücklich als Educated-Guess-Tests dokumentiert: die genaue
+    Microarchitektur der Fabric-Fehlerkorrektur (Retry-Logik,
+    Puffergrößen) ist nicht öffentlich dokumentiert — Wirksamkeit wurde
+    empirisch statt theoriegeleitet validiert.
+
+2.13 — Fix für unbenutzte Variable (Compiler-Warning in WalkBit)
+  - `make` meldete "warning: Variable »iter« gesetzt, aber nicht verwendet"
+    in test_walking_bit(): die Variable wurde hochgezählt und an
+    g_iter_done übergeben, aber ihr Wert selbst nirgends gelesen — harmlos,
+    aber unsauber. iter-Variable und zugehöriger Increment entfernt, da
+    WalkBit ohnehin kein iterationsabhängiges Pattern hat (immer dieselben
+    64 Bit-Positionen × 2 Polaritäten).
+
+2.14 — 4 weitere redundante Tests entfernt (WalkBit, BitFade, Invert, Stride)
+  - Zweite Bereinigungsrunde nach kritischer Durchsicht: WalkBit (Stuck-Bits
+    werden von Random/Invert ohnehin gefunden, nur langsamer), BitFade
+    (vollständig von RefreshStr abgedeckt, welches gezielter auf
+    tREFI-Grenzen testet statt pauschaler Pausen), Invert (Teilmenge von
+    Random+RMWStorm), Stride (Kernidee bereits von RowCross+BusTurn+
+    PtrChase abgedeckt) — jeweils als nicht mehr eigenständig
+    erkenntnisbringend eingestuft.
+  - Hammer (isolierter Row-Hammer ohne Begleit-Traffic) explizit BEHALTEN,
+    da er eine von HammerStorm nicht vollständig abgedeckte Fehlerklasse
+    testet: reines Hammering ohne simultanen Random-Write-Verkehr kann
+    andere Timing-Charakteristika treffen als die kombinierte Variante.
+  - Reduzierte Gesamtzahl auf 20 Tests.
+
+2.15 — Timestamp im [FAIL]-Block
+  - Motivation: Anwender wollte Fehler-Timestamps mit parallel
+    mitlaufender Temperatur-Logging-Software korrelieren können.
+  - localtime_r() + strftime() ("%Y-%m-%d %H:%M:%S") beim ersten Fehler,
+    ausgegeben sowohl im farbigen Terminal-[FAIL]-Block als auch als
+    zusätzliches Feld in der ramstress_errors.log-Zeile.
+
+2.16 — 3 neue FCLK-Tests (FabChain, LLCThrash, ShareStorm)
+  - Weitere Fabric-Stress-Ansätze, nachdem 2.12 zwar einzelne, aber nicht
+    notwendigerweise die härtesten Muster abdeckte. Ziel: Retry-Kapazität
+    der Fabric-Fehlerkorrektur durch Kombination mehrerer Stressvektoren
+    gezielter überlasten.
+  - FabChain: wie DepChain, aber alle Threads laufen gleichzeitig
+    abhängige Ketten durch denselben geteilten 128-MiB-Bereich statt durch
+    getrennte Thread-eigene Buffer — Stress liegt auf dem Fabric-Pfad
+    (Cross-Thread-Cache-Line-Konflikte + abhängige Latenz gleichzeitig),
+    nicht nur auf reiner DRAM-Latenz.
+  - LLCThrash: Threads paarweise aufgeteilt — eine Hälfte flutet den
+    Buffer mit NT-Store-Writes (IOD→DRAM-Richtung), die andere Hälfte
+    liest zufällig durch den gesamten Buffer und erzwingt dadurch
+    LLC-Evictions (CCD→IOD-Richtung) — beide Fabric-Richtungen gleichzeitig
+    unter Last.
+  - ShareStorm: alle Threads schreiben wiederholt auf dieselben
+    Cache-Lines eines kleinen (64 KiB) Shared-Arena-Bereichs — soll
+    MESI-Invalidierungskaskaden erzeugen, die bei FCLK-Marginal die
+    Retry-Kapazität übersteigen sollen.
+  - Erhöhte Testanzahl auf 23.
+
+2.17 — ShareStorm-Fix 1 (SIGSEGV)
+  - Symptom: Programm stürzte bei ShareStorm reproduzierbar mit
+    Segmentation Fault ab.
+  - Root Cause: Race Condition bei Setup UND Cleanup des globalen
+    Shared-Arena-Buffers. Mehrere Threads konnten gleichzeitig prüfen
+    "ist der Buffer schon allokiert?" und dadurch parallel allokieren
+    (Doppelallokation/Leak), UND Thread 0 gab den Buffer per free() frei
+    während andere Threads noch aktiv im Verify-Loop darauf lasen/schrieben
+    (Use-After-Free).
+  - Fix (Zwischenstand): Allokation unter pthread_mutex_lock abgesichert,
+    Buffer wird nicht mehr pro Iteration freigegeben sondern lebt für die
+    gesamte Prozesslaufzeit. Zusätzlich pthread_barrier_t eingeführt, um
+    Threads am Anfang und Ende jeder Storm-Iteration zu synchronisieren.
+  - Hinweis: dieser Fix behob den SIGSEGV, aber NICHT die eigentliche
+    Testlogik vollständig — die Barrier-Teilnehmerzahl basierte auf
+    get_nprocs() statt der tatsächlichen Worker-Thread-Anzahl, was in einem
+    Folgeschritt weiterhin zu reproduzierbaren False-Positive-Datenfehlern
+    auf einem nachweislich stabilen System führte (vom Anwender bereits als
+    2.18 dokumentiert — zum Zeitpunkt dieser erweiterten Fassung noch
+    nicht abschließend gelöst).
+
+
+2.18 — ShareStorm-Fix 2 (globaler Shared-Buffer entfernt)
+  - Der in 2.17 eingeführte Zwischenfix (globaler Shared-Buffer + pthread_barrier_t
+    mit Teilnehmerzahl via get_nprocs()) behob den SIGSEGV, aber nicht die
+    eigentliche Testlogik: get_nprocs() liefert die Anzahl logischer CPUs des
+    Systems, die nicht zwingend der tatsächlichen Worker-Thread-Anzahl
+    entspricht (abhängig von -t). Bei Mismatch verließen Threads die Barrier
+    nie synchron zueinander → Timing-Races zwischen Schreib- und
+    Lesezugriffen auf denselben Arena-Bereich. Sichtbare "Fehler" waren in
+    Wahrheit nur Lesezugriffe während ein anderer Thread noch mitten im
+    Schreiben war, kein echter RAM-Fehler — reproduzierbar demonstriert auf
+    einem System, das nachweislich seit über einem Jahr stabil bei FCLK
+    2167 MHz lief.
+  - Fix: kompletter Verzicht auf globalen Shared-Buffer, Mutex und Barrier.
+    Jeder Thread arbeitet stattdessen ausschließlich in seiner eigenen,
+    exklusiven Region (ctx->buf/ctx->size) — wie jeder andere Test im
+    Programm auch. Da diese Regionen disjunkte, aber lückenlos
+    aneinandergrenzende Ausschnitte desselben großen mmap sind, hämmert der
+    Test gezielt die ersten und letzten Cache-Lines der eigenen Region
+    ("Boundary-Zone"). Weil die Chunk-Grenze zwischen zwei Thread-Regionen
+    selten exakt auf eine 64-Byte-Cache-Line-Grenze fällt, liegt eine
+    einzelne Cache-Line dadurch faktisch oft in beiden Nachbar-Regionen —
+    echtes False Sharing zwischen zwei Threads, aber ohne dass ein Byte je
+    von zwei Threads geschrieben wird (kein Data Race, keine Synchronisation
+    nötig).
+  - Auf echter Hardware bei FCLK 2167 MHz (dem bekannt stabilen Takt)
+    nachgetestet: PASS statt sofortigem False-Positive-Fail innerhalb von
+    Sekunden.
+
+3.0 — Windows-Release (.exe)
+  - Ziel: Teile der Community nutzen Windows, RAM-Tests sollen dort ebenfalls
+    verfügbar sein — als einmaliger Port, nicht als parallel zu pflegende
+    zweite Codebasis (Linux behält 100% Priorität).
+  - Plattform-Abstraktionsschicht ergänzt (ram_alloc_buffer, ram_free_buffer,
+    ram_get_ncpus, ram_get_free_bytes, ram_set_thread_affinity,
+    ram_aligned_alloc/free, ram_enable_ansi_console, ram_localtime) —
+    kapselt die tatsächlich betriebssystemspezifischen Operationen:
+    mmap→VirtualAlloc, get_nprocs()→GetSystemInfo(),
+    sysinfo()→GlobalMemoryStatusEx(), sched_setaffinity→SetThreadAffinityMask,
+    aligned_alloc→_aligned_malloc, localtime_r→localtime_s. Restlicher Code
+    (alle 23 Tests, CLI, Logging) bleibt unverändert und plattformneutral,
+    Umschaltung rein über #ifdef _WIN32.
+  - Threading bleibt POSIX-pthreads: MinGW-w64 bringt mit winpthreads eine
+    vollständige pthread-Implementierung mit, daher war an der eigentlichen
+    Testlogik nichts zu ändern.
+  - Cross-Compile via gcc-mingw-w64-x86-64, -static gelinkt (bindet
+    libwinpthread fest ein) → eigenständige .exe ohne zusätzliche
+    DLL-Abhängigkeiten außer den Windows-Standard-DLLs (KERNEL32, msvcrt).
+  - Laufzeit-getestet unter Wine (RAM-Erkennung, Thread-Erstellung,
+    CPU-Affinität, Speicherallokation), explizit auch die beiden Tests mit
+    der komplexesten Thread-Koordination (ShareStorm, ProdCons) — alle PASS.
+
+3.1 — Windows-Interface-Fix (UTF-8-Codepage)
+  - Symptom (vom Anwender per Screenshot auf echter Windows-Hardware
+    gemeldet): der Box-Zeichen-Header (╔═╗ etc.) erschien als Mojibake;
+    Farben und Fortschrittsbalken (reines ASCII) waren davon nicht betroffen.
+  - Root Cause: die Windows-Konsole nutzt standardmäßig eine ältere
+    Codepage (meist 850/1252) statt UTF-8 — die UTF-8-kodierten Box-Zeichen
+    im Programm wurden dadurch falsch interpretiert.
+  - Fix: SetConsoleOutputCP(CP_UTF8) beim Programmstart, zusammen mit dem
+    bereits vorhandenen ENABLE_VIRTUAL_TERMINAL_PROCESSING-Flag für
+    ANSI-Farben in einer gemeinsamen ram_enable_ansi_console()-Funktion.
+
+3.2 — Vermutete Fehlerursache direkt im [FAIL]-Block
+  - Motivation: bis dahin musste bei jedem Fehler manuell in der README
+    nachgeschlagen werden, welcher Timing-Parameter wahrscheinlich betroffen
+    ist.
+  - DIAGNOSIS[]-Tabelle ergänzt: exakter String-Vergleich (keine
+    Prefix-Heuristik, da z.B. "Hammer" sonst fälschlich auf "HammerStorm"
+    matchen würde) zwischen Testname und wahrscheinlicher Ursache, gespiegelt
+    aus der README-Diagnosetabelle. Sub-Testvarianten (SeqStormInv,
+    TwoLaneHi/Lo/SwHi/SwLo) explizit einzeln aufgeführt statt über Prefix
+    abgeleitet, um Fehlzuordnungen auszuschließen.
+  - Ausgabe zusätzlich zum bisherigen [FAIL]-Block (Zeit/Test/Thread/Offset/
+    Expect/Got) sowohl im farbigen Terminal-Output als auch als zusätzliche
+    Zeile in rampage_errors.log, damit die Information auch beim
+    nachträglichen Log-Review verfügbar ist.
+
+3.3 — Namensänderung zu RAMpage
+  - Wortspiel auf "Rampage" (passend zum aggressiven Charakter des
+    Stresstests).
+  - Durchgezogen in: Quelldatei (ramstress.c → rampage.c), Terminal-Banner
+    (Box-Zeichnung neu ausgerichtet, da "RAMpage" 2 Zeichen kürzer als
+    "ramstress" ist — Innenbreite exakt auf 50 Zeichen beidseitig
+    nachgerechnet), Log-Dateiname (ramstress_errors.log →
+    rampage_errors.log), Log-Startmeldung, README (Titel, alle
+    Build-Befehle, alle Beispielaufrufe). usage()/Hilfetext übernimmt den
+    neuen Namen automatisch über argv[0], keine Handarbeit nötig. Interne
+    Funktions-/Variablennamen (test_random, g_errors etc.) bewusst nicht
+    umbenannt, da nicht nutzersichtbar und sonst unnötiges Diff-Rauschen.
+
+3.4 — Lösungsvorschlag zusätzlich zur vermuteten Ursache
+  - Erweiterung von 3.2: DIAGNOSIS[]-Struct um ein drittes Feld (fix)
+    ergänzt, zusätzliche Ausgabezeile "Loesung:" im [FAIL]-Block und
+    "Moegliche Loesung:" im Error-Log.
+  - Vorschläge zunächst bewusst generisch/konservativ (Timing +1, Spannung
+    "leicht" erhöhen) — erste sinnvolle Stellschraube statt vollständigem
+    OC-Tuning-Wissen, das kontextabhängig stark variiert.
+
+3.5 — Manuelle Korrektur aller Lösungsvorschläge (Anwender-Fachwissen)
+  - Mehrere der in 3.4 generierten Vorschläge waren technisch falsch oder
+    unvollständig: tCL ist bei DDR5 nur in 2er-Schritten einstellbar (nicht
+    +1; bei AM4 zusätzlich nur mit GDM off), tWR läuft auf AM5 in
+    6er-Schritten (z.B. 48→54→60, nicht +1), tRRD_S/L-Anpassungen fehlte der
+    Hinweis auf die Abhängigkeit von tFAW (muss mitgezogen werden, +4),
+    tREFI-Richtung war invertiert (senken = häufigerer Refresh = stabiler,
+    nicht erhöhen), tRC wurde separat von tRAS/tRP behandelt statt als deren
+    Summe (tRC = tRAS + tRP).
+  - Alle betroffenen Einträge in DIAGNOSIS[] (Code) und der Diagnosetabelle
+    (README) synchron korrigiert: DepChain/PtrChase (tCL+2 statt +1),
+    BitReversal/HammerStorm/RowCross (tFAW+4 ergänzt), RMWStorm/WriteStorm
+    (tWR-6er-Schrittweite), RefreshStr/Hammer (tREFI senken statt erhöhen),
+    BankConfl (tRC als tRAS+tRP), SeqStorm/SeqStormInv (tRFC+15, ≈5ns bei
+    6000 MT/s).
+
+3.6 — Icon eingebettet
+  - Von einem Community-Mitglied gestaltetes Pixelart-Logo (Widder rammt
+    DDR5-Riegel) als Windows-.exe-Icon eingebettet: aus der 512px-PNG ein
+    Multi-Resolution-.ico (16/32/48/64/128/256px) erzeugt, per windres +
+    .rc-Ressourcendatei in die .exe eingelinkt. .rsrc-Sektion im Binary
+    nachgewiesen (~130 KB).
+  - Logo zusätzlich oben im README eingefügt (zentriert, referenziert als
+    assets/RAMpage.png).
+  - .rc-Datei später wieder aus dem Projekt-Ordner entfernt (wird bei Bedarf
+    automatisch neu erzeugt, kein eigenständig zu pflegendes Asset) — nur
+    die .ico-Bilddatei bleibt als tatsächliches Asset relevant.
+
+3.7 — GB/s-Live-Anzeige
+  - Globaler Byte-Zähler (g_bytes_done) ergänzt, den jede der 23
+    Testfunktionen an der Stelle inkrementiert, wo tatsächlich Speicher
+    gelesen/geschrieben wird — mit der jeweils korrekten, testspezifischen
+    Datenmenge (volle Buffer-Scans bei z.B. Random/WriteStorm, gefensterte
+    Mengen bei DepChain/PtrChase/FabricChain, Boundary-Zonen bei
+    ShareStorm), nicht einer pauschalen Schätzung anhand der Iterationszahl
+    — die Tests unterscheiden sich um Größenordnungen darin, wie viele Daten
+    pro Iteration bewegt werden.
+  - Anzeige in der Fortschrittszeile berechnet aus Δ Bytes / Δ Zeit zwischen
+    den 500ms-Refreshes.
+  - Cache-Line-Layout des neuen Zählers geprüft: liegt nur mit dem ohnehin
+    bereits jede Iteration atomar beschriebenen g_iter_done in derselben
+    Line, nicht mit dem für die Testterminierung kritischen
+    g_stop/g_errors-Paar (41 KB entfernt) — keine neue Kontention auf dem
+    kritischen Pfad.
+  - Bei der Instrumentierung von HammerStorm fiel durch einen zu weit
+    greifenden String-Replace versehentlich die Zeile `hctx.stop = 1;`
+    heraus — dadurch hätte der Aggressor-Subthread beim regulären Testende
+    nie zum Stoppen signalisiert werden können, pthread_join() wäre für
+    immer blockiert. Im 23-Test-Regressionslauf vor Auslieferung gefunden
+    (Fortschritt blieb bei ~83% stehen statt zu terminieren) und gefixt,
+    bevor irgendein Build ausgeliefert wurde.
+
+3.8 — Gleitender Mittelwert + Gesamtdurchschnitt für GB/s-Anzeige
+  - Motivation: die in 3.7 eingeführte Momentanmessung (Δ Bytes / Δ Zeit
+    zwischen zwei 500ms-Refreshes) sprang bei jedem Test stark hin und her —
+    einzelne Iterationen unterschiedlicher Länge (v.a. bei Tests mit
+    Row-/Permutation-Aufbau) erzeugen kurzfristig sehr unterschiedliche
+    Momentanraten, ohne dass sich am tatsächlichen Durchsatz etwas ändert.
+  - Fix Live-Anzeige: gleitender Mittelwert der letzten 10 Samples (Ringpuffer
+    aus 10 doubles, alle ~500ms ein neuer Wert, älteste wird überschrieben).
+    Glättet die Anzeige während des Laufs sichtbar, ohne echte
+    Durchsatzänderungen (z.B. Phasenwechsel innerhalb eines Tests) komplett
+    zu verschleiern.
+  - Zusätzlich: nach jedem abgeschlossenen Test wird eine separate
+    "Ø X.X GB/s über Ys"-Zeile ausgegeben — berechnet aus
+    Gesamt-Bytes/Gesamt-Zeit über die KOMPLETTE Testlaufzeit, nicht aus den
+    letzten 10 Samples. Das ist der eigentlich belastbare Wert für
+    Vergleiche zwischen Testläufen oder Systemen, unabhängig von der
+    Glättungsfensterbreite der Live-Anzeige.
+  - Randnotiz zur Byte-Instrumentierung aus 3.7: bei der Erweiterung um die
+    Zähler wurde in test_hammerstorm() bei einem Zwischen-Edit versehentlich
+    die Zeile `hctx.stop = 1;` mitentfernt (String-Replace hat mehr erfasst
+    als beabsichtigt). Dadurch wäre der Aggressor-Subthread beim normalen
+    Testende nie zum Stoppen signalisiert worden — pthread_join() hätte für
+    immer blockiert, HammerStorm wäre bei jedem regulären (nicht durch
+    Fehler/Ctrl+C beendeten) Lauf hängen geblieben. Der 23-Test-
+    Regressionslauf vor Auslieferung hat das Hängenbleiben bei HammerStorm
+    aufgedeckt (Fortschritt blieb bei ~83% stehen statt zu terminieren);
+    Fix bestand im Wiedereinfügen der Zeile. Betraf nur einen internen
+    Zwischenstand, nie einen ausgelieferten Build.
+
+
+
