@@ -277,64 +277,109 @@ static uint64_t xorshift64(uint64_t *state)
  * wuerde. Sub-Varianten (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) sind deshalb
  * explizit mit aufgefuehrt statt ueber Prefix abgeleitet.
  *
- * Die Loesungsvorschlaege sind bewusst generisch/konservativ (Timing +1,
- * Spannung "leicht" erhoehen) — sie ersetzen kein systematisches OC-Tuning,
- * sondern geben nur die erste sinnvolle Stellschraube vor. */
-static const struct { const char *name; const char *cause; const char *fix; } DIAGNOSIS[] = {
+ * Loesung ist in 4 Unterkategorien aufgeteilt:
+ *   timings    - welche Timing(s) ggf. Schuld sind
+ *   voltages   - welche Spannungen ggf. angepasst werden koennen
+ *   misc       - Sonstiges (FCLK, Kuehlung, etc.)
+ *   resistance - welche Widerstaende (RTT/ProcODT etc.) ggf. angepasst werden koennen
+ *
+ * Aktueller Stand: nur "timings" ist befuellt (1:1 aus der bisherigen
+ * einzelnen Loesungs-Spalte uebernommen). voltages/misc/resistance sind
+ * bewusst noch leer ("") - Platzhalter, bis die detaillierte Tabelle
+ * (Primary/Secondary Timings, Voltages, Drive Strength, Signal Conditioning,
+ * Termination, Fabric, Cooling) final ist. Ein leeres Feld wird in der
+ * Ausgabe als "-" dargestellt. */
+typedef struct {
+    const char *name;
+    const char *cause;
+    const char *timings;
+    const char *voltages;
+    const char *misc;
+    const char *resistance;
+} DiagEntry;
+
+static const DiagEntry DIAGNOSIS[] = {
     { "DepChain",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal",
-                       "tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1" },
+                       "tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1",
+                       "", "", "" },
     { "PtrChase",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal",
-                       "tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1" },
+                       "tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1",
+                       "", "", "" },
     { "BitReversal",  "Adressbit-Fehler, Dual-Channel-Interleave-Problem",
-                       "tRRD_S/tRRD_L +1 und tFAW +4 (tFAW haengt von tRRD ab) oder VDDIO_MEM/VDDQ leicht erhoehen" },
+                       "tRRD_S/tRRD_L +1 und tFAW +4 (tFAW haengt von tRRD ab) oder VDDIO_MEM/VDDQ leicht erhoehen",
+                       "", "", "" },
     { "RMWStorm",     "Write-Combining-Buffer-Fehler, tWR zu eng",
-                       "tWR in 6er-Schritten lockern (z.B. 48 -> 54 -> 60)" },
+                       "tWR in 6er-Schritten lockern (z.B. 48 -> 54 -> 60)",
+                       "", "", "" },
     { "HammerStorm",  "IMC-Command-Queue-Ueberlauf, tRRD zu eng",
-                       "tRRD_S / tRRD_L +1 und tFAW +4" },
+                       "tRRD_S / tRRD_L +1 und tFAW +4",
+                       "", "", "" },
     { "CacheEvict",   "Write-Back-Timing-Problem, tWTR zu eng",
-                       "tWTR_S / tWTR_L +1" },
+                       "tWTR_S / tWTR_L +1",
+                       "", "", "" },
     { "WriteStorm",   "tWR / tWTR zu eng, IMC-Write-Queue-Ueberlauf",
-                       "tWR in 6er-Schritten lockern (z.B. 48 -> 54 -> 60), danach tWTR_S / tWTR_L +1" },
+                       "tWR in 6er-Schritten lockern (z.B. 48 -> 54 -> 60), danach tWTR_S / tWTR_L +1",
+                       "", "", "" },
     { "FabricFld",    "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur",
-                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen",
+                       "", "", "" },
     { "ProdCons",     "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur",
-                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen",
+                       "", "", "" },
     { "FabChain",     "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten",
-                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen",
+                       "", "", "" },
     { "LLCThrash",    "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten",
-                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen",
+                       "", "", "" },
     { "ShareStorm",   "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten",
-                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen",
+                       "", "", "" },
     { "RefreshStr",   "tREFI zu aggressiv, Retention-Problem (temperaturabhaengig)",
-                       "tREFI senken (haeufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow)" },
+                       "tREFI senken (haeufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow)",
+                       "", "", "" },
     { "BusTurn",      "tRDWR / tWRRD zu eng - Bus-Kollision bei Richtungswechsel",
-                       "tRDWR / tWRRD +1" },
+                       "tRDWR / tWRRD +1",
+                       "", "", "" },
     { "RdRdStr",      "tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng",
-                       "tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1" },
+                       "tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1",
+                       "", "", "" },
     { "WrWrStr",      "tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng",
-                       "tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1" },
+                       "tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1",
+                       "", "", "" },
     { "BankConfl",    "tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last",
-                       "tRP / tRAS +1 und tRC +1/2 (tRC = tRAS + tRP)" },
+                       "tRP / tRAS +1 und tRC +1/2 (tRC = tRAS + tRP)",
+                       "", "", "" },
     { "TLBStress",    "Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff",
-                       "Primaere Timings lockern (tCL/tRCD/tRP) oder VDD/VDDQ leicht erhoehen" },
+                       "Primaere Timings lockern (tCL/tRCD/tRP) oder VDD/VDDQ leicht erhoehen",
+                       "", "", "" },
     { "SeqStorm",     "tRFC zu eng, IMC-Write-Buffer-Ueberlauf",
-                       "tRFC +15 (bei 6000 MT/s ca. 5 ns) - bei Hynix-Chips mit 120-160ns Basis meist unproblematisch" },
+                       "tRFC +15 (bei 6000 MT/s ca. 5 ns) - bei Hynix-Chips mit 120-160ns Basis meist unproblematisch",
+                       "", "", "" },
     { "SeqStormInv",  "tRFC zu eng, IMC-Write-Buffer-Ueberlauf",
-                       "tRFC +15 (bei 6000 MT/s ca. 5 ns) - bei Hynix-Chips mit 120-160ns Basis meist unproblematisch" },
+                       "tRFC +15 (bei 6000 MT/s ca. 5 ns) - bei Hynix-Chips mit 120-160ns Basis meist unproblematisch",
+                       "", "", "" },
     { "RowCross",     "tRAS / tRC / tRRD_S zu aggressiv",
-                       "tRAS / tRC / tRRD_S +1, ggf. zusaetzlich tFAW +4" },
+                       "tRAS / tRC / tRRD_S +1, ggf. zusaetzlich tFAW +4",
+                       "", "", "" },
     { "TwoLaneHi",    "Dual-Channel-Synchronisation, Sub-Channel-Timing",
-                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen",
+                       "", "", "" },
     { "TwoLaneLo",    "Dual-Channel-Synchronisation, Sub-Channel-Timing",
-                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen",
+                       "", "", "" },
     { "TwoLaneSwHi",  "Dual-Channel-Synchronisation, Sub-Channel-Timing",
-                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen",
+                       "", "", "" },
     { "TwoLaneSwLo",  "Dual-Channel-Synchronisation, Sub-Channel-Timing",
-                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen",
+                       "", "", "" },
     { "Hammer",       "Refresh-Marginal, tREFI zu aggressiv",
-                       "tREFI senken (haeufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow)" },
+                       "tREFI senken (haeufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow)",
+                       "", "", "" },
     { "Random",       "Allgemeine Datenkorruption, breites Timing-Spektrum",
-                       "Primaere Timings lockern und Tests einzeln nachtesten, oder VDD/VDDQ leicht erhoehen" },
+                       "Primaere Timings lockern und Tests einzeln nachtesten, oder VDD/VDDQ leicht erhoehen",
+                       "", "", "" },
 };
 #define NUM_DIAGNOSIS (sizeof(DIAGNOSIS) / sizeof(DIAGNOSIS[0]))
 
@@ -346,12 +391,20 @@ static const char *diagnose_cause(const char *name)
     return "Unbekannter Test - siehe README fuer Details";
 }
 
-static const char *diagnose_fix(const char *name)
+/* Liefert den Diagnose-Eintrag fuer name, oder NULL wenn nicht gefunden.
+ * Leere Felder ("") stehen fuer "noch nicht befuellt" - der Aufrufer zeigt
+ * dafuer "-" an statt einer leeren Zeile. */
+static const DiagEntry *diagnose_lookup(const char *name)
 {
     for (size_t i = 0; i < NUM_DIAGNOSIS; i++)
         if (strcmp(name, DIAGNOSIS[i].name) == 0)
-            return DIAGNOSIS[i].fix;
-    return "Siehe README fuer allgemeine Tuning-Hinweise";
+            return &DIAGNOSIS[i];
+    return NULL;
+}
+
+static const char *dash_if_empty(const char *s)
+{
+    return (s && s[0]) ? s : "-";
 }
 
 static void log_error(int tid, const char *name, uint64_t off,
@@ -386,7 +439,11 @@ static void log_error(int tid, const char *name, uint64_t off,
         strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
 
         const char *cause = diagnose_cause(name);
-        const char *fix   = diagnose_fix(name);
+        const DiagEntry *diag = diagnose_lookup(name);
+        const char *timings    = diag ? dash_if_empty(diag->timings)    : "-";
+        const char *voltages   = diag ? dash_if_empty(diag->voltages)   : "-";
+        const char *misc       = diag ? dash_if_empty(diag->misc)       : "-";
+        const char *resistance = diag ? dash_if_empty(diag->resistance) : "-";
 
         fprintf(stderr,
                 "\n\033[1;31m"
@@ -398,18 +455,28 @@ static void log_error(int tid, const char *name, uint64_t off,
                 "       Expect  : 0x%016" PRIx64 "\n"
                 "       Got     : 0x%016" PRIx64 "\n"
                 "       Vermutung: %s\n"
-                "       Loesung : %s\n"
+                "       Loesung:\n"
+                "         Timings   : %s\n"
+                "         Voltages  : %s\n"
+                "         Misc      : %s\n"
+                "         Resistance: %s\n"
                 "       Log     : %s\n"
                 "\033[0m",
-                ts, name, tid, off, exp, got, cause, fix, g_logpath);
+                ts, name, tid, off, exp, got, cause,
+                timings, voltages, misc, resistance, g_logpath);
 
         if (g_logfile) {
             fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
                     "  exp=0x%016" PRIx64 "  got=0x%016" PRIx64
                     "  time=%s\n"
                     "       Vermutete Ursache: %s\n"
-                    "       Moegliche Loesung: %s\n",
-                    tid, name, off, exp, got, ts, cause, fix);
+                    "       Moegliche Loesung:\n"
+                    "         Timings   : %s\n"
+                    "         Voltages  : %s\n"
+                    "         Misc      : %s\n"
+                    "         Resistance: %s\n",
+                    tid, name, off, exp, got, ts, cause,
+                    timings, voltages, misc, resistance);
             fflush(g_logfile);
         }
         g_stop = 1;

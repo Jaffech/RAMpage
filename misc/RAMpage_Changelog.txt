@@ -446,5 +446,6 @@ RAMpage Changelog (erweitert, technisch)
     Fix bestand im Wiedereinfügen der Zeile. Betraf nur einen internen
     Zwischenstand, nie einen ausgelieferten Build.
 
-
+3.9: Erweiterung des Error Logs um Timing, Voltage, Resistance, Misc
+3.10: Anpassung des Error Logs mit der richtigen Kategorisierung was bereits bekannt ist
 
