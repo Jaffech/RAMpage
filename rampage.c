@@ -269,40 +269,71 @@ static uint64_t xorshift64(uint64_t *state)
     return x;
 }
 
-/* Wahrscheinliche Ursache pro Test — Spiegel der README-Tabelle
- * "Was der Test-Name bei einem Fehler verrät", damit man das nicht mehr
- * manuell nachschlagen muss. Exakter String-Vergleich (keine Prefix-
- * Heuristik), da z.B. "Hammer" sonst fälschlich auf "HammerStorm" matchen
- * würde. Sub-Varianten (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) sind deshalb
- * explizit mit aufgeführt statt über Prefix abgeleitet. */
-static const struct { const char *name; const char *cause; } DIAGNOSIS[] = {
-    { "DepChain",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal" },
-    { "PtrChase",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal" },
-    { "BitReversal",  "Adressbit-Fehler, Dual-Channel-Interleave-Problem" },
-    { "RMWStorm",     "Write-Combining-Buffer-Fehler, tWR zu eng" },
-    { "HammerStorm",  "IMC-Command-Queue-Ueberlauf, tRRD zu eng" },
-    { "CacheEvict",   "Write-Back-Timing-Problem, tWTR zu eng" },
-    { "WriteStorm",   "tWR / tWTR zu eng, IMC-Write-Queue-Ueberlauf" },
-    { "FabricFld",    "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur" },
-    { "ProdCons",     "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur" },
-    { "FabChain",     "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten" },
-    { "LLCThrash",    "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten" },
-    { "ShareStorm",   "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten" },
-    { "RefreshStr",   "tREFI zu aggressiv, Retention-Problem (temperaturabhaengig)" },
-    { "BusTurn",      "tRDWR / tWRRD zu eng - Bus-Kollision bei Richtungswechsel" },
-    { "RdRdStr",      "tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng" },
-    { "WrWrStr",      "tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng" },
-    { "BankConfl",    "tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last" },
-    { "TLBStress",    "Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff" },
-    { "SeqStorm",     "tRFC zu eng, IMC-Write-Buffer-Ueberlauf" },
-    { "SeqStormInv",  "tRFC zu eng, IMC-Write-Buffer-Ueberlauf" },
-    { "RowCross",     "tRAS / tRC / tRRD_S zu aggressiv" },
-    { "TwoLaneHi",    "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
-    { "TwoLaneLo",    "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
-    { "TwoLaneSwHi",  "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
-    { "TwoLaneSwLo",  "Dual-Channel-Synchronisation, Sub-Channel-Timing" },
-    { "Hammer",       "Refresh-Marginal, tREFI zu aggressiv" },
-    { "Random",       "Allgemeine Datenkorruption, breites Timing-Spektrum" },
+/* Wahrscheinliche Ursache + moegliche Loesung pro Test — Spiegel der README-
+ * Tabelle "Was der Test-Name bei einem Fehler verraet", damit man das nicht
+ * mehr manuell nachschlagen muss. Exakter String-Vergleich (keine Prefix-
+ * Heuristik), da z.B. "Hammer" sonst faelschlich auf "HammerStorm" matchen
+ * wuerde. Sub-Varianten (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) sind deshalb
+ * explizit mit aufgefuehrt statt ueber Prefix abgeleitet.
+ *
+ * Die Loesungsvorschlaege sind bewusst generisch/konservativ (Timing +1,
+ * Spannung "leicht" erhoehen) — sie ersetzen kein systematisches OC-Tuning,
+ * sondern geben nur die erste sinnvolle Stellschraube vor. */
+static const struct { const char *name; const char *cause; const char *fix; } DIAGNOSIS[] = {
+    { "DepChain",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal",
+                       "tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1" },
+    { "PtrChase",     "Primaere Timings (tCL, tRCD) zu eng - Latenz-Marginal",
+                       "tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1" },
+    { "BitReversal",  "Adressbit-Fehler, Dual-Channel-Interleave-Problem",
+                       "tRRD_S/tRRD_L +1 und tFAW +4 (tFAW haengt von tRRD ab) oder VDDIO_MEM/VDDQ leicht erhoehen" },
+    { "RMWStorm",     "Write-Combining-Buffer-Fehler, tWR zu eng",
+                       "tWR in 6er-Schritten lockern (z.B. 48 -> 54 -> 60)" },
+    { "HammerStorm",  "IMC-Command-Queue-Ueberlauf, tRRD zu eng",
+                       "tRRD_S / tRRD_L +1 und tFAW +4" },
+    { "CacheEvict",   "Write-Back-Timing-Problem, tWTR zu eng",
+                       "tWTR_S / tWTR_L +1" },
+    { "WriteStorm",   "tWR / tWTR zu eng, IMC-Write-Queue-Ueberlauf",
+                       "tWR in 6er-Schritten lockern (z.B. 48 -> 54 -> 60), danach tWTR_S / tWTR_L +1" },
+    { "FabricFld",    "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur",
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+    { "ProdCons",     "FCLK-Marginal - Infinity Fabric instabil oder in Fehlerkorrektur",
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+    { "FabChain",     "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten",
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+    { "LLCThrash",    "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten",
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+    { "ShareStorm",   "FCLK-Marginal - Retry-Kapazitaet des Fabric ueberschritten",
+                       "FCLK-Takt senken oder SoC-Spannung (VDDCR_SOC) erhoehen" },
+    { "RefreshStr",   "tREFI zu aggressiv, Retention-Problem (temperaturabhaengig)",
+                       "tREFI senken (haeufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow)" },
+    { "BusTurn",      "tRDWR / tWRRD zu eng - Bus-Kollision bei Richtungswechsel",
+                       "tRDWR / tWRRD +1" },
+    { "RdRdStr",      "tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng",
+                       "tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1" },
+    { "WrWrStr",      "tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng",
+                       "tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1" },
+    { "BankConfl",    "tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last",
+                       "tRP / tRAS +1 und tRC +1/2 (tRC = tRAS + tRP)" },
+    { "TLBStress",    "Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff",
+                       "Primaere Timings lockern (tCL/tRCD/tRP) oder VDD/VDDQ leicht erhoehen" },
+    { "SeqStorm",     "tRFC zu eng, IMC-Write-Buffer-Ueberlauf",
+                       "tRFC +15 (bei 6000 MT/s ca. 5 ns) - bei Hynix-Chips mit 120-160ns Basis meist unproblematisch" },
+    { "SeqStormInv",  "tRFC zu eng, IMC-Write-Buffer-Ueberlauf",
+                       "tRFC +15 (bei 6000 MT/s ca. 5 ns) - bei Hynix-Chips mit 120-160ns Basis meist unproblematisch" },
+    { "RowCross",     "tRAS / tRC / tRRD_S zu aggressiv",
+                       "tRAS / tRC / tRRD_S +1, ggf. zusaetzlich tFAW +4" },
+    { "TwoLaneHi",    "Dual-Channel-Synchronisation, Sub-Channel-Timing",
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+    { "TwoLaneLo",    "Dual-Channel-Synchronisation, Sub-Channel-Timing",
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+    { "TwoLaneSwHi",  "Dual-Channel-Synchronisation, Sub-Channel-Timing",
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+    { "TwoLaneSwLo",  "Dual-Channel-Synchronisation, Sub-Channel-Timing",
+                       "Sub-Channel-Timings angleichen, VDDQ/VDDIO_MEM leicht erhoehen" },
+    { "Hammer",       "Refresh-Marginal, tREFI zu aggressiv",
+                       "tREFI senken (haeufigerer Refresh = stabiler) oder RAM-Temperatur senken (Airflow)" },
+    { "Random",       "Allgemeine Datenkorruption, breites Timing-Spektrum",
+                       "Primaere Timings lockern und Tests einzeln nachtesten, oder VDD/VDDQ leicht erhoehen" },
 };
 #define NUM_DIAGNOSIS (sizeof(DIAGNOSIS) / sizeof(DIAGNOSIS[0]))
 
@@ -312,6 +343,14 @@ static const char *diagnose_cause(const char *name)
         if (strcmp(name, DIAGNOSIS[i].name) == 0)
             return DIAGNOSIS[i].cause;
     return "Unbekannter Test - siehe README fuer Details";
+}
+
+static const char *diagnose_fix(const char *name)
+{
+    for (size_t i = 0; i < NUM_DIAGNOSIS; i++)
+        if (strcmp(name, DIAGNOSIS[i].name) == 0)
+            return DIAGNOSIS[i].fix;
+    return "Siehe README fuer allgemeine Tuning-Hinweise";
 }
 
 static void log_error(int tid, const char *name, uint64_t off,
@@ -346,6 +385,7 @@ static void log_error(int tid, const char *name, uint64_t off,
         strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
 
         const char *cause = diagnose_cause(name);
+        const char *fix   = diagnose_fix(name);
 
         fprintf(stderr,
                 "\n\033[1;31m"
@@ -357,16 +397,18 @@ static void log_error(int tid, const char *name, uint64_t off,
                 "       Expect  : 0x%016" PRIx64 "\n"
                 "       Got     : 0x%016" PRIx64 "\n"
                 "       Vermutung: %s\n"
+                "       Loesung : %s\n"
                 "       Log     : %s\n"
                 "\033[0m",
-                ts, name, tid, off, exp, got, cause, g_logpath);
+                ts, name, tid, off, exp, got, cause, fix, g_logpath);
 
         if (g_logfile) {
             fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
                     "  exp=0x%016" PRIx64 "  got=0x%016" PRIx64
                     "  time=%s\n"
-                    "       Vermutete Ursache: %s\n",
-                    tid, name, off, exp, got, ts, cause);
+                    "       Vermutete Ursache: %s\n"
+                    "       Moegliche Loesung: %s\n",
+                    tid, name, off, exp, got, ts, cause, fix);
             fflush(g_logfile);
         }
         g_stop = 1;
