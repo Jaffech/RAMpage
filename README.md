@@ -21,7 +21,7 @@ Optionen:
   -t <n>    Threads (Standard: Anzahl logischer CPUs)
   -p <n>    Durchläufe – komplette Testsuiten (Standard: 2)
   -d <sec>  Sekunden pro Test pro Durchlauf (Standard: 300 = 5 min)
-  -T <list> Kommagetrennte Test-Indizes (0–23, Standard: alle)
+  -T <list> Kommagetrennte Test-Indizes (0–19, Standard: alle)
   -l        Verfügbare Tests auflisten
   -h        Hilfe
 ```
@@ -33,17 +33,17 @@ Optionen:
 sudo ./ramstress -d 300 -T 0,1,2,3,4,5,6,7,8,9
 ```
 
-**Standardtest – alle Tests, 2 Passes (~4 h):**
+**Standardtest – alle Tests, 2 Passes (~3,3 h):**
 ```bash
 sudo ./ramstress
 ```
 
-**Overnight-Burnin (~12 h):**
+**Overnight-Burnin (~10 h):**
 ```bash
 sudo ./ramstress -p 3 -d 600
 ```
 
-## Tests (Index 0–23, sortiert nach Härtegrad)
+## Tests (Index 0–19, sortiert nach Härtegrad)
 
 | #  | Name        | Was wird getestet |
 |----|-------------|-------------------|
@@ -65,12 +65,8 @@ sudo ./ramstress -p 3 -d 600
 | 15 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
 | 16 | RowCross    | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
 | 17 | TwoLane     | Dual-Buffer-Interleave — DDR5 Sub-Channel-IMC (2×32 bit) |
-| 18 | Stride      | Variabler Stride R/W — IMC-Prefetcher, tRCD/tRP unter nicht-linearer Last |
-| 19 | Hammer      | Row-Hammer-Aggressor-Stress — Refresh-Marginals |
-| 20 | Invert      | Schreiben → in-place invertieren → verifizieren |
-| 21 | Random      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
-| 22 | WalkBit     | Walking 0 und Walking 1 durch alle Bits |
-| 23 | BitFade     | Retention-Test — Schreiben, kurze Pause, Verifizieren |
+| 18 | Hammer      | Isolierter Row-Hammer-Aggressor-Stress — Refresh-Marginals ohne anderen Traffic |
+| 19 | Random      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
 
 ## Fehlerverhalten
 
@@ -99,11 +95,8 @@ Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 | SeqStorm            | tRFC zu eng, IMC-Write-Buffer-Überlauf |
 | RowCross            | tRAS / tRC / tRRD_S zu aggressiv |
 | TwoLane             | Dual-Channel-Synchronisation, Sub-Channel-Timing |
-| Stride / Invert     | Klassische Timing-Instabilität (tCL, tRCD, tRP) |
-| Random              | Allgemeine Datenkorruption, breites Timing-Spektrum |
 | Hammer              | Refresh-Marginal, tREFI zu aggressiv |
-| WalkBit             | VDD(Q) zu niedrig — einzelne Bits kippen weg |
-| BitFade             | Retention-Problem, tREFI zu aggressiv |
+| Random              | Allgemeine Datenkorruption, breites Timing-Spektrum |
 
 ## Exit-Codes
 
@@ -114,7 +107,7 @@ Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 
 - Root ist nicht zwingend erforderlich, wird aber empfohlen (größerer Testpuffer)
 - Alle anderen speicherintensiven Anwendungen vorher schließen
-- Reihenfolge: jeder Pass läuft Test 0–23 komplett durch, dann beginnt Pass 2 —
+- Reihenfolge: jeder Pass läuft Test 0–19 komplett durch, dann beginnt Pass 2 —
   thermische Coverage ist damit gewährleistet (spätere Passes laufen auf warmen DIMMs)
 - RefreshStr (Test 9) ist bewusst in der Mitte platziert — greift bei warmem RAM
   besser als kalt, da Retention-Fehler temperaturabhängig sind

@@ -191,37 +191,6 @@ static void print_progress(int pass, int total_passes, const char *test,
  * TEST FUNCTIONS
  * ========================================================================= */
 
-/* --- 0. Walking Bit ------------------------------------------------------- */
-static uint64_t test_walking_bit(ThreadCtx *ctx)
-{
-    uint64_t *p = (uint64_t *)ctx->buf;
-    size_t    n = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-
-    do {
-        for (int invert = 0; invert < 2 && !g_stop; invert++) {
-            for (int bit = 0; bit < 64 && !g_stop; bit++) {
-                uint64_t pat = (uint64_t)1 << bit;
-                if (invert) pat = ~pat;
-                for (size_t i = 0; i < n; i++) p[i] = pat;
-                flush_buffer(ctx->buf, ctx->size);
-                for (size_t i = 0; i < n && !g_stop; i++) {
-                    if (p[i] != pat) {
-                        log_error(ctx->thread_id, "WalkBit",
-                                  i*8, pat, p[i]);
-                        err++;
-                    }
-                }
-            }
-        }
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-
-    ctx->errors += err;
-    return err;
-}
-
 /* --- 1. Random ------------------------------------------------------------ */
 static uint64_t test_random(ThreadCtx *ctx)
 {
@@ -240,37 +209,6 @@ static uint64_t test_random(ThreadCtx *ctx)
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
                 log_error(ctx->thread_id, "Random", i*8, exp, p[i]);
-                err++;
-            }
-        }
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-
-    ctx->errors += err;
-    return err;
-}
-
-/* --- 4. Inversion --------------------------------------------------------- */
-static uint64_t test_inversion(ThreadCtx *ctx)
-{
-    uint64_t *p = (uint64_t *)ctx->buf;
-    size_t    n = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-
-    do {
-        uint64_t seed = ctx->seed ^ (iter * 0xC0FFEE00DEADBEEFULL)
-                                  ^ ((uint64_t)ctx->thread_id << 32);
-        uint64_t s = seed;
-        for (size_t i = 0; i < n; i++) p[i] = xorshift64(&s);
-        flush_buffer(ctx->buf, ctx->size);
-        for (size_t i = 0; i < n; i++) p[i] = ~p[i];
-        flush_buffer(ctx->buf, ctx->size);
-        s = seed;
-        for (size_t i = 0; i < n && !g_stop; i++) {
-            uint64_t exp = ~xorshift64(&s);
-            if (p[i] != exp) {
-                log_error(ctx->thread_id, "Invert", i*8, exp, p[i]);
                 err++;
             }
         }
@@ -323,87 +261,6 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 hammer_done:;
-
-    ctx->errors += err;
-    return err;
-}
-
-/* --- 7. Bit-Fade ---------------------------------------------------------- */
-static uint64_t test_bitfade(ThreadCtx *ctx)
-{
-    uint64_t *p = (uint64_t *)ctx->buf;
-    size_t    n = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 200000000L };
-
-    do {
-        uint64_t fill = (iter & 1) ? 0ULL : 0xFFFFFFFFFFFFFFFFULL;
-        memset(ctx->buf, (iter & 1) ? 0x00 : 0xFF, ctx->size);
-        flush_buffer(ctx->buf, ctx->size);
-        nanosleep(&ts, NULL);
-        for (size_t i = 0; i < n && !g_stop; i++) {
-            if (p[i] != fill) {
-                log_error(ctx->thread_id, "BitFade", i*8, fill, p[i]);
-                err++;
-            }
-        }
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-
-    ctx->errors += err;
-    return err;
-}
-
-/* --- 8. Stride Access -----------------------------------------------------
- * Stresst IMC-Prefetcher und Command-Scheduling unter nicht-linearem
- * Zugriffsmuster. Variiert Stride zwischen Iterationen (64/128/256/512B).
- * Deckt tRCD/tRP-Fehler auf die bei sequentiellem Zugriff verborgen bleiben.
- * ---------------------------------------------------------------------- */
-static uint64_t test_stride(ThreadCtx *ctx)
-{
-    uint64_t *p = (uint64_t *)ctx->buf;
-    size_t    n = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-
-    /* stride sizes in uint64_t words: 8B, 16B, 32B, 64B, 128B, 256B, 512B */
-    static const size_t strides[] = { 1, 2, 4, 8, 16, 32, 64 };
-    const int nstrides = (int)(sizeof(strides)/sizeof(strides[0]));
-
-    do {
-        size_t   stride = strides[iter % nstrides];
-        uint64_t key    = ctx->seed ^ (iter * 0xABCDEF0123456789ULL);
-
-        /* Write with stride */
-        for (size_t i = 0; i < n; i += stride)
-            p[i] = (uint64_t)i ^ key;
-        flush_buffer(ctx->buf, ctx->size);
-
-        /* Read back with same stride */
-        for (size_t i = 0; i < n && !g_stop; i += stride) {
-            uint64_t exp = (uint64_t)i ^ key;
-            if (p[i] != exp) {
-                log_error(ctx->thread_id, "Stride", i*8, exp, p[i]);
-                err++;
-            }
-        }
-
-        /* Reverse-stride read (forces different row activation order) */
-        if (!g_stop) {
-            size_t last = ((n-1) / stride) * stride;
-            for (size_t i = last; i < n && !g_stop; i -= stride) {
-                uint64_t exp = (uint64_t)i ^ key;
-                if (p[i] != exp) {
-                    log_error(ctx->thread_id, "StrideRev", i*8, exp, p[i]);
-                    err++;
-                }
-                if (i < stride) break;
-            }
-        }
-
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
     return err;
@@ -1902,13 +1759,9 @@ static const struct {
     { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm     },
     { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross     },
     { "TwoLane",    "Dual-buffer interleave (DDR5 sub-channel IMC)",              test_twolane      },
-    { "Stride",     "Variable stride R/W (IMC prefetcher, tRCD/tRP)",             test_stride       },
     { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer    },
-    { "Invert",     "Write → invert in-place → verify",                           test_inversion    },
     { "Random",     "Pseudo-random data (new seed each iter)",                    test_random       },
     /* --- Lightest --- */
-    { "WalkBit",    "Walking 0/1 through all bits",                               test_walking_bit  },
-    { "BitFade",    "Retention/bit-fade (write, pause, verify)",                  test_bitfade      },
 };
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
 
