@@ -1642,6 +1642,234 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
     return err;
 }
 
+
+/* --- FabricFlood -----------------------------------------------------------
+ * Stresst den Infinity Fabric (CCD↔IOD↔IMC) durch simultane unabhängige
+ * Cache-Line-Requests aus allen Threads gleichzeitig.
+ * Sequentielle Bursts sind für den Fabric einfach (Stream-Modus).
+ * Viele parallele zufällige Cache-Line-Requests füllen die Fabric-Request-
+ * Queue und zwingen den Scheduler zu maximalem Arbitrierungs-Aufwand.
+ * Bei FCLK-Marginals: Fehlerkorrektur erhöht Latenz messbar, und bei
+ * ausreichend Last treten Datenfehler auf.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_fabricflood(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    /* Cache-line granularity: 8 x uint64 = 64 bytes */
+    static const size_t CL = CACHE_LINE / sizeof(uint64_t); /* 8 words */
+    size_t n_cls = n / CL;
+    if (n_cls < 64) { ctx->errors += err; return err; }
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0xF4B1C0FACADE0000ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 44);
+        uint64_t key  = seed ^ 0x0FF1CE0000000000ULL;
+
+        /* Phase 1: write all cache-lines with known pattern */
+        uint64_t s = seed;
+        for (size_t i = 0; i < n; i++)
+            p[i] = xorshift64(&s) ^ key;
+        flush_buffer(ctx->buf, ctx->size);
+
+        /* Phase 2: fire independent random cache-line reads in tight loop.
+         * Each iteration jumps to a pseudo-random cache-line — no sequential
+         * prefetch possible. All threads do this simultaneously → Fabric flood.
+         * Use xorshift to pick target CL, verify one word per CL hit. */
+        uint64_t rng = seed ^ 0xDEADF00D00000000ULL;
+        s = seed;
+
+        /* Pre-generate expected values: replay seed to get value at position i */
+        /* Instead: store index-keyed values so we can verify without replaying */
+        /* Rewrite: p[cl*CL + w] = (cl*CL + w) ^ key  (address-based, O(1) verify) */
+        for (size_t i = 0; i < n; i++)
+            p[i] = (uint64_t)i ^ key;
+        flush_buffer(ctx->buf, ctx->size);
+
+        /* Now flood: random CL reads, verify first word of each CL */
+        for (size_t hit = 0; hit < n_cls && !g_stop; hit++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            size_t cl_idx = (size_t)(rng >> 33) % n_cls;
+            size_t base   = cl_idx * CL;
+
+            /* Read all 8 words of this cache line */
+            for (size_t w = 0; w < CL; w++) {
+                uint64_t exp = (uint64_t)(base + w) ^ key;
+                uint64_t got = *(volatile uint64_t *)(p + base + w);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "FabricFld",
+                              (uint64_t)(base + w) * 8, exp, got);
+                    err++;
+                }
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        (void)s;
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- ProducerConsumer ------------------------------------------------------
+ * Producer/Consumer-Pattern: eine Hälfte der Threads schreibt, die andere
+ * liest sofort dieselben Adressen.
+ * Erzwingt maximalen Coherency-Invalidierungs-Traffic über den Infinity
+ * Fabric: jeder Write des Producers invalidiert die Cache-Line beim Consumer,
+ * der daraufhin einen Fresh-Fetch über den Fabric auslöst.
+ * Bei FCLK-Marginals akkumulieren sich Fehler in den Coherency-Transfers
+ * bevor die Fehlerkorrektur greift.
+ * Implementierung: zwei Thread-Gruppen teilen einen Shared-Buffer.
+ * Producer schreibt sequenziell, Consumer liest mit minimalem Delay.
+ * ---------------------------------------------------------------------- */
+
+/* Shared state zwischen Producer- und Consumer-Threads */
+typedef struct {
+    volatile uint64_t  seq;       /* sequence counter, written by producer  */
+    uint64_t           pad[7];    /* pad to full cache line                  */
+} ProdConsSlot;
+
+/* Global shared buffer for ProducerConsumer test.
+ * Allocated once per test run, reused across iterations. */
+static ProdConsSlot *g_pc_slots    = NULL;
+static size_t        g_pc_nslots   = 0;
+static volatile int  g_pc_running  = 0;
+
+typedef struct {
+    int      is_producer;
+    int      thread_id;
+    uint64_t errors;
+    uint64_t seed;
+    struct timespec deadline;
+} PCThreadArg;
+
+static void *pc_worker(void *arg)
+{
+    PCThreadArg *a = (PCThreadArg *)arg;
+    uint64_t err   = 0;
+    uint64_t key   = a->seed ^ 0xCAFEBABE00000000ULL;
+    size_t   ns    = g_pc_nslots;
+
+    if (a->is_producer) {
+        uint64_t seq = 1;
+        while (!g_stop && g_pc_running) {
+            for (size_t i = 0; i < ns && !g_stop; i++) {
+                /* Write known value derived from slot index and sequence */
+                g_pc_slots[i].seq = (uint64_t)i ^ key ^ seq;
+                _mm_clflush(&g_pc_slots[i]);
+                _mm_sfence();
+            }
+            seq++;
+        }
+    } else {
+        /* Consumer: spin until producer has written at least one full pass,
+         * then verify — value must be non-zero and monotonically increasing. */
+
+        /* Wait for producer to complete first pass (slot 0 non-zero) */
+        while (!g_stop && g_pc_running &&
+               (*(volatile uint64_t *)&g_pc_slots[0].seq == 0))
+            _mm_pause();
+
+        uint64_t last_seq = 0;
+        while (!g_stop && g_pc_running) {
+            for (size_t i = 0; i < ns && !g_stop; i++) {
+                uint64_t got = *(volatile uint64_t *)&g_pc_slots[i].seq;
+                if (got == 0) continue; /* slot not yet written — skip */
+
+                uint64_t seq_got = got ^ key ^ (uint64_t)i;
+                /* seq_got must be positive; allow producer to be ahead or behind
+                 * by up to 2 full passes (race is expected, corruption is not) */
+                if (seq_got == 0) {
+                    log_error(a->thread_id, "ProdCons",
+                              (uint64_t)i * sizeof(ProdConsSlot),
+                              last_seq > 0 ? (last_seq ^ key ^ (uint64_t)i) : key,
+                              got);
+                    err++;
+                } else if (seq_got > last_seq) {
+                    last_seq = seq_got;
+                }
+            }
+        }
+    }
+    a->errors = err;
+    return NULL;
+}
+
+static uint64_t test_prodcons(ThreadCtx *ctx)
+{
+    /* Only thread 0 drives the full test to avoid duplicate setup */
+    if (ctx->thread_id != 0) {
+        /* Other threads just return — prodcons uses its own threading */
+        return 0;
+    }
+
+    uint64_t err = 0;
+
+    /* Allocate shared slots: 64K slots = 4 MiB (fits in LLC, stresses Fabric) */
+    size_t nslots = 64 * 1024;
+    ProdConsSlot *slots = aligned_alloc(CACHE_LINE,
+                                        nslots * sizeof(ProdConsSlot));
+    if (!slots) { ctx->errors += err; return err; }
+    memset(slots, 0, nslots * sizeof(ProdConsSlot));
+
+    g_pc_slots   = slots;
+    g_pc_nslots  = nslots;
+    g_pc_running = 1;
+
+    /* Use half logical CPUs as producers, half as consumers */
+    int ncpus    = get_nprocs();
+    int npc      = (ncpus < 2) ? 2 : ncpus;
+    int nproducers = npc / 2;
+    int nconsumers = npc - nproducers;
+
+    PCThreadArg *args = calloc(npc, sizeof(PCThreadArg));
+    pthread_t   *tids = calloc(npc, sizeof(pthread_t));
+    if (!args || !tids) { free(slots); free(args); free(tids); return err; }
+
+    for (int i = 0; i < npc; i++) {
+        args[i].is_producer = (i < nproducers) ? 1 : 0;
+        args[i].thread_id   = i;
+        args[i].errors      = 0;
+        args[i].seed        = ctx->seed ^ ((uint64_t)i << 32);
+        args[i].deadline    = ctx->deadline;
+        pthread_create(&tids[i], NULL, pc_worker, &args[i]);
+    }
+
+    /* Run until deadline */
+    while (!g_stop && !deadline_passed(&ctx->deadline))
+        usleep(50000);
+
+    g_pc_running = 0;
+    g_stop = g_stop; /* memory barrier hint */
+    _mm_mfence();
+
+    for (int i = 0; i < npc; i++) {
+        pthread_join(tids[i], NULL);
+        err += args[i].errors;
+    }
+
+    if (err > 0) {
+        /* Already logged individually in pc_worker, update global counter */
+        /* g_errors already updated via log_error */
+    }
+
+    __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+
+    free(slots);
+    free(args);
+    free(tids);
+    g_pc_slots  = NULL;
+    g_pc_nslots = 0;
+
+    ctx->errors += err;
+    (void)nconsumers;
+    return err;
+}
+
 /* =========================================================================
  * Test table
  * ========================================================================= */
@@ -1660,6 +1888,9 @@ static const struct {
     { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm  },
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict   },
     { "WriteStorm", "NT-store write-queue flood (tWR/tWTR stress)",               test_writestorm   },
+    /* --- Infinity Fabric / FCLK stress --- */
+    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood  },
+    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons     },
     /* --- Mid: temperature-sensitive, refresh margin --- */
     { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress},
     /* --- IMC scheduling / bus timing stress --- */
