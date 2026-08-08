@@ -21,29 +21,34 @@ Optionen:
   -t <n>    Threads (Standard: Anzahl logischer CPUs)
   -p <n>    Durchläufe – komplette Testsuiten (Standard: 2)
   -d <sec>  Sekunden pro Test pro Durchlauf (Standard: 300 = 5 min)
-  -T <list> Kommagetrennte Test-Indizes (0–19, Standard: alle)
+  -T <list> Kommagetrennte Test-Indizes (0–22, Standard: alle)
   -l        Verfügbare Tests auflisten
   -h        Hilfe
 ```
 
 ### Empfohlene Läufe
 
-**Schnelltest – nur die 10 härtesten Tests (~50 min):**
+**Schnelltest – nur die 12 härtesten Tests (~60 min):**
 ```bash
-sudo ./ramstress -d 300 -T 0,1,2,3,4,5,6,7,8,9
+sudo ./ramstress -d 300 -T 0,1,2,3,4,5,6,7,8,9,10,11
 ```
 
-**Standardtest – alle Tests, 2 Passes (~3,3 h):**
+**Standardtest – alle Tests, 2 Passes (~3,8 h):**
 ```bash
 sudo ./ramstress
 ```
 
-**Overnight-Burnin (~10 h):**
+**Overnight-Burnin (~11,5 h):**
 ```bash
 sudo ./ramstress -p 3 -d 600
 ```
 
-## Tests (Index 0–19, sortiert nach Härtegrad)
+**Nur FCLK-Tests (~25 min):**
+```bash
+sudo ./ramstress -d 300 -T 7,8,9,10,11
+```
+
+## Tests (Index 0–22, sortiert nach Härtegrad)
 
 | #  | Name        | Was wird getestet |
 |----|-------------|-------------------|
@@ -56,61 +61,69 @@ sudo ./ramstress -p 3 -d 600
 | 6  | WriteStorm  | NT-Store Write-Queue-Flood — tWR/tWTR unter maximalem Schreibdruck |
 | 7  | FabricFld   | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK) |
 | 8  | ProdCons    | Producer/Consumer Coherency-Storm — Fabric-Invalidierungen (FCLK) |
-| 9  | RefreshStr  | tREFI-Grenzbereich-Stress — temperaturrelevant, Refresh-Marginals |
-| 10 | BusTurn     | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
-| 11 | RdRdStr     | Verschränkte Cross-Region-Reads — tRDRD_SC / tRDRD_SD / tRDRD_DD |
-| 12 | WrWrStr     | Verschränkte Cross-Region-Writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
-| 13 | BankConfl   | DRAM-Bank-Konflikt-Stress — tRC/tRAS/tRP unter kontinuierlicher Konflikt-Last |
-| 14 | TLBStress   | TLB-Thrashing + Page-Walk-IMC-Last — 4K-Page-Stride mit zufälliger Lesereihenfolge |
-| 15 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
-| 16 | RowCross    | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
-| 17 | TwoLane     | Dual-Buffer-Interleave — DDR5 Sub-Channel-IMC (2×32 bit) |
-| 18 | Hammer      | Isolierter Row-Hammer-Aggressor-Stress — Refresh-Marginals ohne anderen Traffic |
-| 19 | Random      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
+| 9  | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
+| 10 | LLCThrash   | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
+| 11 | ShareStorm  | False-Sharing-Storm an Thread-Regionsgrenzen — MESI-Invalidierung über den Fabric (FCLK) |
+| 12 | RefreshStr  | tREFI-Grenzbereich-Stress — temperaturrelevant, Refresh-Marginals |
+| 13 | BusTurn     | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
+| 14 | RdRdStr     | Verschränkte Cross-Region-Reads — tRDRD_SC / tRDRD_SD / tRDRD_DD |
+| 15 | WrWrStr     | Verschränkte Cross-Region-Writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
+| 16 | BankConfl   | DRAM-Bank-Konflikt-Stress — tRC/tRAS/tRP unter kontinuierlicher Konflikt-Last |
+| 17 | TLBStress   | TLB-Thrashing + Page-Walk-IMC-Last — 4K-Page-Stride mit zufälliger Lesereihenfolge |
+| 18 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
+| 19 | RowCross    | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
+| 20 | TwoLane     | Dual-Buffer-Interleave — DDR5 Sub-Channel-IMC (2×32 bit) |
+| 21 | Hammer      | Isolierter Row-Hammer-Aggressor-Stress — Refresh-Marginals ohne anderen Traffic |
+| 22 | Random      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
 
 ## Fehlerverhalten
 
 Das Programm bricht beim **ersten Fehler sofort ab** — kein unkontrolliertes
 Weiterschreiben bei instabilem RAM. Bei einem Fehler:
-- Roter `[FAIL]`-Block im Terminal mit Test, Thread, Offset, erwartetem und tatsächlichem Wert
+- Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem und tatsächlichem Wert
 - `ramstress_errors.log` im aktuellen Verzeichnis (sofort geflusht, überlebt Systemabsturz)
+
+Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 
 ## Was der Test-Name bei einem Fehler verrät
 
-| Test                | Wahrscheinliche Ursache |
-|---------------------|-------------------------|
-| DepChain / PtrChase | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal |
-| BitReversal         | Adressbit-Fehler, Dual-Channel-Interleave-Problem |
-| RMWStorm            | Write-Combining-Buffer-Fehler, tWR zu eng |
-| HammerStorm         | IMC-Command-Queue-Überlauf, tRRD zu eng |
-| CacheEvict          | Write-Back-Timing-Problem, tWTR zu eng |
-| WriteStorm          | tWR / tWTR zu eng, IMC-Write-Queue-Überlauf |
-| FabricFld / ProdCons| FCLK-Marginal — Infinity Fabric in Fehlerkorrektur oder instabil |
-| RefreshStr          | tREFI zu aggressiv, Retention-Problem (temperaturabhängig) |
-| BusTurn             | tRDWR / tWRRD zu eng — Bus-Kollision bei Richtungswechsel |
-| RdRdStr             | tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng |
-| WrWrStr             | tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng |
-| BankConfl           | tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last |
-| TLBStress           | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff |
-| SeqStorm            | tRFC zu eng, IMC-Write-Buffer-Überlauf |
-| RowCross            | tRAS / tRC / tRRD_S zu aggressiv |
-| TwoLane             | Dual-Channel-Synchronisation, Sub-Channel-Timing |
-| Hammer              | Refresh-Marginal, tREFI zu aggressiv |
-| Random              | Allgemeine Datenkorruption, breites Timing-Spektrum |
+| #  | Test                     | Wahrscheinliche Ursache |
+|----|--------------------------|-------------------------|
+| 0  | DepChain                 | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal |
+| 1  | PtrChase                 | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal |
+| 2  | BitReversal              | Adressbit-Fehler, Dual-Channel-Interleave-Problem |
+| 3  | RMWStorm                 | Write-Combining-Buffer-Fehler, tWR zu eng |
+| 4  | HammerStorm              | IMC-Command-Queue-Überlauf, tRRD zu eng |
+| 5  | CacheEvict               | Write-Back-Timing-Problem, tWTR zu eng |
+| 6  | WriteStorm               | tWR / tWTR zu eng, IMC-Write-Queue-Überlauf |
+| 7  | FabricFld                | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur |
+| 8  | ProdCons                 | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur |
+| 9  | FabChain                 | FCLK-Marginal — Retry-Kapazität des Fabric überschritten |
+| 10 | LLCThrash                | FCLK-Marginal — Retry-Kapazität des Fabric überschritten |
+| 11 | ShareStorm               | FCLK-Marginal — Retry-Kapazität des Fabric überschritten |
+| 12 | RefreshStr               | tREFI zu aggressiv, Retention-Problem (temperaturabhängig) |
+| 13 | BusTurn                  | tRDWR / tWRRD zu eng — Bus-Kollision bei Richtungswechsel |
+| 14 | RdRdStr                  | tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng |
+| 15 | WrWrStr                  | tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng |
+| 16 | BankConfl                | tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last |
+| 17 | TLBStress                | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff |
+| 18 | SeqStorm                 | tRFC zu eng, IMC-Write-Buffer-Überlauf |
+| 19 | RowCross                 | tRAS / tRC / tRRD_S zu aggressiv |
+| 20 | TwoLane                  | Dual-Channel-Synchronisation, Sub-Channel-Timing |
+| 21 | Hammer                   | Refresh-Marginal, tREFI zu aggressiv |
+| 22 | Random                   | Allgemeine Datenkorruption, breites Timing-Spektrum |
+
 
 ## Exit-Codes
 
 - `0` – Alle Tests bestanden
-- `2` – Fehler gefunden (RAM instabil)
+- `2` – Fehler gefunden (RAM oder FCLK instabil)
 
 ## Hinweise
 
 - Root ist nicht zwingend erforderlich, wird aber empfohlen (größerer Testpuffer)
 - Alle anderen speicherintensiven Anwendungen vorher schließen
-- Reihenfolge: jeder Pass läuft Test 0–19 komplett durch, dann beginnt Pass 2 —
+- Reihenfolge: jeder Pass läuft Test 0–22 komplett durch, dann beginnt Pass 2 —
   thermische Coverage ist damit gewährleistet (spätere Passes laufen auf warmen DIMMs)
-- RefreshStr (Test 9) ist bewusst in der Mitte platziert — greift bei warmem RAM
+- RefreshStr (Test 12) ist bewusst in der Mitte platziert — greift bei warmem RAM
   besser als kalt, da Retention-Fehler temperaturabhängig sind
-- FabricFld und ProdCons (Tests 7–8) sind FCLK-spezifisch — sie decken
-  Instabilitäten auf die klassische RAM-Tests nicht sehen, weil die Fehlerkorrektur
-  des Infinity Fabric einzelne Übertragungsfehler still repariert

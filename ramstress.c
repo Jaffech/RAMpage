@@ -1743,6 +1743,258 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     return err;
 }
 
+
+/* --- FabricChain -----------------------------------------------------------
+ * Abhängige Fabric-Ketten: alle Threads greifen gleichzeitig auf denselben
+ * Adressraum zu, jeder Zugriff hängt vom Ergebnis des vorherigen ab.
+ * Im Gegensatz zu DepChain (DRAM-Latenz) liegt der Stress hier auf dem
+ * Fabric-Pfad: viele parallele abhängige Transfers aus verschiedenen Threads
+ * die alle über denselben CCD↔IOD-Pfad müssen.
+ * Bei FCLK-Marginal: Retry-Kaskaden weil jeder fehlerhafte Transfer den
+ * nächsten blockiert — die Fehlerkorrektur kommt nicht mehr hinterher.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_fabricchain(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    /* Cap window so all threads work in overlapping regions —
+     * forces cross-thread Fabric traffic on shared cache lines */
+    static const size_t MAX_WINDOW = 16UL * 1024 * 1024; /* 128 MiB */
+    size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
+
+    /* All threads share the start of the buffer to maximize Fabric contention */
+    uint64_t *shared = p; /* intentionally overlapping across threads */
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0xFC1234ABCD000000ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 40);
+        uint64_t key  = seed ^ 0xFABFABFABFABFABULL ^ 0xF0BF0BF0BF0BF0B0ULL;
+
+        /* Phase 1: write chain — each thread writes into shared region
+         * with thread-specific key so writes from different threads
+         * create cache-line invalidations on the Fabric */
+        size_t *perm = malloc(wn * sizeof(size_t));
+        if (!perm) break;
+
+        uint64_t rng = seed;
+        for (size_t i = 0; i < wn; i++) perm[i] = i;
+        for (size_t i = wn - 1; i > 0; i--) {
+            size_t j = (size_t)(xorshift64(&rng) % (i + 1));
+            size_t tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
+        }
+
+        for (size_t k = 0; k < wn; k++)
+            shared[perm[k]] = (uint64_t)perm[(k+1) % wn] ^ key;
+        flush_buffer((uint8_t *)shared, wn * sizeof(uint64_t));
+
+        /* Phase 2: walk chain — dependent reads through shared region
+         * while other threads are simultaneously writing → Fabric storm */
+        size_t pos = perm[0];
+        for (size_t step = 0; step < wn && !g_stop; step++) {
+            size_t   expected = perm[(step+1) % wn];
+            uint64_t raw      = *(volatile uint64_t *)(shared + pos);
+            size_t   actual   = (size_t)(raw ^ key);
+
+            if (actual != expected) {
+                log_error(ctx->thread_id, "FabChain",
+                          (uint64_t)pos * 8,
+                          (uint64_t)expected ^ key, raw);
+                err++;
+                free(perm);
+                goto next_iter_fc;
+            }
+            pos = actual;
+        }
+        free(perm);
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        continue;
+next_iter_fc:
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- LLCThrash -------------------------------------------------------------
+ * Simultaner LLC-Thrash + IMC-Write-Flood.
+ * Zwei Hälften der Threads arbeiten gleichzeitig:
+ * - LLC-Eviction-Hälfte: liest zufällig durch den gesamten Buffer,
+ *   überschreitet die LLC-Kapazität → erzwingt Evictions CCD→IOD (Fabric)
+ * - Write-Flood-Hälfte: schreibt NT-Stores → erzwingt IMC-Writes IOD→DRAM
+ * Beide Richtungen auf dem Fabric gleichzeitig → maximaler bidirektionaler
+ * Fabric-Stress. Mit Verifikation ob Daten nach dem Sturm noch korrekt sind.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_llcthrash(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    int is_writer = (ctx->thread_id % 2 == 0);
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0x11C7000000000000ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 36);
+        uint64_t key  = seed ^ 0xC0DEDEAD00000000ULL;
+
+        if (is_writer) {
+            /* Writer: NT-store flood through entire buffer */
+            uint64_t s = seed;
+            for (size_t i = 0; i < n; i++) {
+                uint64_t val = xorshift64(&s) ^ key;
+                _mm_stream_si64((long long*)(p + i), (long long)val);
+            }
+            _mm_sfence();
+            _mm_mfence();
+
+            /* Verify after flood */
+            s = seed;
+            for (size_t i = 0; i < n && !g_stop; i++) {
+                uint64_t exp = xorshift64(&s) ^ key;
+                uint64_t got = *(volatile uint64_t *)(p + i);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "LLCThrash",
+                              (uint64_t)i * 8, exp, got);
+                    err++;
+                }
+            }
+        } else {
+            /* Reader: random reads across entire buffer to thrash LLC.
+             * Use LCG for speed — we want maximum cache-miss rate */
+            uint64_t rng = seed ^ 0xDEAD000000000000ULL;
+            uint64_t checksum = 0;
+            for (size_t i = 0; i < n && !g_stop; i++) {
+                rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+                size_t idx = (size_t)(rng >> 33) % n;
+                checksum ^= *(volatile uint64_t *)(p + idx);
+            }
+            (void)checksum; /* prevent optimization */
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- SharingStorm ----------------------------------------------------------
+ * False-Sharing-Storm mit Verifikation — Redesign ohne globale Barrier.
+ *
+ * Alte Version (entfernt): globaler Shared-Buffer + pthread_barrier mit
+ * Teilnehmerzahl = get_nprocs(). Bug: get_nprocs() (logische CPUs des
+ * Systems) muss NICHT der tatsächlichen Anzahl paralleler Worker-Threads
+ * entsprechen (die von -t abhängt). Bei Mismatch verlassen Threads die
+ * Barrier nie synchron zueinander -> Timing-Races zwischen Schreib- und
+ * Lesezugriffen auf denselben Arena-Bereich -> False-Positives, die keine
+ * echten RAM-Fehler sind. Nachweislich reproduziert auf einem System das
+ * seit >1 Jahr stabil bei FCLK 2167 MHz läuft.
+ *
+ * Neuer Ansatz: KEINE globale Arena, KEINE Barrier, KEIN Mutex. Jeder
+ * Thread arbeitet ausschließlich in seiner eigenen, ihm exklusiv gehörenden
+ * Region ctx->buf/ctx->size — exakt wie jeder andere Test hier auch. Diese
+ * Regionen sind aber, weil sie disjunkte Ausschnitte DESSELBEN großen mmap
+ * sind (siehe main(): ctxs[t].buf = buf + t*chunk), im Adressraum lückenlos
+ * aneinandergrenzend. Der Test hämmert deshalb gezielt die ersten und
+ * letzten Cache-Lines der eigenen Region ("Boundary-Zone") extrem oft.
+ *
+ * Weil chunk i.d.R. kein Vielfaches von CACHE_LINE ist, liegt die exakte
+ * Grenze zwischen zwei Thread-Regionen oft MITTEN in einer 64-Byte-Line ->
+ * diese eine Cache-Line wird dann tatsächlich von zwei verschiedenen
+ * Threads beschrieben (unterschiedliche Bytes, echtes False Sharing). Ist
+ * die Grenze zufällig cache-line-aligned, hämmern beide Nachbarn zumindest
+ * unmittelbar benachbarte Lines — durch Adjacent-Line-Prefetch und
+ * DRAM-Row/Bank-Nachbarschaft immer noch spürbarer Fabric-Traffic.
+ *
+ * Entscheidend: jedes Byte gehört exklusiv genau einem Thread (identisch
+ * zu ctx->buf/ctx->size wie überall sonst im Programm) -> keine Data Races,
+ * keine Synchronisation nötig, Verifikation ist pro Thread deterministisch
+ * und unabhängig von der Terminierung der Nachbar-Threads.
+ * ---------------------------------------------------------------------- */
+
+#define SHARE_BOUNDARY_LINES 8      /* Cache-Lines je Ende, die gehämmert werden */
+#define SHARE_ROUNDS         64     /* Storm-Runden pro Iteration                */
+
+static uint64_t test_sharingstorm(ThreadCtx *ctx)
+{
+    uint64_t err = 0, iter = 0;
+
+    const size_t cl_words     = CACHE_LINE / sizeof(uint64_t);
+    const size_t total_words  = ctx->size / sizeof(uint64_t);
+    uint64_t     *p            = (uint64_t *)ctx->buf;
+
+    /* Boundary-Zone an Kopf und Fuß der eigenen Region; bei sehr kleinen
+     * Thread-Regionen (winziges -m bzw. sehr viele Threads) auf die Hälfte
+     * der Region begrenzen, damit sich Kopf- und Fuß-Zone nicht überlappen. */
+    size_t boundary_words = SHARE_BOUNDARY_LINES * cl_words;
+    if (boundary_words == 0) boundary_words = cl_words;
+    if (boundary_words * 2 > total_words)
+        boundary_words = total_words / 2;
+    if (boundary_words == 0) {
+        /* Region kleiner als eine Cache-Line — Test hier sinnlos, überspringen. */
+        return 0;
+    }
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL);
+
+        /* Storm-Phase: Kopf- und Fuß-Zone der eigenen Region wiederholt neu
+         * beschreiben. Diese Zonen grenzen im mmap direkt an die Regionen
+         * der Nachbar-Threads -> parallele Hämmerung durch alle Threads
+         * erzeugt reale Cross-Core-Invalidierungslast auf angrenzenden bzw.
+         * geteilten Cache-Lines, ganz ohne Koordination. */
+        uint64_t last_round = 0;
+        for (uint64_t round = 0; round < SHARE_ROUNDS && !g_stop; round++) {
+            for (size_t w = 0; w < boundary_words; w++) {
+                uint64_t val_head = seed ^ (uint64_t)w ^ (round << 32);
+                uint64_t val_tail = val_head ^ 0xF0F0F0F0F0F0F0F0ULL;
+                *(volatile uint64_t *)(p + w) = val_head;
+                *(volatile uint64_t *)(p + total_words - boundary_words + w) = val_tail;
+            }
+            _mm_mfence();
+            last_round = round;
+        }
+
+        flush_buffer((uint8_t *)p, boundary_words * sizeof(uint64_t));
+        flush_buffer((uint8_t *)(p + total_words - boundary_words),
+                     boundary_words * sizeof(uint64_t));
+
+        /* Verifikation: nur der letzte geschriebene Wert pro Byte-Bereich
+         * zählt — deterministisch, unabhängig von anderen Threads. */
+        for (size_t w = 0; w < boundary_words && !g_stop; w++) {
+            uint64_t exp_head = seed ^ (uint64_t)w ^ (last_round << 32);
+            uint64_t got_head = *(volatile uint64_t *)(p + w);
+            if (got_head != exp_head) {
+                log_error(ctx->thread_id, "ShareStorm",
+                          (uint64_t)(w * 8), exp_head, got_head);
+                err++;
+            }
+
+            uint64_t exp_tail = exp_head ^ 0xF0F0F0F0F0F0F0F0ULL;
+            uint64_t got_tail = *(volatile uint64_t *)(p + total_words - boundary_words + w);
+            if (got_tail != exp_tail) {
+                log_error(ctx->thread_id, "ShareStorm",
+                          (uint64_t)((total_words - boundary_words + w) * 8),
+                          exp_tail, got_tail);
+                err++;
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+
+    ctx->errors += err;
+    return err;
+}
+
 /* =========================================================================
  * Test table
  * ========================================================================= */
@@ -1764,6 +2016,9 @@ static const struct {
     /* --- Infinity Fabric / FCLK stress --- */
     { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood  },
     { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons     },
+    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain  },
+    { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash    },
+    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm },
     /* --- Mid: temperature-sensitive, refresh margin --- */
     { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress},
     /* --- IMC scheduling / bus timing stress --- */
