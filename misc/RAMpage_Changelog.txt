@@ -374,6 +374,15 @@ RAMpage Changelog (kompakt, technisch)
     aufgefüllt).
   - Preset [1] "Quick Test" umbenannt in "Quick & Dirty" (Werte
     unverändert: 120s/Test, 2 Iterationen, Tests 0-11).
-  - Verifiziert: alle Trennlinien reichen jetzt bis zur Iterations-Spalte,
-    Umbenennung greift überall (Preset-Zeile, Actual-Testsettings-Anzeige
-    nach Auswahl) -- Linux + Windows unter Wine, je 0 Warnings.
+
+4.8 — Bugfix: "Free RAM" auf Linux stark unterschätzt
+  - Gemeldeter Bug: Menü zeigte 6.5 GB freies RAM, obwohl laut fastfetch/
+    `free -h` ca. 20 GB verfügbar waren. Root Cause: sysinfo().freeram
+    zählt nur strikt unbenutzte Seiten (= /proc/meminfo "MemFree"), NICHT
+    den reklaimbaren Seiten-Cache/Buffer -- auf einem System mit viel
+    Disk-Cache (normal und von Linux gewollt) massiv zu niedrig.
+  - Fix: ram_get_free_bytes() liest jetzt /proc/meminfo "MemAvailable"
+    (Kernel-Schätzung inkl. reklaimbarem Cache, seit Linux 3.14 vorhanden,
+    exakt das was `free -h`/fastfetch anzeigen). Fallback auf
+    sysinfo().freeram falls /proc/meminfo nicht lesbar ist oder das Feld
+    fehlt (sehr alter Kernel).

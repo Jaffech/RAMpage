@@ -164,6 +164,29 @@ static void ram_free_buffer(void *p, size_t size)
 
 static size_t ram_get_free_bytes(void)
 {
+    /* sysinfo().freeram zaehlt NUR strikt unbenutzte Seiten (entspricht
+     * /proc/meminfo "MemFree") -- reklaimbarer Seiten-Cache/Buffer zaehlt
+     * NICHT mit. Auf einem System mit viel Disk-Cache (normal und von
+     * Linux gewollt) unterschaetzt das den tatsaechlich nutzbaren RAM
+     * massiv (z.B. 6.5 GB statt ~20 GB laut User-Report, `free -h`
+     * zeigte "available" korrekt). Fix: /proc/meminfo "MemAvailable"
+     * lesen (Kernel-Schaetzung inkl. reklaimbarem Cache, seit Linux
+     * 3.14 vorhanden, exakt was `free -h`/fastfetch anzeigen). Fallback
+     * auf sysinfo().freeram falls /proc/meminfo aus irgendeinem Grund
+     * nicht lesbar ist oder das Feld fehlt (sehr alter Kernel). */
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            unsigned long kb;
+            if (sscanf(line, "MemAvailable: %lu kB", &kb) == 1) {
+                fclose(f);
+                return (size_t)kb * 1024;
+            }
+        }
+        fclose(f);
+    }
+
     struct sysinfo si;
     if (sysinfo(&si) != 0) return 0;
     return (size_t)si.freeram * (size_t)si.mem_unit;
