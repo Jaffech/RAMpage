@@ -564,3 +564,36 @@ RAMpage Changelog (erweitert, technisch)
     per Timeout-Abbruch mit sichtbarem Pass/Test/Deadline-Ausgabe). Windows-
     Build unter Wine mit FCLK-Preset gegengetestet, 0 Warnings auf beiden
     Plattformen.
+
+4.2 — Bugfix: ungültige Menü-Eingabe startete ungewollt einen Testlauf + Custom-Testauswahl
+  - Gemeldeter Bug: User tippte im Menü "-T 1, 2, 3" in Erwartung von
+    CLI-Syntax. atoi() (bis 4.1 zur Auswertung der Selection-Zeile genutzt)
+    gibt bei nicht-numerischem Text klaglos 0 zurück -- und 0 war "Start
+    Test". Ergebnis: ungewollter Testlauf mit der zuvor aktiven
+    Konfiguration (im gemeldeten Fall alle 23 Tests), ohne jede Fehler-
+    meldung. Root Cause: atoi() unterscheidet nicht zwischen "der Text ist
+    die Zahl 0" und "der Text ist gar keine Zahl".
+  - Fix: neue Funktion parse_menu_choice() (strtol-basiert, prüft dass die
+    KOMPLETTE Eingabezeile nach Trimmen eine gültige Ganzzahl ist, sonst
+    Rückgabe "ungültig" statt stillschweigend 0). Ungültige Eingaben zeigen
+    jetzt "Invalid selection." und kehren zum Menü zurück, wie es bei den
+    Ziffern 1-9 schon der Fall war -- kein stiller Fallback mehr auf
+    irgendeine Aktion.
+  - Da der eigentliche Wunsch hinter der Eingabe (Test-Indizes wie bei der
+    CLI -T-Option direkt im Menü setzen) berechtigt ist: neue Menüoption
+    [7] "Custom test selection" -- fragt Komma-getrennte Indizes ab (exakt
+    dieselbe Syntax wie CLI -T, z.B. "0,3,7"), validiert jeden Index
+    einzeln (0 <= idx < NUM_TESTS), ignoriert ungültige Einzelwerte statt
+    die ganze Eingabe zu verwerfen, und lässt bei GAR keinem gültigen Wert
+    die bisherige Test-Auswahl unverändert (mit Hinweis) statt sie
+    stillschweigend zu löschen. Preset-Anzeige wechselt dabei auf "Custom".
+  - line-Puffer im Menü von 64 auf 256 Byte vergrößert (Komma-Listen mit
+    bis zu 23 zweistelligen Indizes brauchen mehr Platz als eine einzelne
+    Menüziffer).
+  - Verifiziert: exakte Reproduktion des gemeldeten Inputs ("-T 1, 2, 3")
+    zeigt jetzt "Invalid selection." statt einen Testlauf zu starten
+    (Linux nativ + Windows unter Wine). Zusätzliche Edge Cases geprüft:
+    leere Zeile, reiner Buchstabentext, und bei [7] eine Mischung aus
+    gültigen/ungültigen/out-of-range-Indizes ("99,-5,abc" -> korrekt als
+    "kein gültiger Index" erkannt, Auswahl unverändert gelassen). 0
+    Warnings auf beiden Plattformen.

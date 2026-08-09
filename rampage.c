@@ -2681,6 +2681,27 @@ static void usage(const char *prog)
         NUM_TESTS-1, prog, prog, prog);
 }
 
+/* Strikte Ganzzahl-Prüfung für Menü-Eingaben. Anders als atoi() gibt diese
+ * Funktion bei ungültiger Eingabe (Buchstaben, CLI-Flags wie "-T 1,2,3",
+ * leere Zeile) NIE still eine 0 zurück -- das hätte sonst ungewollt
+ * "Start Test" ausgelöst (realer Bug: User tippte "-T 1, 2, 3" ins Menü in
+ * Erwartung von CLI-Syntax, atoi() interpretierte das klaglos als 0, und
+ * der Testlauf startete ungefragt mit der zuvor aktiven Konfiguration). */
+static int parse_menu_choice(const char *line, int *out)
+{
+    while (*line == ' ' || *line == '\t') line++;
+    if (*line == '\0' || *line == '\n' || *line == '\r') return 0;
+
+    char *end;
+    long val = strtol(line, &end, 10);
+    if (end == line) return 0; /* kein einziges Ziffernzeichen erkannt */
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
+    if (*end != '\0') return 0; /* Rest der Zeile ist kein reiner Whitespace */
+
+    *out = (int)val;
+    return 1;
+}
+
 /* Presets entsprechen exakt den in README.md dokumentierten CLI-Aufrufen
  * ("Empfohlene Läufe") — nur bequemer auswählbar statt selbst eintippen.
  * Wird NUR gezeigt, wenn das Programm ohne jegliche CLI-Flags gestartet
@@ -2698,7 +2719,7 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
     int    ncpus  = ram_get_ncpus();
     size_t total  = ram_get_total_bytes();
     size_t freeb  = ram_get_free_bytes();
-    char   line[64];
+    char   line[256];
 
     /* Startkonfiguration = "Standard Test"-Preset (Default-Verhalten,
      * identisch zum bisherigen Programmstart ohne Menü). */
@@ -2753,7 +2774,8 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
         printf(COL_BOLD "Tools\n" COL_RESET
                "─────────────────────────────────────────────────────────\n\n");
         printf("  [5] List available tests\n");
-        printf("  [6] Help\n\n");
+        printf("  [6] Help\n");
+        printf("  [7] Custom test selection (indices, like -T)\n\n");
         printf("  [0] Start Test\n");
         printf("  [9] Exit\n\n");
         printf("─────────────────────────────────────────────────────────\n\n");
@@ -2761,7 +2783,8 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
         fflush(stdout);
 
         if (!fgets(line, sizeof(line), stdin)) return 0;
-        int choice = atoi(line);
+        int choice;
+        if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = ungueltig */
 
         switch (choice) {
         case 1: /* Quick Test: die 12 härtesten Tests, Index 0-11, 1 Pass */
@@ -2808,6 +2831,39 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
             continue;
+        case 7: { /* Custom Test Selection, analog zu CLI -T (Komma-Indizes) */
+            printf("\n" COL_BOLD "Enter test indices (comma-separated, e.g. 0,3,7): "
+                   COL_RESET);
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+
+            int new_mask[NUM_TESTS];
+            for (int i = 0; i < NUM_TESTS; i++) new_mask[i] = 0;
+            int any = 0;
+            char *tok = strtok(line, ",");
+            while (tok) {
+                while (*tok == ' ' || *tok == '\t') tok++;
+                char *tend;
+                long idx = strtol(tok, &tend, 10);
+                if (tend != tok && idx >= 0 && idx < NUM_TESTS) {
+                    new_mask[idx] = 1;
+                    any = 1;
+                }
+                tok = strtok(NULL, ",");
+            }
+            if (!any) {
+                printf(COL_YELLOW
+                       "\nNo valid test indices recognized -- selection "
+                       "unchanged.\n" COL_RESET);
+            } else {
+                for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = new_mask[i];
+                active_preset = "Custom";
+            }
+            printf("\nPress Enter to return to menu...");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            continue;
+        }
         case 0:
             return 1;
         case 9:

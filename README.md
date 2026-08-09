@@ -61,16 +61,19 @@ Actual Testsettings
 [4] FCLK Tests         (~25 min)
 [5] List available tests
 [6] Help
+[7] Custom test selection (indices, like -T)
 [0] Start Test
 [9] Exit
 ```
 
 Presets `[1]`–`[4]` setzen nur die Konfiguration (mehrfach wechselbar,
-bevor man startet) — die Settings-Anzeige aktualisiert sich live. `[0]`
-startet den Testlauf mit der aktuell angezeigten Konfiguration, `[9]`
-beendet ohne zu testen. Sobald irgendein Flag übergeben wird (auch nur `-h`
-oder `-l`), erscheint das Menü **nicht** — Skripte und Automation, die feste
-Parameter übergeben, verhalten sich unverändert.
+bevor man startet) — die Settings-Anzeige aktualisiert sich live. `[7]`
+fragt eine Komma-getrennte Liste von Test-Indizes ab, exakt wie die CLI-
+Option `-T` (z. B. `0,3,7`). `[0]` startet den Testlauf mit der aktuell
+angezeigten Konfiguration, `[9]` beendet ohne zu testen. Sobald irgendein
+Flag übergeben wird (auch nur `-h` oder `-l`), erscheint das Menü
+**nicht** — Skripte und Automation, die feste Parameter übergeben,
+verhalten sich unverändert.
 
 **Mit Argumenten**: klassischer CLI-Betrieb, wie gewohnt:
 
