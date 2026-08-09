@@ -629,3 +629,37 @@ RAMpage Changelog (erweitert, technisch)
     Custom-Selection bzw. Help funktionieren nach der Umnummerierung wie
     erwartet, Preset-Zeilen zeigen konsistent formatiert an. Linux + Windows
     (nativ bzw. unter Wine) je 0 Warnings, Verhalten identisch.
+
+4.4 — Est. Time pro Preset, "Edit Settings"-Wizard statt reiner Testauswahl
+  - "Est. Time" pro Preset-Zeile ergänzt, wie gewünscht VOR der Tests-Spalte
+    (Reihenfolge jetzt: Name, Est. Time, Tests, Time/Test, Iterationen).
+    Berechnung: (Time/Test * Anzahl Tests im Preset * Iterationen) / 60,
+    Anzeige als "Xm" unter 60 Minuten, sonst "X.Xh" -- deckt sich mit den
+    in README.md schon länger dokumentierten Richtwerten (Quick ~60 min /
+    1.0h, Standard ~3.8h, Overnight ~11.5h, FCLK ~25 min, Non-FCLK ~1.5h).
+  - Bisherige Lücke: nur die Testauswahl war im Menü frei anpassbar ([7]
+    Custom test selection), RAM%/Time-per-Test/Iterationen dagegen nur
+    über die fixen Presets [1]-[5] erreichbar. [7] ist jetzt ein "Edit
+    Settings"-Assistent, der der Reihe nach alle vier Werte abfragt:
+        RAM Usage [90%]:
+        Time/Test (s) [300]:
+        Iterations [2]:
+        Test indices (comma, 'all') [all]:
+    Enter behält jeweils den aktuellen Wert (kein Zwang, alle vier zu
+    tippen). RAM Usage wird auf 1-100 geklemmt, Time/Test und Iterationen
+    müssen > 0 sein, ungültige Eingaben werden ignoriert (Altwert bleibt).
+    Bei den Testindizes zusätzlich "all" als Kurzform für alle 23 Tests
+    unterstützt; Default-Anzeige des Felds zeigt die aktuell aktive Auswahl
+    entweder als "all" oder als Komma-Liste (neue Hilfsfunktion
+    format_test_mask()) -- man sieht also vor dem Überschreiben, was
+    gerade eingestellt ist. Nach dem Dialog wechselt die Preset-Anzeige auf
+    "Custom", unabhängig davon ob tatsächlich etwas geändert wurde.
+  - Menü-Text [7] entsprechend von "Custom test selection (indices, like
+    -T)" auf "Edit settings (RAM%/Time per Test/Iterations/Tests)"
+    umbenannt. Menü-Nummerierung sonst unverändert ([6] List, [8] Help,
+    [0] Start, [9] Exit).
+  - Verifiziert: kompletter Durchlauf nur mit Enter (alle vier Felder leer)
+    lässt Konfiguration unverändert; gezielte Änderung aller vier Werte
+    (80% / 120s / 5 Iterationen / Tests 3,7,15) wird korrekt übernommen und
+    in "Actual Testsettings" sofort sichtbar -- auf Linux nativ und unter
+    Wine für den Windows-Build, je 0 Warnings.

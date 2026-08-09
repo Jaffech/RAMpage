@@ -55,17 +55,13 @@ Actual Testsettings
   Tests selected : 23 / 23
   Est. total     : ~230 min
 
-[1] Quick Test         (12 hardest tests, ~60 min)
-[2] Standard Test      (All tests, 2 passes, ~3.8 h)
-[3] Overnight Burn-In  (3 passes, 10 min/test, ~11.5 h)
-[4] FCLK Tests         (~25 min)
-[1] Quick Test         Tests 0-11        Time/Test: 300s  Iterations: 1
-[2] Standard Test      Tests 0-22        Time/Test: 300s  Iterations: 2
-[3] Overnight Burn-In  Tests 0-22        Time/Test: 600s  Iterations: 3
-[4] FCLK Tests         Tests 7-11        Time/Test: 300s  Iterations: 1
-[5] Non-FCLK Tests     Tests 0-6,12-22   Time/Test: 300s  Iterations: 1
+[1] Quick Test         Est. Time: 1.0h   Tests 0-11        Time/Test: 300s  Iterations: 1
+[2] Standard Test      Est. Time: 3.8h   Tests 0-22        Time/Test: 300s  Iterations: 2
+[3] Overnight Burn-In  Est. Time: 11.5h  Tests 0-22        Time/Test: 600s  Iterations: 3
+[4] FCLK Tests         Est. Time: 25m    Tests 7-11        Time/Test: 300s  Iterations: 1
+[5] Non-FCLK Tests     Est. Time: 1.5h   Tests 0-6,12-22   Time/Test: 300s  Iterations: 1
 [6] List available tests
-[7] Custom test selection (indices, like -T)
+[7] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [8] Help
 [0] Start Test
 [9] Exit
@@ -73,13 +69,15 @@ Actual Testsettings
 
 Presets `[1]`–`[5]` setzen nur die Konfiguration (mehrfach wechselbar,
 bevor man startet) — die Settings-Anzeige aktualisiert sich live, und die
-Preset-Zeilen selbst zeigen bereits konsistent Testbereich, Time/Test und
-Iterationen. `[7]` fragt eine Komma-getrennte Liste von Test-Indizes ab,
-exakt wie die CLI-Option `-T` (z. B. `0,3,7`). `[0]` startet den Testlauf
-mit der aktuell angezeigten Konfiguration, `[9]` beendet ohne zu testen.
-Sobald irgendein Flag übergeben wird (auch nur `-h` oder `-l`), erscheint
-das Menü **nicht** — Skripte und Automation, die feste Parameter
-übergeben, verhalten sich unverändert.
+Preset-Zeilen selbst zeigen bereits konsistent geschätzte Gesamtzeit,
+Testbereich, Time/Test und Iterationen. `[7]` öffnet einen kleinen
+Assistenten, der der Reihe nach RAM-Nutzung, Time/Test, Iterationen und
+Test-Indizes abfragt — Enter behält jeweils den aktuellen Wert, bei den
+Test-Indizes ist zusätzlich `all` als Kurzform für alle 23 Tests möglich.
+`[0]` startet den Testlauf mit der aktuell angezeigten Konfiguration,
+`[9]` beendet ohne zu testen. Sobald irgendein Flag übergeben wird (auch
+nur `-h` oder `-l`), erscheint das Menü **nicht** — Skripte und
+Automation, die feste Parameter übergeben, verhalten sich unverändert.
 
 **Mit Argumenten**: klassischer CLI-Betrieb, wie gewohnt:
 

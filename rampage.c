@@ -2682,13 +2682,40 @@ static void usage(const char *prog)
 }
 
 /* Einheitliches Zeilenformat für "Recommended Tests" -- immer in derselben
- * Reihenfolge (Name, betroffene Tests, Time/Test, Iterationen), damit auf
- * einen Blick vergleichbar ist, was jedes Preset tatsächlich tut. */
-static void print_preset_line(const char *num, const char *name,
+ * Reihenfolge (Name, geschätzte Gesamtzeit, betroffene Tests, Time/Test,
+ * Iterationen), damit auf einen Blick vergleichbar ist, was jedes Preset
+ * tatsächlich tut und wie lange es dauert. */
+static void print_preset_line(const char *num, const char *name, int ntests,
                                const char *test_range, int secs, int passes)
 {
-    printf("  [%s] %-18s Tests %-10s  Time/Test: %3ds  Iterations: %d\n",
-           num, name, test_range, secs, passes);
+    int  total_min = (secs * ntests * passes) / 60;
+    char est[16];
+    if (total_min < 60) snprintf(est, sizeof(est), "%dm", total_min);
+    else                snprintf(est, sizeof(est), "%.1fh", total_min / 60.0);
+
+    printf("  [%s] %-18s Est. Time: %-6s Tests %-10s  Time/Test: %3ds  Iterations: %d\n",
+           num, name, est, test_range, secs, passes);
+}
+
+/* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 23 aktiv
+ * sind) oder eine Komma-Liste der aktiven Indizes -- als Default-Anzeige
+ * im "Edit Settings"-Dialog, damit man sieht, was man gerade überschreibt. */
+static void format_test_mask(const int *mask, char *buf, size_t buflen)
+{
+    int all = 1;
+    for (int i = 0; i < NUM_TESTS; i++) {
+        if (!mask[i]) { all = 0; break; }
+    }
+    if (all) { snprintf(buf, buflen, "all"); return; }
+
+    buf[0] = '\0';
+    size_t used = 0;
+    for (int i = 0; i < NUM_TESTS; i++) {
+        if (!mask[i]) continue;
+        int n = snprintf(buf + used, buflen - used, used ? ",%d" : "%d", i);
+        if (n < 0 || (size_t)n >= buflen - used) break;
+        used += (size_t)n;
+    }
 }
 
 /* Strikte Ganzzahl-Prüfung für Menü-Eingaben. Anders als atoi() gibt diese
@@ -2776,17 +2803,17 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "─────────────────────────────────────────────────────────\n\n");
-        print_preset_line("1", "Quick Test",        "0-11",     DEFAULT_TEST_SECS, 1);
-        print_preset_line("2", "Standard Test",     "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES);
-        print_preset_line("3", "Overnight Burn-In", "0-22",     600,               3);
-        print_preset_line("4", "FCLK Tests",        "7-11",     DEFAULT_TEST_SECS, 1);
-        print_preset_line("5", "Non-FCLK Tests",    "0-6,12-22",DEFAULT_TEST_SECS, 1);
+        print_preset_line("1", "Quick Test",        12, "0-11",     DEFAULT_TEST_SECS, 1);
+        print_preset_line("2", "Standard Test",     23, "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES);
+        print_preset_line("3", "Overnight Burn-In", 23, "0-22",     600,               3);
+        print_preset_line("4", "FCLK Tests",         5, "7-11",     DEFAULT_TEST_SECS, 1);
+        print_preset_line("5", "Non-FCLK Tests",    18, "0-6,12-22",DEFAULT_TEST_SECS, 1);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
                "─────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
-        printf("  [7] Custom test selection (indices, like -T)\n");
+        printf("  [7] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
         printf("  [8] Help\n\n");
         printf("  [0] Start Test\n");
         printf("  [9] Exit\n\n");
@@ -2844,34 +2871,73 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
             continue;
-        case 7: { /* Custom Test Selection, analog zu CLI -T (Komma-Indizes) */
-            printf("\n" COL_BOLD "Enter test indices (comma-separated, e.g. 0,3,7): "
-                   COL_RESET);
+        case 7: { /* Edit Settings: RAM%, Time/Test, Iterations, Tests --
+                   * Enter behaelt jeweils den aktuellen Wert. Ersetzt die
+                   * vorherige reine "Custom test selection", da bisher nur
+                   * die Testauswahl anpassbar war, RAM%/Time/Test/
+                   * Iterationen aber nur ueber die Presets fix vorgegeben
+                   * waren -- Luecke auf User-Wunsch geschlossen. */
+            char cur_tests[256];
+            format_test_mask(test_mask, cur_tests, sizeof(cur_tests));
+
+            printf("\n" COL_BOLD "Edit Settings" COL_RESET
+                   " (Enter = keep current value)\n\n");
+
+            printf("  RAM Usage [%d%%]: ", *mem_pct);
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
+            { int v; if (parse_menu_choice(line, &v) && v >= 1 && v <= 100) *mem_pct = v; }
 
-            int new_mask[NUM_TESTS];
-            for (int i = 0; i < NUM_TESTS; i++) new_mask[i] = 0;
-            int any = 0;
-            char *tok = strtok(line, ",");
-            while (tok) {
-                while (*tok == ' ' || *tok == '\t') tok++;
-                char *tend;
-                long idx = strtol(tok, &tend, 10);
-                if (tend != tok && idx >= 0 && idx < NUM_TESTS) {
-                    new_mask[idx] = 1;
-                    any = 1;
+            printf("  Time/Test (s) [%d]: ", *test_secs);
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            { int v; if (parse_menu_choice(line, &v) && v > 0) *test_secs = v; }
+
+            printf("  Iterations [%d]: ", *passes);
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            { int v; if (parse_menu_choice(line, &v) && v > 0) *passes = v; }
+
+            printf("  Test indices (comma, 'all') [%s]: ", cur_tests);
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            {
+                char *p = line;
+                while (*p == ' ' || *p == '\t') p++;
+                size_t len = strlen(p);
+                while (len > 0 &&
+                       (p[len - 1] == '\n' || p[len - 1] == '\r' || p[len - 1] == ' '))
+                    p[--len] = '\0';
+
+                if (len == 0) {
+                    /* nichts eingegeben -> Testauswahl bleibt unveraendert */
+                } else if (strcmp(p, "all") == 0) {
+                    for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+                } else {
+                    int new_mask[NUM_TESTS];
+                    for (int i = 0; i < NUM_TESTS; i++) new_mask[i] = 0;
+                    int any = 0;
+                    char *tok = strtok(p, ",");
+                    while (tok) {
+                        while (*tok == ' ' || *tok == '\t') tok++;
+                        char *tend;
+                        long idx = strtol(tok, &tend, 10);
+                        if (tend != tok && idx >= 0 && idx < NUM_TESTS) {
+                            new_mask[idx] = 1;
+                            any = 1;
+                        }
+                        tok = strtok(NULL, ",");
+                    }
+                    if (any) {
+                        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = new_mask[i];
+                    } else {
+                        printf(COL_YELLOW "\n  No valid test indices recognized "
+                               "-- selection unchanged.\n" COL_RESET);
+                    }
                 }
-                tok = strtok(NULL, ",");
             }
-            if (!any) {
-                printf(COL_YELLOW
-                       "\nNo valid test indices recognized -- selection "
-                       "unchanged.\n" COL_RESET);
-            } else {
-                for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = new_mask[i];
-                active_preset = "Custom";
-            }
+
+            active_preset = "Custom";
             printf("\nPress Enter to return to menu...");
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
