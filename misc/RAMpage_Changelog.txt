@@ -531,3 +531,36 @@ RAMpage Changelog (erweitert, technisch)
     HammerStorm-Subset (frühere Hang-Quelle, siehe 3.7/3.8) — läuft
     fehlerfrei durch. Icon-Ressource (.rsrc, ~130 KiB) im Windows-Build via
     objdump verifiziert vorhanden.
+
+4.1 — Menü-Feedback: höhere Logo-Auflösung, Settings-Anzeige, Start/Exit getrennt
+  - Logo-Auflösung von 64x64 auf 120x120 erhöht (LOGO_RGB-Array
+    entsprechend größer, ~150 KiB Quelltext, aber nur ~43 KiB tatsächliche
+    Binärdaten in .rodata) — bei 64x64 war das Motiv laut User "zu wenig
+    Pixel, man erkennt nix". 120x120 ist ein Kompromiss: deutlich schärfer,
+    ohne bei normalen 80-Spalten-Terminals unbrauchbar breit zu werden
+    (Halbblock-Rendering macht daraus 120 Zeichen breit x 60 Zeichenzeilen
+    hoch).
+  - Menü-Semantik geändert: Presets [1]-[4] setzen jetzt NUR die
+    Konfiguration (mem_pct/passes/test_secs/test_mask) und kehren zum Menü
+    zurück, statt sofort zu starten — man kann also mehrfach zwischen
+    Presets wechseln, bevor man loslegt. Neue Trennung: [0] = Start Test
+    (führt den zuletzt gewählten/Default-Preset aus), [9] = Exit ohne zu
+    testen (vorher war [0] = Exit). Return-Wert-Vertrag von
+    run_interactive_menu() an main() unverändert (0 = Exit, 1 = Start),
+    nur die interne Tastenbelegung hat sich verschoben.
+  - Neue Sektion "Actual Testsettings" im Menü, direkt unter "System":
+    zeigt Preset-Name, RAM Usage (%), Time/Test (s), Iterations (= passes),
+    Tests selected (aktiv/gesamt) und geschätzte Gesamtlaufzeit — alles live
+    neu berechnet nach jeder Preset-Auswahl, damit sofort sichtbar ist, was
+    [0] tatsächlich starten würde, bevor man es tut.
+  - Default-Konfiguration beim Menü-Eintritt = "Standard Test"-Preset
+    (identisch zum bisherigen Default-Verhalten ohne Menü), damit reines
+    Bestätigen mit [0] ohne vorherige Preset-Wahl sich exakt wie der alte
+    Default-Lauf verhält.
+  - Verifiziert: Preset-Wechsel aktualisiert die Settings-Anzeige korrekt
+    (mehrfach durchgetestet: 3 -> Overnight-Werte, 1 -> Quick-Werte, 4 ->
+    FCLK-Werte), [9] beendet ohne Testlauf (Exit-Code 0), [0] nach Preset-
+    Wahl startet tatsächlich mit exakt den angezeigten Parametern (verifiziert
+    per Timeout-Abbruch mit sichtbarem Pass/Test/Deadline-Ausgabe). Windows-
+    Build unter Wine mit FCLK-Preset gegengetestet, 0 Warnings auf beiden
+    Plattformen.

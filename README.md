@@ -42,22 +42,33 @@ parallel zur Linux-Version gepflegt, sondern nur bei Bedarf einmalig erzeugt.
 ## Verwendung
 
 **Ohne Argumente**: interaktives Startmenü (Linux & Windows identisch) —
-zeigt System-Infos (CPU, Kerne, RAM) und lässt per Zifferntaste einen der
-vordefinierten Presets wählen, ohne die CLI-Flags von Hand eintippen zu
-müssen:
+zeigt System-Infos (CPU, Kerne, RAM) und die aktuell gewählten
+Testeinstellungen, per Zifferntaste umschaltbar auf einen der
+vordefinierten Presets, ohne die CLI-Flags von Hand eintippen zu müssen:
 
 ```
+Actual Testsettings
+  Preset         : Standard Test
+  RAM Usage      : 90%
+  Time/Test      : 300s
+  Iterations     : 2
+  Tests selected : 23 / 23
+  Est. total     : ~230 min
+
 [1] Quick Test         (12 hardest tests, ~60 min)
 [2] Standard Test      (All tests, 2 passes, ~3.8 h)
 [3] Overnight Burn-In  (3 passes, 10 min/test, ~11.5 h)
 [4] FCLK Tests         (~25 min)
 [5] List available tests
 [6] Help
-[0] Exit
+[0] Start Test
+[9] Exit
 ```
 
-Die Presets entsprechen exakt den unten dokumentierten CLI-Aufrufen unter
-"Empfohlene Läufe". Sobald irgendein Flag übergeben wird (auch nur `-h`
+Presets `[1]`–`[4]` setzen nur die Konfiguration (mehrfach wechselbar,
+bevor man startet) — die Settings-Anzeige aktualisiert sich live. `[0]`
+startet den Testlauf mit der aktuell angezeigten Konfiguration, `[9]`
+beendet ohne zu testen. Sobald irgendein Flag übergeben wird (auch nur `-h`
 oder `-l`), erscheint das Menü **nicht** — Skripte und Automation, die feste
 Parameter übergeben, verhalten sich unverändert.
 
