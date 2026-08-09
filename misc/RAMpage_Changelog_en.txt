@@ -1,0 +1,492 @@
+================================================================================
+ RAMpage - Changelog
+================================================================================
+
+--------------------------------------------------------------------------------
+v4.10  -  Logo asset without subtitle, 200x100 character resolution
+--------------------------------------------------------------------------------
+  - New logo asset without the "a RAM Test for both worlds" subtitle (which
+    was illegible at this character resolution anyway). Cleanly readable at
+    200x100 source pixels (100x50 characters) as a result, no need for a
+    higher LOGO_W/H.
+  - Removed a leftover comment fragment from an older logo version in the
+    code.
+  - Windows bugfix: the console window closed immediately after test
+    completion when started via double-click, since main() returns without a
+    pause - the RESULTS block including the FAIL error table was no longer
+    readable as a result. Fix: an `#ifdef _WIN32` block right before the final
+    return in main() now waits for Enter. Linux unchanged.
+
+--------------------------------------------------------------------------------
+v4.9  -  Test list in [7], sharper logo, test order adjusted
+--------------------------------------------------------------------------------
+  - [7] Edit Settings now shows the complete test list (index + name + short
+    description) before asking for test indices - previously you had to call
+    [6] List first.
+  - Logo switched from half-block to quarter-block rendering (Unicode Block
+    Elements U+2580-259F, 2x2 instead of 1x2 pixels per character). Result:
+    100x50 characters instead of 120x60, but 200x100 instead of 120x120 source
+    pixels. Menu separators widened to 93 characters accordingly.
+  - RefreshStr moved from index 12 to index 2: temperature tracking
+    showed the thermal peak occurs right after DepChain/PtrChase, not in the
+    middle of the suite as originally assumed.
+  - The 5 FCLK tests reordered: FabChain, LLCThrash, and ShareStorm each
+    combine two stress mechanisms at once and are considered harder than
+    FabricFld/ProdCons. The 3 harder ones now sit at index 8-10 (within Quick
+    & Dirty), the 2 weaker ones at index 12-13. is_fclk_test() checks against
+    an explicit list accordingly instead of a range comparison. DIAGNOSIS[]
+    table unaffected (name comparison, not index).
+
+--------------------------------------------------------------------------------
+v4.8  -  Bugfix: free RAM heavily underestimated on Linux
+--------------------------------------------------------------------------------
+  - Bug: the menu showed 6.5 GB free RAM, even though fastfetch/`free -h`
+    reported roughly 20 GB available. Root cause: sysinfo().freeram only
+    counts strictly unused pages (= /proc/meminfo "MemFree"), NOT the
+    reclaimable page cache/buffers - massively too low on a system with a lot
+    of disk cache.
+  - Fix: ram_get_free_bytes() now reads /proc/meminfo "MemAvailable" (kernel
+    estimate including reclaimable cache, present since Linux 3.14, exactly
+    what `free -h`/fastfetch show). Falls back to sysinfo().freeram if
+    /proc/meminfo isn't readable.
+
+--------------------------------------------------------------------------------
+v4.7  -  Separators widened, preset renamed
+--------------------------------------------------------------------------------
+  - The separator lines (--- under the menu section titles, plus the green ===
+    title line above) were, at 57 and 55 characters, narrower than the widest
+    content line (91 characters, since the preset lines were extended with
+    Est. Time/Time-per-Test/Iterations). Both widened to 91 characters, the
+    title line stays centered.
+  - Preset [1] "Quick Test" renamed to "Quick & Dirty" (values unchanged:
+    120s/test, 2 iterations, tests 0-11).
+
+--------------------------------------------------------------------------------
+v4.6  -  Logo rendering sped up, bandwidth now in the log
+--------------------------------------------------------------------------------
+  - Logo rendering: previously one printf() per half-block character (120x60 =
+    7200 calls), noticeably slow on the Windows console. Fix: the complete
+    logo is now assembled in a ~340 KB buffer and written out with a single
+    fwrite(). Falls back to the old approach if malloc() fails.
+  - The error log previously had no bandwidth information at all. After every
+    test, an additional block is now logged (Test/Duration/Bandwidth/Errors).
+    Error count is the difference of g_errors before/after the respective test
+    (snapshot via errors_before_test). Format modeled for easy spreadsheet
+    processing.
+
+--------------------------------------------------------------------------------
+v4.5  -  Presets adjusted, CLI flags removed
+--------------------------------------------------------------------------------
+  - Quick Test 300s/1 iteration -> 120s/2 iterations (briefly set to 180s
+    first, adjusted to 120s the same day); FCLK Tests and Non-FCLK Tests
+    raised from 1 to 2 iterations.
+  - CLI flags (-m/-t/-p/-d/-T/-l/-h) removed entirely, since the interactive
+    menu now covers every function. main() now always calls
+    run_interactive_menu(), regardless of argc/argv. usage() replaced by
+    print_help() (explains program behavior instead of flag syntax, still
+    reachable via [8] Help). README cleaned up accordingly.
+
+--------------------------------------------------------------------------------
+v4.4  -  "Est. Time" per preset, [7] Edit Settings
+--------------------------------------------------------------------------------
+  - "Est. Time" per preset added (before the Tests column), computed from
+    time/test x test count x iterations. Closed a previous gap: only the test
+    selection was freely adjustable, RAM%/time-per-test/iterations were only
+    reachable through the fixed presets.
+  - [7] became the "Edit Settings" wizard: asks in turn for RAM usage,
+    time/test, iterations, and test indices (Enter = keep the current value,
+    'all' as shorthand for all tests). The preset display switches to "Custom"
+    afterward.
+
+--------------------------------------------------------------------------------
+v4.3  -  Preset lines formatted consistently
+--------------------------------------------------------------------------------
+  - Name, test range, time/test, iterations always in the same order
+    (previously free-form parenthetical text with no recognizable structure
+    per preset). New preset "Non-FCLK Tests": all 23 tests except the 5 FCLK
+    tests (index 7-11), complementing "FCLK Tests". Menu renumbered: [6] List,
+    [7] Custom Selection, [8] Help.
+
+--------------------------------------------------------------------------------
+v4.2  -  Bugfix: atoi() silent-zero on menu input
+--------------------------------------------------------------------------------
+  - atoi() silently returned 0 on non-numeric menu input (e.g. accidentally
+    typed CLI syntax "-T 1, 2, 3"), and 0 meant "Start Test" - a typo would
+    unintentionally start a test run with the previously active configuration,
+    with no error message at all.
+  - Fix: new function parse_menu_choice() (strtol-based, checks that the
+    ENTIRE line, after trimming, is a valid integer), invalid input now shows
+    "Invalid selection." instead of silently falling back to 0.
+  - New option [7] Custom Test Selection - comma indices like CLI -T,
+    validates each index individually, leaves the existing selection unchanged
+    instead of clearing it if no valid value is given at all.
+
+--------------------------------------------------------------------------------
+v4.1  -  Logo 64x64 -> 120x120, menu semantics changed
+--------------------------------------------------------------------------------
+  - At 64x64, too few pixels for recognizable detail.
+  - Menu semantics changed: presets now only set the configuration and return
+    to the menu instead of starting immediately - [0] = Start Test (runs the
+    current configuration), [9] = Exit (previously [0] was Exit).
+  - New "Actual Testsettings" section shows preset name, RAM usage, time/test,
+    iterations, tests selected, and estimated total runtime - updated live
+    after every preset choice. Default on menu entry = "Standard Test" preset.
+
+--------------------------------------------------------------------------------
+v4.0  -  Interactive start menu
+--------------------------------------------------------------------------------
+  - Linux & Windows on equal footing, replaces a colleague's .bat-wrapper
+    approach (which showed a selection menu with system info + presets before
+    rampage.exe, but was Windows-only). Only appears without CLI flags (argc
+    == 1) - with flags, the previous CLI path runs unchanged.
+  - Presets [1]-[4] correspond to the README's "recommended runs", plus [5]
+    List, [6] Help (calls the same usage() function as -h), [0] Exit. Logo as
+    ANSI truecolor half-block art: assets/RAMpage.png downscaled to 64x64,
+    compiled in as a static RGB array. New platform functions
+    ram_get_total_bytes() and ram_get_cpu_model() (Windows: registry
+    ProcessorNameString, Linux: /proc/cpuinfo "model name"). The Windows build
+    newly needs -ladvapi32 for this.
+
+--------------------------------------------------------------------------------
+v3.10  -  Existing suggestions sorted into categories
+--------------------------------------------------------------------------------
+  - FCLK recommendations belong in Misc (not a timing parameter), voltage
+    recommendations (VDD/VDDQ/VDDIO_MEM/VDDCR_SOC) in Voltages. 14 of 27
+    DIAGNOSIS entries affected (BitReversal, the 5 FCLK tests, RefreshStr,
+    TLBStress, the TwoLane variants, Hammer, Random). Resistance stays empty
+    for all 23 tests, still waiting on the colleague's table.
+
+--------------------------------------------------------------------------------
+v3.9  -  Fix split into 4 sub-categories
+--------------------------------------------------------------------------------
+  - Timings/Voltages/Misc/Resistance as a named DiagEntry typedef, because of
+    a detailed cause table (RTT/ProcODT etc.) a colleague was working on.
+    First pass deliberately conservative: previous text carried over 1:1 into
+    timings, voltages/misc/resistance left empty for all 23 tests for now
+    (placeholders). Empty fields shown as "-" instead of a blank line.
+
+--------------------------------------------------------------------------------
+v3.7/3.8  -  GB/s live display
+--------------------------------------------------------------------------------
+  - Global byte counter (g_bytes_done), incremented by each test at the point
+    where data is actually read/written - with the correct test-specific
+    amount each time (full buffer scans for Random/WriteStorm, windowed
+    amounts for DepChain/PtrChase/FabChain), not a flat estimate.
+  - Initially a pure instantaneous measurement (delta bytes/delta time between
+    500ms refreshes) jumped around a lot - fix: moving average of the last 10
+    samples for the live display, plus an "average GB/s over Ys" line after
+    test completion (total bytes/total time, the reliable value for
+    comparisons).
+  - Instrumentation bug: an overly broad string-replace accidentally removed
+    `hctx.stop = 1;` in test_hammerstorm() - the aggressor subthread would
+    never have signaled to stop on regular test end, pthread_join() would have
+    blocked forever. Found before release (progress got stuck at ~83%) and
+    fixed before any build shipped.
+
+--------------------------------------------------------------------------------
+v3.6  -  Community logo embedded as Windows icon
+--------------------------------------------------------------------------------
+  - Pixel-art ram butting a DDR5 stick: generated a multi-resolution .ico
+    (16-256px) from the 512px PNG, linked into the .exe via windres + a .rc
+    file (.rsrc section ~130 KB confirmed). Logo also added at the top of the
+    README.
+
+--------------------------------------------------------------------------------
+v3.5  -  Manual correction of the fix suggestions
+--------------------------------------------------------------------------------
+  - Corrected several 3.4 suggestions that were technically wrong: on DDR5
+    tCL is only adjustable in steps of 2 (AM4 additionally only with GDM off),
+    tWR on AM5 runs in steps of 6 (e.g. 48->54->60, not +1), tRRD_S/L
+    adjustments were missing the note about the tFAW dependency (+4 must move
+    with it), tREFI direction was inverted (lowering it = more stable, not
+    raising it), tRC was treated separately from tRAS/tRP instead of as their
+    sum. All affected entries in DIAGNOSIS[] and the README corrected in sync.
+
+--------------------------------------------------------------------------------
+v3.4  -  Fix suggestion added alongside the cause
+--------------------------------------------------------------------------------
+  - DIAGNOSIS[] struct extended with a third field (fix), a "Fix:" line in the
+    [FAIL] block and error log. Suggestions initially deliberately
+    generic/conservative (timing +1, voltage "slightly" raised).
+
+--------------------------------------------------------------------------------
+v3.3  -  Renamed ramstress -> RAMpage
+--------------------------------------------------------------------------------
+  - A pun fitting the aggressive character. Carried through the source file
+    (ramstress.c -> rampage.c), the banner (box-drawing realigned, inner width
+    exactly 50 characters), the log filename, and the README. Internal
+    function/variable names deliberately left unchanged (not user-visible).
+
+--------------------------------------------------------------------------------
+v3.2  -  DIAGNOSIS[] table added
+--------------------------------------------------------------------------------
+  - On a [FAIL], a suspected cause is now shown automatically (exact string
+    comparison, no prefix heuristic, since e.g. "Hammer" would otherwise
+    falsely match "HammerStorm"). Sub-variants (SeqStormInv,
+    TwoLaneHi/Lo/SwHi/SwLo) listed individually instead of derived. Shown both
+    in the terminal and in the error log.
+
+--------------------------------------------------------------------------------
+v3.1  -  Windows fix: box-drawing character mojibake
+--------------------------------------------------------------------------------
+  - The box-drawing header (╔═╗) appeared as mojibake, since the Windows
+    console defaults to codepage 850/1252 instead of UTF-8.
+  - Fix: SetConsoleOutputCP(CP_UTF8), together with the already-present
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING flag, in a shared
+    ram_enable_ansi_console().
+
+--------------------------------------------------------------------------------
+v3.0  -  Windows release (.exe)
+--------------------------------------------------------------------------------
+  - Goal: make RAM testing available to Windows users too, as a one-time port
+    rather than a separately maintained second codebase (Linux retains
+    priority).
+  - Added a platform-abstraction layer (ram_alloc_buffer, ram_free_buffer,
+    ram_get_ncpus, ram_get_free_bytes, ram_set_thread_affinity,
+    ram_aligned_alloc/free, ram_enable_ansi_console, ram_localtime) - wraps
+    mmap->VirtualAlloc, get_nprocs()->GetSystemInfo(),
+    sysinfo()->GlobalMemoryStatusEx(),
+    sched_setaffinity->SetThreadAffinityMask, aligned_alloc->_aligned_malloc,
+    localtime_r->localtime_s behind #ifdef _WIN32. The rest of the code (all
+    tests, CLI, logging) stays platform-neutral.
+  - Threading remains POSIX pthreads (MinGW brings its own winpthreads, no
+    change to test logic needed). Cross-compiled via gcc-mingw-w64-x86-64,
+    statically linked (-static, no external DLL dependencies besides
+    KERNEL32/msvcrt). Tested under Wine, including the tests with the most
+    complex thread coordination (ShareStorm, ProdCons) - all PASS.
+
+--------------------------------------------------------------------------------
+v2.18  -  ShareStorm fix 2: barrier participant count
+--------------------------------------------------------------------------------
+  - The barrier participant count was based on get_nprocs() (the system's
+    logical CPUs), which didn't necessarily match the actual number of worker
+    threads (dependent on -t) - on a mismatch, threads never left the barrier
+    in sync, timing races between write/read accesses were falsely reported as
+    RAM errors. Reproduced on a system that had provably run stable at FCLK
+    2167 MHz for over a year.
+  - Fix: dropped the global buffer/mutex/barrier entirely - each thread works
+    only in its own region and deliberately hammers its first/last cache lines
+    ("boundary zone"). Since chunk boundaries rarely fall exactly on 64-byte
+    cache-line boundaries, one cache line often sits across two neighboring
+    regions - genuine false sharing between two threads, but without a data
+    race. Verified on real hardware at FCLK 2167 MHz: PASS instead of an
+    immediate false positive.
+
+--------------------------------------------------------------------------------
+v2.17  -  ShareStorm fix 1: SIGSEGV
+--------------------------------------------------------------------------------
+  - Race condition in both setup AND cleanup of the global shared-arena buffer
+    - multiple threads could allocate in parallel (double allocation), and one
+    thread freed the buffer via free() while others were still actively
+    reading/writing it (use-after-free).
+  - Interim fix: allocation under a mutex, buffer lives for the entire process
+    runtime, pthread_barrier_t synchronizes threads at the start/end of each
+    iteration - fixed the crash, but the barrier participant-count logic
+    remained broken (see 2.18).
+
+--------------------------------------------------------------------------------
+v2.16  -  3 more FCLK tests
+--------------------------------------------------------------------------------
+  - 2.12 didn't necessarily cover the hardest Fabric patterns.
+  - FabChain: like DepChain, but all threads simultaneously run dependent
+    chains through the same shared 128-MiB region instead of separate per-
+    thread buffers - stress lands on the Fabric path (cross-thread contention
+    + dependent latency at the same time).
+  - LLCThrash: threads split into pairs - one half floods with NT-store writes
+    (IOD->DRAM), the other reads randomly and forces LLC evictions (CCD->IOD)
+    - both Fabric directions simultaneously.
+  - ShareStorm: all threads repeatedly write to the same cache lines of a
+    small shared region - intended to produce MESI invalidation cascades that
+    exceed the Fabric's retry capacity.
+  - Test count raised to 23.
+
+--------------------------------------------------------------------------------
+v2.15  -  Timestamp in the [FAIL] block
+--------------------------------------------------------------------------------
+  - localtime_r + strftime, both in the terminal and in the error log -
+    enables correlation with temperature-logging software running in parallel.
+
+--------------------------------------------------------------------------------
+v2.14  -  4 more redundant tests removed
+--------------------------------------------------------------------------------
+  - After a critical review: WalkBit (also covered by Random/Invert), BitFade
+    (fully covered by RefreshStr), Invert (a subset of Random+RMWStorm),
+    Stride (core idea already covered by RowCross+BusTurn+PtrChase). Hammer
+    deliberately kept - as isolated hammering without accompanying traffic it
+    tests an error class not fully covered by HammerStorm. Reduced to 20
+    tests.
+
+--------------------------------------------------------------------------------
+v2.13  -  Compiler-warning fix
+--------------------------------------------------------------------------------
+  - Removed unused variable "iter" in WalkBit (was incremented but never
+    read).
+
+--------------------------------------------------------------------------------
+v2.12  -  2 FCLK tests
+--------------------------------------------------------------------------------
+  - FabricFlood, ProducerConsumer. Rationale: classic stress tests (including
+    TM5, y-cruncher) often miss FCLK instability, since the Infinity Fabric
+    silently repairs transfer errors via built-in error correction. Confirmed
+    via journalctl/MCE logs ("CMCI storm detected") at an FCLK
+    clock that produced WHEA interconnect errors on Windows, but which
+    TM5/y-cruncher passed cleanly.
+  - FabricFlood: all threads simultaneously fire independent, random cache-
+    line requests across the entire buffer - fills the Fabric request queue
+    from all threads at once.
+  - ProducerConsumer: dedicated producer/consumer threads - producers
+    continuously write to shared slots, consumers immediately read the same
+    slots, every write invalidates the cache line on the consumer -> coherency
+    traffic in both directions across the Fabric.
+  - Explicitly documented as an educated guess: the Fabric error-correction
+    microarchitecture isn't publicly documented.
+
+--------------------------------------------------------------------------------
+v2.11  -  3 new tests, last CBS timing gap closed
+--------------------------------------------------------------------------------
+  - tWRPRE/tRDPRE excluded, not adjustable in BIOS.
+  - BusTurn: fast write->read->write sequences in small (1 MiB) chunks, small
+    enough to fit the LLC - the bottleneck is deliberately the bus direction
+    switch rather than DRAM latency, directly stresses tRDWR/tWRRD.
+  - RdRdStr / WrWrStr: buffer split into 4 regions, each loop step
+    reads/writes one word from/to EVERY region simultaneously - forces fast
+    read-read or write-write sequences across different regions.
+
+--------------------------------------------------------------------------------
+v2.10  -  3 redundant tests removed
+--------------------------------------------------------------------------------
+  - Modulo, AddrXOR, Checker removed (sufficiently covered by Stride/RowCross
+    and DepChain/BitReversal respectively). Kept the total count at 19 (3 out,
+    3 in from 2.9).
+
+--------------------------------------------------------------------------------
+v2.9  -  3 new tests from the AM5 CBS timing list
+--------------------------------------------------------------------------------
+  - Covers tRTP, tWTRS/L, tRDWR, tWRRD, tRDRD_SC/SD/DD, tWRWR_SC/SD/DD.
+  - BankConflict: targeted accesses to the same DRAM bank from different rows
+    with rotating distances - forces precharge+activate in the same bank,
+    continuously stresses tRC/tRAS/tRP.
+  - TLBStress: writes sequentially, reads in LCG-random 4K-page order - every
+    read access is a TLB miss + page-table walk.
+  - WriteStorm: NT-store flood across the entire buffer, immediately followed
+    by verify (inverted second pass) - maximum IMC write-queue pressure,
+    stresses tWR/tWTR.
+
+--------------------------------------------------------------------------------
+v2.8  -  Bugfix Hammer: deadline-check hang at 99%
+--------------------------------------------------------------------------------
+  - Until now, the deadline was only checked between complete test runs, not
+    within the row-iteration loop. With a large buffer and full HAMMER_REPS
+    (500,000 accesses/row), a single iteration could take several minutes ->
+    the test appeared to hang at 99%/"0s left".
+  - Fix: added a deadline_passed() check between each row, HAMMER_REPS reduced
+    to 50,000 (spreads the same total load over more, shorter runs).
+
+--------------------------------------------------------------------------------
+v2.7  -  Bugfix DepChain/PtrChase: OOM from the permutation array
+--------------------------------------------------------------------------------
+  - After the 2.6 fix, each thread additionally allocated a permutation array
+    the size of the buffer - e.g. with a 32 GiB test buffer and 16 threads,
+    that's ~32 GiB of extra demand in total -> kernel OOM killer (SIGKILL)
+    after about 20-25s.
+  - Fix: permutation size capped to a fixed 256-MiB window that rotates
+    through the full buffer per iteration (window_start) - still achieves full
+    coverage over the test runtime.
+
+--------------------------------------------------------------------------------
+v2.6  -  Bugfix DepChain: LCG instead of a real permutation
+--------------------------------------------------------------------------------
+  - Root cause was a simple LCG (linear congruential generator) used to
+    generate chain indices instead of a true permutation - LCGs over a bounded
+    modulus inevitably produce duplicates (at n=16 only 11 unique indices),
+    several chain links pointed to the same slot. Symptom: timings that had
+    been stable for over a year reproducibly failed after exactly 2 seconds -
+    a strong indicator of a logic bug rather than an actual hardware finding.
+  - Fix: Fisher-Yates shuffle (guaranteed bijective).
+
+--------------------------------------------------------------------------------
+v2.5  -  New defaults
+--------------------------------------------------------------------------------
+  - 300s/test (instead of 600), 90% RAM (instead of 85) - reflect the defaults
+    actually being used in practice.
+
+--------------------------------------------------------------------------------
+v2.4  -  Test table sorted by severity
+--------------------------------------------------------------------------------
+  - Hardest first, index 0 - so multiple passes provide thermal coverage
+    across the ENTIRE suite (pass 1 = cold DIMMs, pass 2 = warm), instead of
+    just repeating a single test. RefreshStr deliberately placed in the middle
+    - retention errors are temperature-dependent, the test is most meaningful
+    at moderate warm-up.
+
+--------------------------------------------------------------------------------
+v2.3  -  4 new tests: y-cruncher-level severity
+--------------------------------------------------------------------------------
+  - Goal: y-cruncher-level severity through dependent, non-prefetchable access
+    patterns instead of independent reads/writes.
+  - DepChain: chained read list (each address determines the next) - a single
+    bit error breaks the entire chain and is thereby guaranteed to be visible.
+  - PtrChase: Fisher-Yates permutation, pointer-chasing in random order - no
+    prefetch possible, maximizes pure IMC latency.
+  - BitReversal: FFT-typical bit-reversal access pattern, stresses address
+    bits relevant to dual-channel interleave/bank mapping.
+  - RMWStorm: atomic read-modify-write operations (XOR/ADD/AND/OR via
+    __atomic_fetch_*) under full load - cache coherency and write-combining
+    buffer.
+
+--------------------------------------------------------------------------------
+v2.2  -  3 new tests
+--------------------------------------------------------------------------------
+  - HammerStorm: combines Row-Hammer (subthread hammers aggressor rows) with
+    simultaneous random write/verify in the main thread on the same buffer -
+    the IMC has to schedule row activation and normal R/W commands at the same
+    time.
+  - CacheEvict: writes two windows without explicit clflush, so the cache
+    empties itself by capacity overrun - organic, unpredictable write-back
+    bursts instead of a controlled flush.
+  - RefreshStr: nanosleep waits in multiples of tREFI (7.8us base, up to 8x =
+    62.4us), to deliberately hit refresh-window boundaries.
+
+--------------------------------------------------------------------------------
+v2.1  -  Gallop removed, 4 new tests
+--------------------------------------------------------------------------------
+  - Gallop (galloping-bit) removed: functionally covered by Checker/Modulo,
+    and additionally affected by the same deadline-blocking bug that later
+    showed up in Hammer in 2.8.
+  - Stride: variable jump distances (64B-512B) forward/backward, stresses IMC
+    prefetcher logic and tRCD/tRP under non-linear access.
+  - RowCross: writes row A, immediately activates row B (forces precharge of
+    A) - stresses tRAS/tRC/tRRD via the row-activation rate.
+  - SeqStorm: non-temporal stores (_mm_stream_si64) bypass the cache, followed
+    by reads - stresses the IMC write buffer and tRFC.
+  - TwoLane: buffer split into two halves with complementary patterns,
+    verified interleaved - targets DDR5 sub-channel interleave (2x32-bit per
+    DIMM).
+
+--------------------------------------------------------------------------------
+v2.0  -  Test loops rebuilt around time-per-test
+--------------------------------------------------------------------------------
+  - Every test now runs in a do-while loop with a deadline check
+    (CLOCK_MONOTONIC) until the configured time has elapsed. Each iteration
+    uses a new seed (prevents repeating the exact same data pattern).
+  - Live progress bar (percent/time remaining/error count), updated via
+    usleep(500000) in the main thread in parallel with the workers.
+
+--------------------------------------------------------------------------------
+v1.1  -  Fail-fast instead of collecting errors
+--------------------------------------------------------------------------------
+  - g_stop flag, checked by all threads via !g_stop in the verify loop.
+    Rationale: on unstable RAM, continuing after the first error yields no
+    additional insight, only risk.
+  - The error log is flushed via fflush() immediately on every error, so it
+    survives a system crash/reset too.
+
+--------------------------------------------------------------------------------
+v1.0  -  Initial version
+--------------------------------------------------------------------------------
+  - 9 tests: WalkBit, Random, Checker, AddrXOR, Invert, Modulo, Gallop,
+    Hammer, BitFade. One run = one complete write+verify pass over the buffer,
+    no time/iteration concept yet. mmap(MAP_ANONYMOUS|MAP_POPULATE), per-
+    thread CPU affinity via pthread_setaffinity_np.
+
+================================================================================
