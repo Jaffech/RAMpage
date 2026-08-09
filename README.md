@@ -54,7 +54,7 @@ Actual Testsettings
   Tests selected : 23 / 23
   Est. total     : ~230 min
 
-[1] Quick Test         Est. Time: 48m    Tests 0-11        Time/Test: 120s  Iterations: 2
+[1] Quick & Dirty      Est. Time: 48m    Tests 0-11        Time/Test: 120s  Iterations: 2
 [2] Standard Test      Est. Time: 3.8h   Tests 0-22        Time/Test: 300s  Iterations: 2
 [3] Overnight Burn-In  Est. Time: 11.5h  Tests 0-22        Time/Test: 600s  Iterations: 3
 [4] FCLK Tests         Est. Time: 50m    Tests 7-11        Time/Test: 300s  Iterations: 2

@@ -363,3 +363,17 @@ RAMpage Changelog (kompakt, technisch)
     Fehleranzahl ist die Differenz von g_errors vor/nach dem jeweiligen
     Test (Snapshot via errors_before_test). Format an Tabellenkalkulation-
     Weiterverarbeitung angelehnt.
+
+4.7 — Trennlinien verbreitert, Preset umbenannt
+  - Trennlinien (─── unter den Menü-Abschnittstiteln, sowie die grüne
+    ═══-Titelzeile oben) waren mit 57 bzw. 55 Zeichen kürzer als die
+    breiteste Inhaltszeile (91 Zeichen, seit die Preset-Zeilen um Est.
+    Time/Time-per-Test/Iterationen erweitert wurden) -- die Linien endeten
+    mittendrin, vor "Iterations". Beide auf 91 Zeichen verbreitert, Titel-
+    zeile bleibt zentriert ("RAMpage Memory Stress Test" mit ═ symmetrisch
+    aufgefüllt).
+  - Preset [1] "Quick Test" umbenannt in "Quick & Dirty" (Werte
+    unverändert: 120s/Test, 2 Iterationen, Tests 0-11).
+  - Verifiziert: alle Trennlinien reichen jetzt bis zur Iterations-Spalte,
+    Umbenennung greift überall (Preset-Zeile, Actual-Testsettings-Anzeige
+    nach Auswahl) -- Linux + Windows unter Wine, je 0 Warnings.
