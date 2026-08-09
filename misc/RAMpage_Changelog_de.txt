@@ -3,6 +3,14 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v4.11  -  Menü-Trennlinien auf Logo-Breite verlängert
+--------------------------------------------------------------------------------
+  - Titelzeile und alle Trennlinien im interaktiven Menü waren mit 93 Zeichen
+    schmaler als das Logo (100 Zeichen, LOGO_W/2), Logo-Rand und Trennlinien-
+    Rand lagen dadurch nicht auf einer Linie. Fix: alle Trennlinien auf 100
+    Zeichen verbreitert, Titelzeile entsprechend neu zentriert.
+
+--------------------------------------------------------------------------------
 v4.10  -  Logo-Asset ohne Untertitel, 200x100 Zeichenauflösung
 --------------------------------------------------------------------------------
   - Neues Logo-Asset ohne "a RAM Test for both worlds"-Untertitel (der war bei

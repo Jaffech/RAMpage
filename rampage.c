@@ -2887,11 +2887,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         print_logo();
         printf("\n" COL_BOLD COL_CYAN
-               "════════════════════════════════ RAMpage Memory Stress Test ═════════════════════════════════\n"
+               "════════════════════════════════════ RAMpage Memory Stress Test ════════════════════════════════════\n"
                COL_RESET "\n");
 
         printf(COL_BOLD "System\n" COL_RESET
-               "─────────────────────────────────────────────────────────────────────────────────────────────\n\n");
+               "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  CPU            : %s\n", cpu_model);
         printf("  Logical CPUs   : %d\n", ncpus);
         if (total > 0)
@@ -2907,7 +2907,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("\n");
 
         printf(COL_BOLD "Actual Testsettings\n" COL_RESET
-               "─────────────────────────────────────────────────────────────────────────────────────────────\n\n");
+               "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  Preset         : %s\n", active_preset);
         printf("  RAM Usage      : %d%%\n", *mem_pct);
         printf("  Time/Test      : %ds\n", *test_secs);
@@ -2916,7 +2916,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("  Est. total     : ~%d min\n\n", total_mins);
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
-               "─────────────────────────────────────────────────────────────────────────────────────────────\n\n");
+               "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         print_preset_line("1", "Quick & Dirty",        12, "0-11",     120,               2);
         print_preset_line("2", "Standard Test",     23, "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES);
         print_preset_line("3", "Overnight Burn-In", 23, "0-22",     600,               3);
@@ -2925,13 +2925,13 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
-               "─────────────────────────────────────────────────────────────────────────────────────────────\n\n");
+               "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
         printf("  [7] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
         printf("  [8] Help\n\n");
         printf("  [0] Start Test\n");
         printf("  [9] Exit\n\n");
-        printf("─────────────────────────────────────────────────────────────────────────────────────────────\n\n");
+        printf("────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("Selection: ");
         fflush(stdout);
 

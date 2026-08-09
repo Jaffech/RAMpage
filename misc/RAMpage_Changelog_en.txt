@@ -3,6 +3,14 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v4.11  -  Menu separators extended to logo width
+--------------------------------------------------------------------------------
+  - The title line and all separators in the interactive menu were, at 93
+    characters, narrower than the logo (100 characters, LOGO_W/2). As a
+    result, the logo's edge and the separators' edge didn't line up. Fix: all
+    separators widened to 100 characters, title line re-centered accordingly.
+
+--------------------------------------------------------------------------------
 v4.10  -  Logo asset without subtitle, 200x100 character resolution
 --------------------------------------------------------------------------------
   - New logo asset without the "a RAM Test for both worlds" subtitle (which
