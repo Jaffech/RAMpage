@@ -54,11 +54,11 @@ Actual Testsettings
   Tests selected : 23 / 23
   Est. total     : ~230 min
 
-[1] Quick & Dirty      Est. Time: 48m    Tests 0-11        Time/Test: 120s  Iterations: 2
-[2] Standard Test      Est. Time: 3.8h   Tests 0-22        Time/Test: 300s  Iterations: 2
-[3] Overnight Burn-In  Est. Time: 11.5h  Tests 0-22        Time/Test: 600s  Iterations: 3
-[4] FCLK Tests         Est. Time: 50m    Tests 7-11        Time/Test: 300s  Iterations: 2
-[5] Non-FCLK Tests     Est. Time: 3.0h   Tests 0-6,12-22   Time/Test: 300s  Iterations: 2
+[1] Quick & Dirty      Est. Time: 48m    Tests 0-11          Time/Test: 120s  Iterations: 2
+[2] Standard Test      Est. Time: 3.8h   Tests 0-22          Time/Test: 300s  Iterations: 2
+[3] Overnight Burn-In  Est. Time: 11.5h  Tests 0-22          Time/Test: 600s  Iterations: 3
+[4] FCLK Tests         Est. Time: 50m    Tests 8-10,12-13    Time/Test: 300s  Iterations: 2
+[5] Non-FCLK Tests     Est. Time: 3.0h   Tests 0-7,11,14-22  Time/Test: 300s  Iterations: 2
 [6] List available tests
 [7] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [8] Help
@@ -73,18 +73,18 @@ Actual Testsettings
 |----|-------------|-------------------|
 | 0  | DepChain    | Abhängige Lesekette — Fehler propagieren, ein Bitfehler bricht die gesamte Kette |
 | 1  | PtrChase    | Zufälliges Pointer-Chasing — maximaler IMC-Latenz-Stress, kein Prefetch möglich |
-| 2  | BitReversal | FFT-Bit-Reversal-Zugriffsmuster — stresst Adressbits und Dual-Channel-Interleave |
-| 3  | RMWStorm    | Read-Modify-Write Sturm (XOR/ADD/AND/OR) — Cache-Coherency und Write-Combining |
-| 4  | HammerStorm | Row-Hammer + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
-| 5  | CacheEvict  | Organische LLC-Evictions ohne clflush — unkontrollierte Write-Back-Bursts |
-| 6  | WriteStorm  | NT-Store Write-Queue-Flood — tWR/tWTR unter maximalem Schreibdruck |
-| 7  | FabricFld   | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK) |
-| 8  | ProdCons    | Producer/Consumer Coherency-Storm — Fabric-Invalidierungen (FCLK) |
-| 9  | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
-| 10 | LLCThrash   | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
-| 11 | ShareStorm  | False-Sharing-Storm an Thread-Regionsgrenzen — MESI-Invalidierung über den Fabric (FCLK) |
-| 12 | RefreshStr  | tREFI-Grenzbereich-Stress — temperaturrelevant, Refresh-Marginals |
-| 13 | BusTurn     | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
+| 2  | RefreshStr  | tREFI-Grenzbereich-Stress — hier platziert, da laut User-Temperatur-Tracking das thermische Peak direkt nach DepChain/PtrChase liegt und Retention-Fehler temperaturabhängig sind |
+| 3  | BitReversal | FFT-Bit-Reversal-Zugriffsmuster — stresst Adressbits und Dual-Channel-Interleave |
+| 4  | RMWStorm    | Read-Modify-Write Sturm (XOR/ADD/AND/OR) — Cache-Coherency und Write-Combining |
+| 5  | HammerStorm | Row-Hammer + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
+| 6  | CacheEvict  | Organische LLC-Evictions ohne clflush — unkontrollierte Write-Back-Bursts |
+| 7  | WriteStorm  | NT-Store Write-Queue-Flood — tWR/tWTR unter maximalem Schreibdruck |
+| 8  | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK, härtester der 5 FCLK-Tests: kombiniert Latenzkette + Cross-Thread-Konflikt) |
+| 9  | LLCThrash   | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
+| 10 | ShareStorm  | False-Sharing-Storm an Thread-Regionsgrenzen — MESI-Invalidierung über den Fabric (FCLK) |
+| 11 | BusTurn     | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
+| 12 | FabricFld   | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK, einfacher reiner Flood-Mechanismus, schwächer als FabChain/LLCThrash/ShareStorm) |
+| 13 | ProdCons    | Producer/Consumer Coherency-Storm — Fabric-Invalidierungen (FCLK, ebenfalls einfacher Flood-Mechanismus) |
 | 14 | RdRdStr     | Verschränkte Cross-Region-Reads — tRDRD_SC / tRDRD_SD / tRDRD_DD |
 | 15 | WrWrStr     | Verschränkte Cross-Region-Writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
 | 16 | BankConfl   | DRAM-Bank-Konflikt-Stress — tRC/tRAS/tRP unter kontinuierlicher Konflikt-Last |
@@ -94,6 +94,12 @@ Actual Testsettings
 | 20 | TwoLane     | Dual-Buffer-Interleave — DDR5 Sub-Channel-IMC (2×32 bit) |
 | 21 | Hammer      | Isolierter Row-Hammer-Aggressor-Stress — Refresh-Marginals ohne anderen Traffic |
 | 22 | Random      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
+
+Die 5 FCLK-Tests (8, 9, 10, 12, 13) sind bewusst nicht mehr zusammenhängend
+indiziert: die 3 härtesten (FabChain, LLCThrash, ShareStorm — jeweils zwei
+Stressmechanismen gleichzeitig) liegen innerhalb der Quick & Dirty-Auswahl
+(Tests 0-11), die 2 schwächeren reinen Flood-Tests (FabricFld, ProdCons)
+dahinter.
 
 ## Live-Anzeige
 
@@ -145,18 +151,18 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 |----|-------------|--------------------------|---------|----------|------|------------|
 | 0  | DepChain    | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 | - | - | - |
 | 1  | PtrChase    | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 | - | - | - |
-| 2  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +1 und tFAW +4 (tFAW hängt von tRRD ab) | VDDIO_MEM/VDDQ leicht erhöhen | - | - |
-| 3  | RMWStorm    | Write-Combining-Buffer-Fehler, tWR zu eng | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60) | - | - | - |
-| 4  | HammerStorm | IMC-Command-Queue-Überlauf, tRRD zu eng | tRRD_S / tRRD_L +1 und tFAW +4 | - | - | - |
-| 5  | CacheEvict  | Write-Back-Timing-Problem, tWTR zu eng | tWTR_S / tWTR_L +1 | - | - | - |
-| 6  | WriteStorm  | tWR / tWTR zu eng, IMC-Write-Queue-Überlauf | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60), danach tWTR_S / tWTR_L +1 | - | - | - |
-| 7  | FabricFld   | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 8  | ProdCons    | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 9  | FabChain    | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 10 | LLCThrash   | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 11 | ShareStorm  | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 12 | RefreshStr  | tREFI zu aggressiv, Retention-Problem (temperaturabhängig) | tREFI senken (häufigerer Refresh = stabiler) | - | RAM-Temperatur senken (Airflow) | - |
-| 13 | BusTurn     | tRDWR / tWRRD zu eng — Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +1 | - | - | - |
+| 2  | RefreshStr  | tREFI zu aggressiv, Retention-Problem (temperaturabhängig) | tREFI senken (häufigerer Refresh = stabiler) | - | RAM-Temperatur senken (Airflow) | - |
+| 3  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +1 und tFAW +4 (tFAW hängt von tRRD ab) | VDDIO_MEM/VDDQ leicht erhöhen | - | - |
+| 4  | RMWStorm    | Write-Combining-Buffer-Fehler, tWR zu eng | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60) | - | - | - |
+| 5  | HammerStorm | IMC-Command-Queue-Überlauf, tRRD zu eng | tRRD_S / tRRD_L +1 und tFAW +4 | - | - | - |
+| 6  | CacheEvict  | Write-Back-Timing-Problem, tWTR zu eng | tWTR_S / tWTR_L +1 | - | - | - |
+| 7  | WriteStorm  | tWR / tWTR zu eng, IMC-Write-Queue-Überlauf | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60), danach tWTR_S / tWTR_L +1 | - | - | - |
+| 8  | FabChain    | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 9  | LLCThrash   | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 10 | ShareStorm  | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 11 | BusTurn     | tRDWR / tWRRD zu eng — Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +1 | - | - | - |
+| 12 | FabricFld   | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
+| 13 | ProdCons    | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
 | 14 | RdRdStr     | tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng | tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1 | - | - | - |
 | 15 | WrWrStr     | tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng | tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1 | - | - | - |
 | 16 | BankConfl   | tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last | tRP / tRAS +1 und tRC +1/2 (tRC = tRAS + tRP) | - | - | - |

@@ -386,3 +386,38 @@ RAMpage Changelog (kompakt, technisch)
     exakt das was `free -h`/fastfetch anzeigen). Fallback auf
     sysinfo().freeram falls /proc/meminfo nicht lesbar ist oder das Feld
     fehlt (sehr alter Kernel).
+
+4.9 — Testliste in [7], schärferes Logo, Testreihenfolge angepasst
+  - [7] Edit Settings zeigt jetzt vor der Test-Indizes-Abfrage die
+    komplette Testliste (Index + Name + Kurzbeschreibung) an -- vorher
+    musste man dafür erst [6] List aufrufen und sich die Indizes merken.
+  - Logo von Halbblock- auf Viertelblock-Rendering umgestellt (Unicode
+    Block Elements U+2580-259F, 2x2- statt 1x2-Pixel pro Zeichen). Jedes
+    Zeichen zeigt 4 Quellpixel, klassifiziert per Luminanz relativ zum
+    Blockdurchschnitt in "hell" (Vordergrundfarbe = Mittelwert der hellen
+    Pixel) und "dunkel" (Hintergrundfarbe = Mittelwert der dunklen Pixel).
+    Ergebnis: 100x50 Zeichen statt vorher 120x60 (kleinerer Bildschirm-
+    Fussabdruck), aber 200x100 statt 120x120 Quellpixel (mehr Bilddetail).
+    Trennlinien/Titelzeile im Menü von 91 auf 93 Zeichen verbreitert
+    (neue breiteste Inhaltszeile durch die längeren FCLK/Non-FCLK-
+    Testbereichs-Strings, siehe unten).
+  - RefreshStr von Index 12 auf Index 2 verschoben: User hat RAM-
+    Temperaturen getrackt und das thermische Peak lag direkt nach
+    DepChain/PtrChase, nicht in der Suiten-Mitte wie ursprünglich
+    angenommen. Retention-Fehler sind temperaturabhängig, RefreshStr
+    daher jetzt an Position 3.
+  - Die 5 FCLK-Tests umsortiert: FabChain, LLCThrash und ShareStorm
+    kombinieren jeweils zwei Stressmechanismen gleichzeitig (Chain+Cross-
+    Thread, bidirektionaler Traffic, gezielte MESI-Retry-Kapazitäts-
+    überschreitung) und gelten als härter als FabricFld/ProdCons (reine
+    Flood-Tests, nur ein Mechanismus ohne Stacking) -- mangels
+    Referenzliteratur zu genau dieser Testsuite basiert die Einstufung
+    auf der Stressmechanik der Tests selbst, nicht auf externen
+    Messwerten. Die 3 härteren liegen jetzt auf Index 8-10 (innerhalb
+    Quick & Dirty, Index 0-11), die 2 schwächeren auf Index 12-13
+    (hinter BusTurn, ausserhalb Quick & Dirty) -- Quick & Dirty deckt
+    damit nur noch 3 statt 5 FCLK-Tests ab. FCLK-Testindizes dadurch
+    nicht mehr zusammenhängend, FCLK-/Non-FCLK-Preset und Anzeige-Strings
+    entsprechend auf eine explizite Indexliste (is_fclk_test()) statt
+    Bereichsprüfung umgestellt. DIAGNOSIS[]-Tabelle unberührt (wird per
+    Namensvergleich nachgeschlagen, nicht per Index).
