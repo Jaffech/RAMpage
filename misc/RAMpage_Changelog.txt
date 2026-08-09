@@ -481,3 +481,53 @@ RAMpage Changelog (erweitert, technisch)
   - resistance bleibt für alle 23 Tests weiterhin leer — bisher kein
     RTT/ProcODT-Vorschlag im Bestand, wartet auf die externe Tabelle.
 
+4.0 — Interaktives Startmenü (Linux & Windows gleichwertig)
+  - Motivation: der Kollege des Users hatte für Windows einen .bat-Wrapper
+    gebaut, der vor dem eigentlichen rampage.exe-Aufruf ein Auswahlmenü
+    zeigt (System-Info + vordefinierte Presets). User wollte das direkt im
+    Programm statt als externes Skript, und plattformübergreifend
+    (Linux + Windows), nicht nur Windows wie das .bat-Vorbild.
+  - Trigger-Bedingung: Menü erscheint NUR wenn `argc == 1`, d.h. ganz ohne
+    CLI-Flags gestartet. Sobald irgendein Flag (-m/-t/-p/-d/-T/-l/-h) dabei
+    ist, läuft exakt der bisherige CLI-Pfad unverändert durch — wichtig für
+    bestehende Skripte/Automation, die das Programm mit festen Parametern
+    aufrufen (z. B. der .bat-Wrapper des Kollegen selbst, falls er ihn
+    weiter nutzen will).
+  - Presets im Menü entsprechen 1:1 den bereits in README.md dokumentierten
+    "Empfohlenen Läufen": [1] Quick Test (Tests 0-11, 1 Pass, 300s/Test),
+    [2] Standard Test (alle Tests, Default-Passes), [3] Overnight Burn-In
+    (3 Passes, 600s/Test), [4] FCLK Tests (Tests 7-11, 1 Pass, 300s/Test).
+    Zusätzlich [5] List (identisch zur bisherigen -l-Ausgabe), [6] Help
+    (ruft dieselbe usage()-Funktion wie -h auf, keine Code-Duplizierung),
+    [0] Exit.
+  - Logo als ANSI-Truecolor-"Halbblock"-Art: assets/RAMpage.png (512x512,
+    vom User als Asset nachgeliefert) auf 64x64 herunterskaliert und als
+    statisches RGB-Array (LOGO_RGB[64][64][3]) einkompiliert — kein Laden
+    einer externen Bilddatei zur Laufzeit nötig, funktioniert identisch auf
+    Linux und Windows. Rendering nutzt den oberen Halbblock ▀ (Vordergrund
+    = oberes Pixel, Hintergrund = unteres Pixel), verdoppelt damit die
+    effektive vertikale Auflösung pro Terminalzeile. Setzt 24-bit-Truecolor-
+    ANSI voraus, das ist auf Windows bereits seit 3.1 über
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING aktiviert (ram_enable_ansi_console(),
+    wird in main() ohnehin als Erstes aufgerufen).
+  - Neue Plattform-Abstraktionsfunktionen (analog zu den bestehenden
+    ram_*-Funktionen): ram_get_total_bytes() (GlobalMemoryStatusEx
+    ullTotalPhys bzw. sysinfo totalram, für "Installed RAM" im Menü) und
+    ram_get_cpu_model() (Windows: Registry-Wert
+    HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString,
+    von Windows selbst beim Boot aus CPUID befüllt, kein eigenes CPUID-
+    Parsing nötig; Linux: erste "model name"-Zeile aus /proc/cpuinfo).
+    Windows-Build braucht dafür neu -ladvapi32 (RegOpenKeyExA/
+    RegQueryValueExA/RegCloseKey).
+  - Bug beim ersten Kompilieren: fgets()-Rückgabewert an zwei Stellen
+    ignoriert ("Press Enter to return to menu…" nach List/Help) ->
+    -Wunused-result unter Linux-gcc. Fix: Rückgabewert prüfen, bei EOF/
+    Fehler regulär beenden (return 0) statt undefiniertes Verhalten zu
+    riskieren.
+  - Verifiziert: voller 23-Test-Regressionslauf über den CLI-Pfad (Sandbox,
+    -m 5 -p 1 -d 3, 1 physischer Core) — 0 Fehler, kein Hang, exakt wie vor
+    dieser Änderung. Menü-Pfad separat durchgespielt (List/Help/ungültige
+    Eingabe/Exit) auf Linux und unter Wine für den Windows-Build inkl.
+    HammerStorm-Subset (frühere Hang-Quelle, siehe 3.7/3.8) — läuft
+    fehlerfrei durch. Icon-Ressource (.rsrc, ~130 KiB) im Windows-Build via
+    objdump verifiziert vorhanden.

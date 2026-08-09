@@ -27,8 +27,12 @@ gcc -O2 -march=native -Wall -Wextra -std=c11 -o rampage rampage.c -lpthread -lm
 **Windows (Cross-Compile unter Linux mit MinGW-w64):**
 ```bash
 sudo apt install gcc-mingw-w64-x86-64
-x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o rampage.exe rampage.c -lpthread -lm
+x86_64-w64-mingw32-windres rampage.rc -O coff -o rampage_res.o
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o rampage.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
 ```
+`rampage.rc` (referenziert `rampage.ico`) bindet das Programm-Icon in die
+`.exe` ein — beide Dateien liegen im Repo bei. `-ladvapi32` wird für das
+interaktive Startmenü benötigt (liest den CPU-Modellnamen aus der Registry).
 `-static` bindet `libwinpthread` fest ein — die `.exe` ist damit eigenständig
 lauffähig, ohne dass Nutzer zusätzliche DLLs installieren müssen. Für native
 Builds direkt unter Windows funktioniert auch MSYS2/MinGW-w64 mit demselben
@@ -36,6 +40,28 @@ Befehl. Der Windows-Build ist bewusst nicht im Makefile — er wird nicht
 parallel zur Linux-Version gepflegt, sondern nur bei Bedarf einmalig erzeugt.
 
 ## Verwendung
+
+**Ohne Argumente**: interaktives Startmenü (Linux & Windows identisch) —
+zeigt System-Infos (CPU, Kerne, RAM) und lässt per Zifferntaste einen der
+vordefinierten Presets wählen, ohne die CLI-Flags von Hand eintippen zu
+müssen:
+
+```
+[1] Quick Test         (12 hardest tests, ~60 min)
+[2] Standard Test      (All tests, 2 passes, ~3.8 h)
+[3] Overnight Burn-In  (3 passes, 10 min/test, ~11.5 h)
+[4] FCLK Tests         (~25 min)
+[5] List available tests
+[6] Help
+[0] Exit
+```
+
+Die Presets entsprechen exakt den unten dokumentierten CLI-Aufrufen unter
+"Empfohlene Läufe". Sobald irgendein Flag übergeben wird (auch nur `-h`
+oder `-l`), erscheint das Menü **nicht** — Skripte und Automation, die feste
+Parameter übergeben, verhalten sich unverändert.
+
+**Mit Argumenten**: klassischer CLI-Betrieb, wie gewohnt:
 
 ```
 sudo ./rampage [Optionen]          (Linux)
