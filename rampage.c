@@ -2681,6 +2681,16 @@ static void usage(const char *prog)
         NUM_TESTS-1, prog, prog, prog);
 }
 
+/* Einheitliches Zeilenformat für "Recommended Tests" -- immer in derselben
+ * Reihenfolge (Name, betroffene Tests, Time/Test, Iterationen), damit auf
+ * einen Blick vergleichbar ist, was jedes Preset tatsächlich tut. */
+static void print_preset_line(const char *num, const char *name,
+                               const char *test_range, int secs, int passes)
+{
+    printf("  [%s] %-18s Tests %-10s  Time/Test: %3ds  Iterations: %d\n",
+           num, name, test_range, secs, passes);
+}
+
 /* Strikte Ganzzahl-Prüfung für Menü-Eingaben. Anders als atoi() gibt diese
  * Funktion bei ungültiger Eingabe (Buchstaben, CLI-Flags wie "-T 1,2,3",
  * leere Zeile) NIE still eine 0 zurück -- das hätte sonst ungewollt
@@ -2766,16 +2776,18 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "─────────────────────────────────────────────────────────\n\n");
-        printf("  [1] Quick Test         (12 hardest tests, ~60 min)\n");
-        printf("  [2] Standard Test      (All tests, 2 passes, ~3.8 h)\n");
-        printf("  [3] Overnight Burn-In  (3 passes, 10 min/test, ~11.5 h)\n");
-        printf("  [4] FCLK Tests         (~25 min)\n\n");
+        print_preset_line("1", "Quick Test",        "0-11",     DEFAULT_TEST_SECS, 1);
+        print_preset_line("2", "Standard Test",     "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES);
+        print_preset_line("3", "Overnight Burn-In", "0-22",     600,               3);
+        print_preset_line("4", "FCLK Tests",        "7-11",     DEFAULT_TEST_SECS, 1);
+        print_preset_line("5", "Non-FCLK Tests",    "0-6,12-22",DEFAULT_TEST_SECS, 1);
+        printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
                "─────────────────────────────────────────────────────────\n\n");
-        printf("  [5] List available tests\n");
-        printf("  [6] Help\n");
-        printf("  [7] Custom test selection (indices, like -T)\n\n");
+        printf("  [6] List available tests\n");
+        printf("  [7] Custom test selection (indices, like -T)\n");
+        printf("  [8] Help\n\n");
         printf("  [0] Start Test\n");
         printf("  [9] Exit\n\n");
         printf("─────────────────────────────────────────────────────────\n\n");
@@ -2816,17 +2828,18 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
                 test_mask[i] = (i >= 7 && i <= 11);
             active_preset = "FCLK Tests";
             continue;
-        case 5:
+        case 5: /* Alle Tests AUSSER den 5 FCLK-Tests (Index 7-11) */
+            *mem_pct   = DEFAULT_MEM_PERCENT;
+            *passes    = 1;
+            *test_secs = DEFAULT_TEST_SECS;
+            for (int i = 0; i < NUM_TESTS; i++)
+                test_mask[i] = !(i >= 7 && i <= 11);
+            active_preset = "Non-FCLK Tests";
+            continue;
+        case 6:
             printf("\n" COL_BOLD "Available tests:\n" COL_RESET);
             for (int i = 0; i < NUM_TESTS; i++)
                 printf("  %2d  %-12s  %s\n", i, TESTS[i].name, TESTS[i].desc);
-            printf("\nPress Enter to return to menu...");
-            fflush(stdout);
-            if (!fgets(line, sizeof(line), stdin)) return 0;
-            continue;
-        case 6:
-            printf("\n");
-            usage(prog);
             printf("\nPress Enter to return to menu...");
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
@@ -2864,6 +2877,13 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
             if (!fgets(line, sizeof(line), stdin)) return 0;
             continue;
         }
+        case 8:
+            printf("\n");
+            usage(prog);
+            printf("\nPress Enter to return to menu...");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            continue;
         case 0:
             return 1;
         case 9:

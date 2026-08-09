@@ -59,21 +59,27 @@ Actual Testsettings
 [2] Standard Test      (All tests, 2 passes, ~3.8 h)
 [3] Overnight Burn-In  (3 passes, 10 min/test, ~11.5 h)
 [4] FCLK Tests         (~25 min)
-[5] List available tests
-[6] Help
+[1] Quick Test         Tests 0-11        Time/Test: 300s  Iterations: 1
+[2] Standard Test      Tests 0-22        Time/Test: 300s  Iterations: 2
+[3] Overnight Burn-In  Tests 0-22        Time/Test: 600s  Iterations: 3
+[4] FCLK Tests         Tests 7-11        Time/Test: 300s  Iterations: 1
+[5] Non-FCLK Tests     Tests 0-6,12-22   Time/Test: 300s  Iterations: 1
+[6] List available tests
 [7] Custom test selection (indices, like -T)
+[8] Help
 [0] Start Test
 [9] Exit
 ```
 
-Presets `[1]`–`[4]` setzen nur die Konfiguration (mehrfach wechselbar,
-bevor man startet) — die Settings-Anzeige aktualisiert sich live. `[7]`
-fragt eine Komma-getrennte Liste von Test-Indizes ab, exakt wie die CLI-
-Option `-T` (z. B. `0,3,7`). `[0]` startet den Testlauf mit der aktuell
-angezeigten Konfiguration, `[9]` beendet ohne zu testen. Sobald irgendein
-Flag übergeben wird (auch nur `-h` oder `-l`), erscheint das Menü
-**nicht** — Skripte und Automation, die feste Parameter übergeben,
-verhalten sich unverändert.
+Presets `[1]`–`[5]` setzen nur die Konfiguration (mehrfach wechselbar,
+bevor man startet) — die Settings-Anzeige aktualisiert sich live, und die
+Preset-Zeilen selbst zeigen bereits konsistent Testbereich, Time/Test und
+Iterationen. `[7]` fragt eine Komma-getrennte Liste von Test-Indizes ab,
+exakt wie die CLI-Option `-T` (z. B. `0,3,7`). `[0]` startet den Testlauf
+mit der aktuell angezeigten Konfiguration, `[9]` beendet ohne zu testen.
+Sobald irgendein Flag übergeben wird (auch nur `-h` oder `-l`), erscheint
+das Menü **nicht** — Skripte und Automation, die feste Parameter
+übergeben, verhalten sich unverändert.
 
 **Mit Argumenten**: klassischer CLI-Betrieb, wie gewohnt:
 
