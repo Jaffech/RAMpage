@@ -344,3 +344,22 @@ RAMpage Changelog (kompakt, technisch)
   argc/argv — getopt() und die Options-Auswertung sind komplett raus.
   usage() durch print_help() ersetzt (erklärt Programmverhalten statt
   Flag-Syntax, weiterhin über [8] Help). README entsprechend bereinigt.
+
+4.6 — Logo-Rendering beschleunigt, Bandbreite jetzt im Log
+  - Logo-Rendering: vorher ein printf() pro Halbblock-Zeichen (120x60 =
+    7200 Aufrufe), auf der Windows-Konsole (kein volles Buffering, ein
+    Write pro Aufruf) deutlich spürbar langsam laut Kollegen-Feedback.
+    Fix: komplettes Logo wird jetzt in einem ~340-KB-Puffer zusammengebaut
+    und mit einem einzigen fwrite() ausgegeben. Fallback auf die alte
+    Variante falls malloc() fehlschlaegt.
+  - Fehlerlog kannte bisher gar keine Bandbreite. Nach jedem Test wird
+    jetzt zusätzlich ein Block geloggt:
+        ==================================================
+        Test       : DepChain
+        Duration   : 300 s
+        Bandwidth  : 42.81 GB/s
+        Errors     : 0
+        ==================================================
+    Fehleranzahl ist die Differenz von g_errors vor/nach dem jeweiligen
+    Test (Snapshot via errors_before_test). Format an Tabellenkalkulation-
+    Weiterverarbeitung angelehnt.

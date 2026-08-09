@@ -122,6 +122,19 @@ Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 
 Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 
+Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test (unabhängig
+vom Ergebnis) einen Block ins Log:
+```
+==================================================
+Test       : DepChain
+Duration   : 300 s
+Bandwidth  : 42.81 GB/s
+Errors     : 0
+==================================================
+```
+Damit lässt sich der komplette Testlauf (Bandbreite pro Test, nicht nur im
+Terminal sichtbar) im Nachhinein auswerten, z.B. in einer Tabellenkalkulation.
+
 ## Was der Test-Name bei einem Fehler verrät
 
 Die "Lösung" ist in 4 Unterkategorien aufgeteilt. `-` bedeutet: für diesen

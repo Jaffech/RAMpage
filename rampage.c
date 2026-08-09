@@ -393,15 +393,44 @@ static const uint8_t LOGO_RGB[LOGO_H][LOGO_W][3] = {
  * die main() bereits vor jedem anderen Output aufruft. */
 static void print_logo(void)
 {
+    /* Baut das komplette Logo im Speicher zusammen und schreibt es mit
+     * EINEM fwrite() -- vorher wurde pro Halbblock-Zeichen ein eigener
+     * printf() aufgerufen (120x60 = 7200 Aufrufe), was v.a. unter der
+     * Windows-Konsole (ohne volles Buffering, ein Write pro Aufruf)
+     * spuerbar langsam war. Rest des Programms (Progress-Zeile etc.)
+     * war davon nicht betroffen -- die macht ohnehin nur 1 fflush() pro
+     * ~500ms-Update, nicht pro Zeichen. */
+    size_t cap = (size_t)LOGO_W * (size_t)(LOGO_H / 2) * 48
+               + (size_t)(LOGO_H / 2) * 16 + 128;
+    char *buf = malloc(cap);
+    if (!buf) {
+        /* Fallback, falls die Allokation scheitert (~340 KB) -- langsamer,
+         * aber funktional identisches Ergebnis. */
+        for (int y = 0; y < LOGO_H; y += 2) {
+            for (int x = 0; x < LOGO_W; x++) {
+                const uint8_t *top = LOGO_RGB[y][x];
+                const uint8_t *bot = LOGO_RGB[y + 1][x];
+                printf("\033[38;2;%d;%d;%dm\033[48;2;%d;%d;%dm\u2580",
+                       top[0], top[1], top[2], bot[0], bot[1], bot[2]);
+            }
+            printf(COL_RESET "\n");
+        }
+        return;
+    }
+
+    size_t pos = 0;
     for (int y = 0; y < LOGO_H; y += 2) {
         for (int x = 0; x < LOGO_W; x++) {
             const uint8_t *top = LOGO_RGB[y][x];
             const uint8_t *bot = LOGO_RGB[y + 1][x];
-            printf("\033[38;2;%d;%d;%dm\033[48;2;%d;%d;%dm\u2580",
-                   top[0], top[1], top[2], bot[0], bot[1], bot[2]);
+            pos += (size_t)snprintf(buf + pos, cap - pos,
+                    "\033[38;2;%d;%d;%dm\033[48;2;%d;%d;%dm\u2580",
+                    top[0], top[1], top[2], bot[0], bot[1], bot[2]);
         }
-        printf(COL_RESET "\n");
+        pos += (size_t)snprintf(buf + pos, cap - pos, COL_RESET "\n");
     }
+    fwrite(buf, 1, pos, stdout);
+    free(buf);
 }
 
 /* -------------------------------------------------------------------------
@@ -3077,6 +3106,7 @@ int main(int argc, char **argv)
 
             __atomic_store_n(&g_iter_done, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bytes_done, 0, __ATOMIC_RELAXED);
+            uint64_t errors_before_test = g_errors;
 
             double   t0            = now_secs();
             double   last_sample_t = t0;
@@ -3134,6 +3164,27 @@ int main(int argc, char **argv)
             print_progress(pass, passes, TESTS[ti].name,
                            total_elapsed_test, (double)test_secs, avg_gbps);
             printf("\n   Ø %.1f GB/s ueber %.0fs\n", avg_gbps, total_elapsed_test);
+
+            /* Pro-Test-Block ins Log, auf User-/Kollegen-Wunsch: bisher
+             * stand im Log NUR die STATUS-Tabelle (nur bei Fehlern befuellt)
+             * plus die abschliessende RESULT-Zeile -- die pro Test erreichten
+             * GB/s gingen nirgends in die Datei, weder unter Linux noch unter
+             * Windows (kein Windows-spezifischer Bug, das Logging war schon
+             * immer plattformneutral und kannte keine Bandbreite). Format an
+             * Kollegen-Vorschlag angelehnt, damit sich das Log direkt in
+             * Tabellenkalkulationen weiterverarbeiten laesst.*/
+            if (g_logfile) {
+                fprintf(g_logfile,
+                        "==================================================\n"
+                        "Test       : %s\n"
+                        "Duration   : %.0f s\n"
+                        "Bandwidth  : %.2f GB/s\n"
+                        "Errors     : %" PRIu64 "\n"
+                        "==================================================\n",
+                        TESTS[ti].name, total_elapsed_test, avg_gbps,
+                        g_errors - errors_before_test);
+                fflush(g_logfile);
+            }
             #undef GBPS_WINDOW
         }
     }
