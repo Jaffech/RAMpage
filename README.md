@@ -185,8 +185,26 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 - Alle anderen speicherintensiven Anwendungen vorher schließen
 - Reihenfolge: jeder Pass läuft Test 0–22 komplett durch, dann beginnt Pass 2 —
   thermische Coverage ist damit gewährleistet (spätere Passes laufen auf warmen DIMMs)
-- RefreshStr (Test 12) ist bewusst in der Mitte platziert — greift bei warmem RAM
-  besser als kalt, da Retention-Fehler temperaturabhängig sind
+- RefreshStr (Test 2) läuft bewusst direkt nach DepChain/PtrChase — laut
+  User-Temperatur-Tracking liegt das thermische Peak dort, nicht in der
+  Suiten-Mitte wie ursprünglich angenommen; Retention-Fehler sind
+  temperaturabhängig (korrigierter Hinweis, war hier bis v4.12 noch mit dem
+  alten Index 12/"Mitte" aus der Zeit vor der 4.9-Umsortierung stehengeblieben)
+- **Fixe Stress-Fenster (seit v4.12):** Hammer, HammerStorm, BankConfl und
+  RowCross arbeiten unabhängig von der eingestellten Puffergröße in einem
+  festen 64-MiB-Fenster (RefreshStr in 4 MiB), das für die komplette
+  Testdauer stabil bleibt, statt einmal komplett durch den (bei großem RAM
+  oft mehrere GB großen) Thread-Puffer zu sweepen. Hintergrund: TM5/anta777
+  ("Ryzen3D DDR5", "Absolut") allokiert zwar ebenfalls ~85-90% des
+  verfügbaren RAM, arbeitet innerhalb dieser Allokation aber mit einem
+  festen, viel kleineren Fenster ("Testing Window Size (Mb)=1024" in beiden
+  Configs) — die Wiederholrate auf denselben physischen Zellen ist es, die
+  Retention-/Coupling-/Marginal-Timing-Fehler überhaupt sichtbar macht. Bei
+  vollem Sweep über einen Multi-GB-Puffer wurde jede Row/Bank-Kombination
+  nur ein einziges Mal für Sekundenbruchteile angefasst; Coverage über den
+  gesamten Puffer entsteht jetzt über verschiedene Passes (neuer Seed →
+  neues Fenster) statt innerhalb eines einzelnen Testlaufs. Niedrige GB/s-
+  Werte bei diesen Tests sind dadurch normal, kein Bug.
 - **Windows:** administrative Rechte werden nicht zwingend benötigt, aber
   empfohlen (größerer nutzbarer Testpuffer, ansonsten begrenzt Windows das
   Working Set des Prozesses stärker). Große Buffer (mehrere GiB) werden über

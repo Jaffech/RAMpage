@@ -3,6 +3,33 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.0  -  Fixe Stress-Fenster statt Voll-Sweep, FabChain-Bugfix
+--------------------------------------------------------------------------------
+  - Root Cause: Hammer, HammerStorm, BankConfl und RowCross sweepten bisher
+    einmal komplett durch ctx->size. Bei einem realistischen Multi-GB-Puffer
+    wird dadurch jede Row/Bank-Kombination nur einmal für Sekundenbruchteile
+    angefasst - genau die Wiederholrate auf denselben Zellen macht aber
+    Retention-/Coupling-/Timing-Fehler erst sichtbar. Beide TM5-Configs
+    ("Testing Window Size (Mb)=1024") bestätigen das Prinzip: TM5 arbeitet
+    trotz ~85-90% RAM-Allokation innerhalb dessen mit einem festen, viel
+    kleineren Fenster.
+  - Fix: neue Konstanten STRESS_WINDOW_BYTES (64 MiB) und REFRESH_WINDOW_BYTES
+    (4 MiB), plus Helper compute_stress_window(): berechnet einmalig pro
+    Testaufruf ein fixes Fenster aus ctx->seed, das für die komplette
+    test_secs-Dauer stabil bleibt statt pro Iteration zu wandern. Coverage
+    über den gesamten Puffer entsteht über verschiedene Passes (neuer Seed
+    -> neues Fenster). Angewendet auf Hammer, HammerStorm (Aggressor-Zone),
+    BankConfl, RowCross; RefreshStr bekam das kleinere REFRESH_WINDOW_BYTES-
+    Fenster.
+  - Zusätzlich gefundener Bug in FabChain: `shared = ctx->buf` war trotz
+    gegenteiligem Kommentar nur ein Alias auf den eigenen, disjunkten Thread-
+    Chunk - nie echtes Cross-Thread-Sharing. Fix: echter globaler, lazily
+    allokierter Shared-Buffer (128 MiB, fabchain_ensure_shared()), bewusst
+    read-only nach dem einmaligen Setup.
+  - Erzwungene Bitflips in FabChain/Hammer lösten korrekt [FAIL] aus (danach
+    entfernt).
+
+--------------------------------------------------------------------------------
 v4.11  -  Menü-Trennlinien auf Logo-Breite verlängert
 --------------------------------------------------------------------------------
   - Titelzeile und alle Trennlinien im interaktiven Menü waren mit 93 Zeichen

@@ -273,6 +273,50 @@ static void ram_localtime(const time_t *t, struct tm *out)
 #define CACHE_LINE              64
 #define DRAM_ROW                4096    /* assumed DRAM row size in bytes   */
 
+/* Fixe Arbeitsfenster fuer die row-/bank-sensitiven Tests (v4.12).
+ *
+ * Hintergrund: TM5/anta777 ("Ryzen3D DDR5", "Absolut") allokiert zwar
+ * ebenfalls ~85-90% des verfuegbaren RAM (unabhaengig ob 32 oder 128 GiB -
+ * exakt wie wir), arbeitet innerhalb dieser Allokation aber mit einem viel
+ * kleineren, stabilen Fenster ("Testing Window Size (Mb)=1024" in beiden
+ * Configs) und variiert dort zusaetzlich die Blockgroesse (1-512 MB je nach
+ * Testtyp). Vorher sweepten unsere row-/bank-Tests (Hammer, HammerStorm,
+ * BankConfl, RowCross) einmal komplett durch ctx->size - bei einem
+ * Multi-GB-Thread-Puffer wird dadurch jede einzelne Row nur ein einziges
+ * Mal fuer den Bruchteil einer Sekunde behandelt, bevor der Test
+ * weiterzieht und nie zurueckkehrt. Genau die Wiederholrate auf denselben
+ * physischen Zellen ist aber das, was Retention-/Coupling-/Marginal-
+ * Timing-Fehler ueberhaupt sichtbar macht - TM5 findet solche Fehler
+ * gerade deshalb in Sekunden, wo unser voller Sweep sie nie mit
+ * ausreichender Trefferdichte traf.
+ *
+ * Fix: das Fenster wird EINMAL pro Testaufruf aus ctx->seed abgeleitet und
+ * bleibt fuer die komplette test_secs-Dauer fix - innerhalb dessen laeuft
+ * die volle Iterationszahl, die in der Zeit passt (maximale
+ * Wiederholrate). Coverage ueber den gesamten Puffer entsteht ueber
+ * verschiedene Passes/Testaufrufe (neuer Seed -> neues Fenster), nicht
+ * innerhalb eines einzelnen Laufs - analog zu TM5s festem 1024-MB-Fenster
+ * bei ebenfalls grosser Gesamtallokation.
+ *
+ * 64 MiB statt TM5s 1024 MB: bewusst kleiner gewaehlt (nicht 1:1
+ * uebernommen), da die "Ryzen3D DDR5"-Config von 2021 ist und laut User
+ * fuer heutige Hardware (9800X3D/9950X3D2, deutlich mehr IMC-Bandbreite/
+ * Cache als anta777s damalige Zielhardware) haerter/moderner ausgelegt
+ * werden soll - ein kleineres Fenster erhoeht die Trefferdichte pro Row
+ * innerhalb von test_secs weiter, auf Kosten etwas geringerer Bank-/
+ * Rank-Streuung pro Einzelfenster (die aber ueber Passes hinweg entsteht). */
+#define STRESS_WINDOW_BYTES     (64UL * 1024 * 1024)
+
+/* RefreshStr braucht ein deutlich kleineres Fenster als die anderen: die
+ * gezielten tREFI-Boundary-Sleeps (7.8-62.4 us) sind bei einem
+ * Multi-GB-Sweep (memset/invert dauert dort zig-hunderte ms) numerisch
+ * bedeutungslos - erst wenn die Buffer-Operation selbst im aehnlichen
+ * Groessenbereich wie der Sleep liegt, ist das Grenzwert-Polling ueberhaupt
+ * aussagekraeftig. TM5s RefreshStable-Test hat keine explizite
+ * Blockgroesse (Test Block Size=0), laeuft also nicht ueber einen extra
+ * grossen Bereich. */
+#define REFRESH_WINDOW_BYTES    (4UL * 1024 * 1024)
+
 /* -------------------------------------------------------------------------
  * ANSI colours
  * ---------------------------------------------------------------------- */
@@ -568,6 +612,26 @@ static uint64_t xorshift64(uint64_t *state)
     return x;
 }
 
+/* Berechnet ein fixes [offset, offset+size)-Unterfenster innerhalb von
+ * ctx->buf/ctx->size, einmalig aus ctx->seed abgeleitet (siehe
+ * STRESS_WINDOW_BYTES-Kommentar oben). Row-aligned, damit die
+ * row-basierten Tests (Hammer, BankConfl, RowCross) sauber in Rows
+ * rechnen koennen. Faellt auf den kompletten Puffer zurueck falls dieser
+ * kleiner als das gewuenschte Fenster ist (z.B. kleine Sandbox-Parameter). */
+static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
+                                   size_t *out_offset, size_t *out_size)
+{
+    size_t win = window_bytes;
+    if (win > ctx->size) win = ctx->size;
+
+    size_t max_start = ctx->size - win;
+    size_t offset = (max_start > 0) ? (size_t)(ctx->seed % max_start) : 0;
+    offset -= offset % DRAM_ROW;
+
+    *out_offset = offset;
+    *out_size   = win;
+}
+
 /* Wahrscheinliche Ursache + moegliche Loesung pro Test — Spiegel der README-
  * Tabelle "Was der Test-Name bei einem Fehler verraet", damit man das nicht
  * mehr manuell nachschlagen muss. Exakter String-Vergleich (keine Prefix-
@@ -847,7 +911,13 @@ static uint64_t test_random(ThreadCtx *ctx)
 /* --- 6. Row Hammer -------------------------------------------------------- */
 static uint64_t test_rowhammer(ThreadCtx *ctx)
 {
-    size_t   rows = ctx->size / DRAM_ROW;
+    /* v4.12: fixes STRESS_WINDOW_BYTES-Fenster statt Sweep durch ctx->size
+     * (siehe Kommentar bei der Konstante) - deutlich hoehere Wiederholrate
+     * pro Row innerhalb von test_secs. */
+    size_t win_off, win_size;
+    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    uint8_t *wbuf = ctx->buf + win_off;
+    size_t   rows = win_size / DRAM_ROW;
     uint64_t err  = 0, iter = 0;
 
     if (rows < 3) { ctx->errors += err; return err; }
@@ -859,9 +929,9 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
             /* Check deadline between rows — avoids overshooting by minutes */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) goto hammer_done;
 
-            volatile uint64_t *agg1 = (uint64_t *)(ctx->buf + r       * DRAM_ROW);
-            volatile uint64_t *vict = (uint64_t *)(ctx->buf + (r+1)   * DRAM_ROW);
-            volatile uint64_t *agg2 = (uint64_t *)(ctx->buf + (r+2)   * DRAM_ROW);
+            volatile uint64_t *agg1 = (uint64_t *)(wbuf + r       * DRAM_ROW);
+            volatile uint64_t *vict = (uint64_t *)(wbuf + (r+1)   * DRAM_ROW);
+            volatile uint64_t *agg2 = (uint64_t *)(wbuf + (r+2)   * DRAM_ROW);
             size_t words = DRAM_ROW / sizeof(uint64_t);
 
             for (size_t i = 0; i < words; i++) vict[i] = 0xFFFFFFFFFFFFFFFFULL;
@@ -904,12 +974,17 @@ hammer_done:;
  * ---------------------------------------------------------------------- */
 static uint64_t test_rowcross(ThreadCtx *ctx)
 {
-    size_t    rows = ctx->size / DRAM_ROW;
+    /* v4.12: fixes Fenster statt Sweep durch ctx->size, siehe
+     * STRESS_WINDOW_BYTES-Kommentar. */
+    size_t win_off, win_size;
+    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    uint8_t  *wbuf = ctx->buf + win_off;
+    size_t    rows = win_size / DRAM_ROW;
     uint64_t  err  = 0, iter = 0;
 
     if (rows < 4) { ctx->errors += err; return err; }
 
-    uint64_t *p = (uint64_t *)ctx->buf;
+    uint64_t *p = (uint64_t *)wbuf;
     size_t    words_per_row = DRAM_ROW / sizeof(uint64_t);
 
     do {
@@ -940,7 +1015,7 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
 
             bytes_iter += DRAM_ROW + 8; /* Row-Write + 8-Byte Precharge-Probe */
         }
-        flush_buffer(ctx->buf, ctx->size);
+        flush_buffer(wbuf, win_size);
 
         /* Phase 2: Verify what was written */
         for (size_t r = 0; r + gap < rows && !g_stop; r += 2) {
@@ -950,7 +1025,7 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
                 uint64_t exp = pat ^ (uint64_t)i;
                 if (wr[i] != exp) {
                     log_error(ctx->thread_id, "RowCross",
-                              (uint64_t)(r * words_per_row + i) * 8,
+                              (uint64_t)((uint8_t*)(wr + i) - ctx->buf),
                               exp, wr[i]);
                     err++;
                 }
@@ -1162,11 +1237,25 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
     size_t    n    = ctx->size / sizeof(uint64_t);
     uint64_t  err  = 0, iter = 0;
 
-    /* Aggressor subthread operates on the upper quarter of our buffer */
-    size_t agg_offset = (ctx->size / 4) * 3;    /* top 25% = aggressor zone */
+    /* Aggressor subthread operates on the upper quarter of our buffer.
+     * v4.12: additionally capped to STRESS_WINDOW_BYTES within that
+     * quarter (fixed offset for the whole call, derived from ctx->seed) -
+     * same reasoning as test_rowhammer: without the cap, HammerStorm's
+     * aggressor rotates through millions of rows once each instead of
+     * hammering the same rows repeatedly, which is what actually
+     * surfaces retention/disturbance errors. */
+    size_t agg_offset    = (ctx->size / 4) * 3; /* top 25% = aggressor zone */
+    size_t agg_zone_size = ctx->size - agg_offset;
+    size_t agg_win       = STRESS_WINDOW_BYTES;
+    if (agg_win > agg_zone_size) agg_win = agg_zone_size;
+    size_t agg_max_start = agg_zone_size - agg_win;
+    size_t agg_win_off   = (agg_max_start > 0)
+        ? (size_t)(ctx->seed % agg_max_start) : 0;
+    agg_win_off -= agg_win_off % DRAM_ROW;
+
     HammerSubCtx hctx = {
-        .buf  = ctx->buf + agg_offset,
-        .size = ctx->size - agg_offset,
+        .buf  = ctx->buf + agg_offset + agg_win_off,
+        .size = agg_win,
         .stop = 0,
     };
     pthread_t agg_tid;
@@ -1304,9 +1393,16 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
  * ---------------------------------------------------------------------- */
 static uint64_t test_refreshstress(ThreadCtx *ctx)
 {
-    uint64_t *p   = (uint64_t *)ctx->buf;
-    size_t    n   = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
+    /* v4.12: REFRESH_WINDOW_BYTES statt ctx->size - siehe Kommentar bei der
+     * Konstante. Ohne Cap dauert memset()/Invertierung bei grossem Puffer
+     * selbst schon zig-hunderte ms, die 7.8-62.4us tREFI-Sleeps gehen
+     * dagegen im Rauschen unter. */
+    size_t win_off, win_size;
+    compute_stress_window(ctx, REFRESH_WINDOW_BYTES, &win_off, &win_size);
+    uint8_t  *wbuf = ctx->buf + win_off;
+    uint64_t *p    = (uint64_t *)wbuf;
+    size_t    n    = win_size / sizeof(uint64_t);
+    uint64_t  err  = 0, iter = 0;
 
     /* tREFI intervals to probe: standard (7800ns), 2x (3900ns), 4x (1950ns)
      * We sleep for multiples of these to probe the edge of refresh windows */
@@ -1329,8 +1425,8 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         uint64_t s;
 
         /* Write all-ones */
-        memset(ctx->buf, 0xFF, ctx->size);
-        flush_buffer(ctx->buf, ctx->size);
+        memset(wbuf, 0xFF, win_size);
+        flush_buffer(wbuf, win_size);
 
         /* Wait exactly at a refresh boundary */
         nanosleep(&ts, NULL);
@@ -1347,7 +1443,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         for (size_t i = 0; i < n && !g_stop; i++) {
             if (p[i] != 0x0000000000000000ULL) {
                 log_error(ctx->thread_id, "RefreshStr",
-                          (uint64_t)i * 8, 0ULL, p[i]);
+                          (uint64_t)((uint8_t*)(p + i) - ctx->buf), 0ULL, p[i]);
                 err++;
             }
         }
@@ -1356,7 +1452,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         if (!g_stop) {
             s = seed;
             for (size_t i = 0; i < n; i++) p[i] = xorshift64(&s);
-            flush_buffer(ctx->buf, ctx->size);
+            flush_buffer(wbuf, win_size);
 
             /* Wait across a refresh boundary */
             nanosleep(&ts, NULL);
@@ -1367,7 +1463,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
                 uint64_t exp = xorshift64(&s);
                 if (p[i] != exp) {
                     log_error(ctx->thread_id, "RefreshStr",
-                              (uint64_t)i * 8, exp, p[i]);
+                              (uint64_t)((uint8_t*)(p + i) - ctx->buf), exp, p[i]);
                     err++;
                 }
             }
@@ -1376,9 +1472,9 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         /* memset(1x) + invert(read+write=2x) + verify1(1x) + random-write(1x)
-         * + verify2(1x) = 6x ctx->size. Test ist bewusst durch nanosleep()
+         * + verify2(1x) = 6x win_size. Test ist bewusst durch nanosleep()
          * ausgebremst - niedrige GB/s hier sind erwartet, kein Bug. */
-        __atomic_fetch_add(&g_bytes_done, 6ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, 6ULL * win_size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -1698,15 +1794,20 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * ---------------------------------------------------------------------- */
 static uint64_t test_bankconflict(ThreadCtx *ctx)
 {
-    uint64_t *p   = (uint64_t *)ctx->buf;
-    uint64_t  err = 0, iter = 0;
+    /* v4.12: fixes Fenster statt Sweep durch ctx->size, siehe
+     * STRESS_WINDOW_BYTES-Kommentar. */
+    size_t win_off, win_size;
+    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    uint8_t  *wbuf = ctx->buf + win_off;
+    uint64_t *p    = (uint64_t *)wbuf;
+    uint64_t  err  = 0, iter = 0;
 
     /* Stride zwischen zwei Rows in derselben Bank: typisch 8 Rows Abstand
      * (abhängig vom Bank-Interleave). Wir testen mehrere Stride-Größen. */
     static const size_t bank_strides[] = { 8, 16, 32, 64 }; /* in DRAM_ROW units */
     const int n_strides = 4;
 
-    size_t rows = ctx->size / DRAM_ROW;
+    size_t rows = win_size / DRAM_ROW;
     if (rows < 64) { ctx->errors += err; return err; }
 
     do {
@@ -1740,7 +1841,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
 
             bytes_iter += 2ULL * wpr * sizeof(uint64_t) + sizeof(uint64_t);
         }
-        flush_buffer(ctx->buf, ctx->size);
+        flush_buffer(wbuf, win_size);
 
         /* Phase 2: verify */
         for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
@@ -2414,6 +2515,58 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 }
 
 
+/* Globaler, lazily initialisierter Shared-Buffer fuer FabChain (siehe
+ * ausfuehrliche Begruendung im Kommentar bei test_fabricchain unten).
+ * 128 MiB, unabhaengig von der pro-Thread-Puffergroesse. */
+static uint64_t        *g_fabchain_shared = NULL;
+static size_t           *g_fabchain_perm  = NULL;
+static size_t             g_fabchain_words = 0;
+static uint64_t           g_fabchain_key   = 0;
+static pthread_mutex_t    g_fabchain_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#define FABCHAIN_SHARED_WORDS (16UL * 1024 * 1024) /* 128 MiB */
+
+static int fabchain_ensure_shared(void)
+{
+    if (__atomic_load_n(&g_fabchain_shared, __ATOMIC_ACQUIRE)) return 1;
+
+    pthread_mutex_lock(&g_fabchain_mutex);
+    if (!g_fabchain_shared) {
+        size_t    wn   = FABCHAIN_SHARED_WORDS;
+        uint64_t *buf  = ram_aligned_alloc(CACHE_LINE, wn * sizeof(uint64_t));
+        size_t   *perm = malloc(wn * sizeof(size_t));
+
+        if (buf && perm) {
+            /* Fixer, nicht-thread-spezifischer Seed: die Kette muss fuer
+             * ALLE Threads identisch bekannt sein (siehe Begruendung
+             * unten, warum das Pattern nach dem Setup nie mehr
+             * geschrieben wird). */
+            uint64_t key = 0xFAB01234FAB05678ULL;
+            uint64_t rng = 0x5EED5EED5EED5EEDULL;
+
+            for (size_t i = 0; i < wn; i++) perm[i] = i;
+            for (size_t i = wn - 1; i > 0; i--) {
+                size_t j = (size_t)(xorshift64(&rng) % (i + 1));
+                size_t tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
+            }
+            for (size_t k = 0; k < wn; k++)
+                buf[perm[k]] = (uint64_t)perm[(k + 1) % wn] ^ key;
+            flush_buffer((uint8_t *)buf, wn * sizeof(uint64_t));
+
+            g_fabchain_key   = key;
+            g_fabchain_perm  = perm;
+            g_fabchain_words = wn;
+            __atomic_store_n(&g_fabchain_shared, buf, __ATOMIC_RELEASE);
+        } else {
+            free(perm);
+            if (buf) ram_aligned_free(buf);
+        }
+    }
+    pthread_mutex_unlock(&g_fabchain_mutex);
+
+    return g_fabchain_shared != NULL;
+}
+
 /* --- FabricChain -----------------------------------------------------------
  * Abhängige Fabric-Ketten: alle Threads greifen gleichzeitig auf denselben
  * Adressraum zu, jeder Zugriff hängt vom Ergebnis des vorherigen ab.
@@ -2422,48 +2575,53 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
  * die alle über denselben CCD↔IOD-Pfad müssen.
  * Bei FCLK-Marginal: Retry-Kaskaden weil jeder fehlerhafte Transfer den
  * nächsten blockiert — die Fehlerkorrektur kommt nicht mehr hinterher.
- * ---------------------------------------------------------------------- */
+ *
+ * BUGFIX v4.12: `shared = p` war vorher nur ein Alias auf ctx->buf — den
+ * DISJUNKTEN Chunk des jeweils aufrufenden Threads (siehe main():
+ * ctxs[t].buf = buf + t*chunk). Der Kommentar "all threads share the
+ * start of the buffer" stimmte nicht: es gab nie echtes Cross-Thread-
+ * Sharing, der Test war faktisch nur DepChain mit fixem statt
+ * wanderndem Fenster — der eigentliche Witz von FabChain (Cross-Thread-
+ * Fabric-Konflikt zusätzlich zur Latenzkette) fehlte komplett.
+ *
+ * Fix: ein wirklich globaler, lazily allokierter Shared-Buffer (siehe
+ * fabchain_ensure_shared() unten), unabhängig von ctx->buf.
+ *
+ * WICHTIG — bewusst READ-ONLY nach dem einmaligen Setup: Permutation und
+ * erwartete Kette werden EINMAL global generiert (fixer Seed, nicht pro
+ * Thread) und danach nie wieder beschrieben. Der naheliegende Ansatz
+ * ("jeder Thread schreibt mit eigenem Key in den Shared-Bereich") wurde
+ * bewusst verworfen: das ist exakt das Race-Bug-Muster, das ShareStorm vor
+ * dem Fix in 2.17/2.18 hatte — mehrere Threads überschreiben sich
+ * gegenseitig, der jeweils lesende Thread sieht Fremdwerte und meldet sie
+ * fälschlich als Speicherfehler (False Positives statt echter Befunde).
+ * Stattdessen chasen alle Threads gleichzeitig dieselbe, unveränderliche
+ * Kette — das erzeugt echten simultanen Cross-Core-Lesedruck auf
+ * denselben Cache-Lines (der eigentliche Fabric-Stress-Mechanismus), ohne
+ * jedes Risiko konkurrierender Schreibzugriffe. Ein spontaner Bitflip in
+ * der Kette (z.B. durch die Fabric-Last selbst) wird trotzdem erkannt,
+ * da alle Threads gegen dieselbe fest bekannte erwartete Kette verifizieren.
+ * Trade-off: das Pattern ist fix für die komplette Prozesslaufzeit statt
+ * pro Iteration neu (Zuverlässigkeit vor Pattern-Frische — auf
+ * ausdrücklichen Wunsch, Härte/Robustheit hat Priorität). ctx->buf/
+ * ctx->size bleiben fuer diesen Test ungenutzt (der Puffer ist
+ * ausschliesslich der globale Shared-Bereich, nicht Teil der pro-Thread-
+ * Coverage). ---------------------------------------------------------- */
 static uint64_t test_fabricchain(ThreadCtx *ctx)
 {
-    uint64_t *p   = (uint64_t *)ctx->buf;
-    size_t    n   = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
+    uint64_t err = 0, iter = 0;
 
-    /* Cap window so all threads work in overlapping regions —
-     * forces cross-thread Fabric traffic on shared cache lines */
-    static const size_t MAX_WINDOW = 16UL * 1024 * 1024; /* 128 MiB */
-    size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
+    if (!fabchain_ensure_shared()) { ctx->errors += err; return err; }
 
-    /* All threads share the start of the buffer to maximize Fabric contention */
-    uint64_t *shared = p; /* intentionally overlapping across threads */
+    uint64_t *shared = g_fabchain_shared;
+    size_t   *perm   = g_fabchain_perm;
+    size_t    wn     = g_fabchain_words;
+    uint64_t  key    = g_fabchain_key;
 
     do {
-        uint64_t seed = ctx->seed ^ (iter * 0xFC1234ABCD000000ULL)
-                                  ^ ((uint64_t)ctx->thread_id << 40);
-        uint64_t key  = seed ^ 0xFABFABFABFABFABULL ^ 0xF0BF0BF0BF0BF0B0ULL;
-
-        /* Phase 1: write chain — each thread writes into shared region
-         * with thread-specific key so writes from different threads
-         * create cache-line invalidations on the Fabric */
-        size_t *perm = malloc(wn * sizeof(size_t));
-        if (!perm) break;
-
-        uint64_t rng = seed;
-        for (size_t i = 0; i < wn; i++) perm[i] = i;
-        for (size_t i = wn - 1; i > 0; i--) {
-            size_t j = (size_t)(xorshift64(&rng) % (i + 1));
-            size_t tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
-        }
-
-        for (size_t k = 0; k < wn; k++)
-            shared[perm[k]] = (uint64_t)perm[(k+1) % wn] ^ key;
-        flush_buffer((uint8_t *)shared, wn * sizeof(uint64_t));
-
-        /* Phase 2: walk chain — dependent reads through shared region
-         * while other threads are simultaneously writing → Fabric storm */
         size_t pos = perm[0];
         for (size_t step = 0; step < wn && !g_stop; step++) {
-            size_t   expected = perm[(step+1) % wn];
+            size_t   expected = perm[(step + 1) % wn];
             uint64_t raw      = *(volatile uint64_t *)(shared + pos);
             size_t   actual   = (size_t)(raw ^ key);
 
@@ -2472,21 +2630,14 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
                           (uint64_t)pos * 8,
                           (uint64_t)expected ^ key, raw);
                 err++;
-                free(perm);
-                goto next_iter_fc;
+                break;
             }
             pos = actual;
         }
-        free(perm);
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
-        continue;
-next_iter_fc:
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, (uint64_t)wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;

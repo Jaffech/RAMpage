@@ -3,6 +3,31 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.0  -  Fixed stress windows instead of full sweep, FabChain bugfix
+--------------------------------------------------------------------------------
+  - Root cause: Hammer, HammerStorm, BankConfl, and RowCross used to sweep
+    once completely through ctx->size. With a realistic multi-GB buffer, each
+    row/bank combination gets touched only once, for a fraction of a second -
+    but it's exactly the repeat rate on the same cells that makes
+    retention/coupling/timing errors visible in the first place. Both TM5
+    configs ("Testing Window Size (Mb)=1024") confirm the principle: TM5 works
+    within its ~85-90% RAM allocation using a fixed, much smaller window.
+  - Fix: new constants STRESS_WINDOW_BYTES (64 MiB) and REFRESH_WINDOW_BYTES
+    (4 MiB), plus a new helper compute_stress_window(): computes a fixed
+    window from ctx->seed once per test call, which stays stable for the
+    entire test_secs duration instead of drifting per iteration. Coverage of
+    the entire buffer emerges across different passes (new seed -> new
+    window). Applied to Hammer, HammerStorm (aggressor zone), BankConfl,
+    RowCross; RefreshStr got the smaller REFRESH_WINDOW_BYTES window.
+  - Also found a bug in FabChain: `shared = ctx->buf` was, despite a comment
+    claiming otherwise, only an alias for the calling thread's own disjoint
+    chunk - never actual cross-thread sharing. Fix: a real global, lazily
+    allocated shared buffer (128 MiB, fabchain_ensure_shared()), deliberately
+    read-only after the one-time setup.
+  - Forced bitflips in FabChain/Hammer correctly triggered [FAIL] (removed
+    afterward).
+
+--------------------------------------------------------------------------------
 v4.11  -  Menu separators extended to logo width
 --------------------------------------------------------------------------------
   - The title line and all separators in the interactive menu were, at 93
