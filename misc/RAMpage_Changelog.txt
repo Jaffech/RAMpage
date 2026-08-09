@@ -1,665 +1,346 @@
-RAMpage Changelog (erweitert, technisch)
+RAMpage Changelog (kompakt, technisch)
 ==========================================
 
-1.0 — Erstversion (9 Tests)
-  Tests: WalkBit, Random, Checker, AddrXOR, Invert, Modulo, Gallop, Hammer, BitFade
-  - Jeder Test läuft einmal komplett durch den Speicherpuffer (Write-Pass,
-    dann Verify-Pass). Kein Zeit- oder Iterationskonzept — ein Testlauf
-    entspricht exakt einem Durchlauf über den Buffer.
-  - Buffer via mmap(MAP_ANONYMOUS|MAP_POPULATE), CPU-Affinity pro Thread via
-    pthread_setaffinity_np.
+1.0 — Erstversion (9 Tests: WalkBit, Random, Checker, AddrXOR, Invert,
+  Modulo, Gallop, Hammer, BitFade). Ein Durchlauf = kompletter
+  Write+Verify-Pass über den Buffer, kein Zeit-/Iterationskonzept.
+  mmap(MAP_ANONYMOUS|MAP_POPULATE), CPU-Affinity pro Thread via
+  pthread_setaffinity_np.
 
-1.1 — Fail-Fast + persistentes Error-Log
-  - Größte Verhaltensänderung im ganzen Projekt: bis dahin sammelte das
-    Programm alle Fehler und lief bis zum Ende durch. Auf Wunsch umgestellt
-    auf Abbruch beim ALLERERSTEN Fehler (g_stop-Flag, von allen Threads via
-    !g_stop in der inneren Verify-Schleife geprüft).
-    Hintergrund: bei instabilem RAM können sich Massenfehler potenziell auf
-    laufende Prozesse/Dateisystem auswirken — ein einzelner erkannter Fehler
-    reicht als Stabilitätsaussage, Weiterlaufen bringt kein zusätzliches
-    Erkenntnisgewinn, aber Risiko.
-  - ramstress_errors.log wird bei Programmstart neu angelegt (fopen "w") und
-    bei jedem Fehler sofort per fflush() auf Platte geschrieben — überlebt
-    damit auch einen Systemabsturz/Reset direkt nach dem Fehler.
+1.1 — Fail-fast statt Fehler sammeln (g_stop-Flag, von allen Threads via
+  !g_stop in der Verify-Schleife geprüft). Hintergrund: bei instabilem RAM
+  bringt Weiterlaufen nach dem ersten Fehler kein zusätzliches
+  Erkenntnisgewinn, nur Risiko. Error-Log wird bei jedem Fehler sofort
+  per fflush() geschrieben, überlebt damit auch Systemabsturz/Reset.
 
-2.0 — Neuentwicklung: Zeit-pro-Test statt Einmal-Durchlauf
-  - Kompletter Umbau der Testschleifen-Architektur: jeder Test läuft jetzt
-    in einer do-while-Schleife mit struct timespec deadline
-    (CLOCK_MONOTONIC), bis die per -d gesetzte Zeit abgelaufen ist.
-  - Wichtig: jede Iteration nutzt einen NEUEN Seed (iter-Variable in den Key
-    gemischt, z.B. seed ^ (iter * KONSTANTE)), damit nicht wiederholt exakt
-    dasselbe Datenmuster getestet wird — sonst würde Wiederholung keine
-    zusätzliche Fehlerabdeckung bringen.
-  - Fortschrittsbalken im Terminal, aktualisiert per usleep(500000) im
-    Main-Thread parallel zu den Worker-Threads, zeigt Prozent, verbleibende
-    Zeit und laufenden Error-Counter in Echtzeit.
+2.0 — Testschleifen auf Zeit-pro-Test umgebaut: jeder Test läuft jetzt in
+  einer do-while-Schleife mit deadline-Check (CLOCK_MONOTONIC), bis die
+  eingestellte Zeit abgelaufen ist. Jede Iteration nutzt einen neuen Seed
+  (verhindert Wiederholung exakt desselben Datenmusters). Live-
+  Fortschrittsbalken (Prozent/Restzeit/Fehlerzähler), aktualisiert per
+  usleep(500000) im Main-Thread parallel zu den Workern.
 
-2.1 — Gallop entfernt, 4 neue Tests
-  - Gallop (Galloping-Bit-Test) wurde als schwächster Test identifiziert:
-    inhaltlich von Checker/Modulo bereits abgedeckt, und technisch
-    problematisch (derselbe Deadline-Blockierungsbug wie später bei Hammer
-    in 2.8 trat hier zuerst auf, wurde aber durch Entfernen statt Fixen
-    gelöst).
-  - Stride: variable Sprungweiten (64B–512B) vorwärts/rückwärts, stresst
+2.1 — Gallop (Galloping-Bit) entfernt: inhaltlich von Checker/Modulo
+  abgedeckt, zusätzlich vom selben Deadline-Blockierungsbug betroffen,
+  der später bei Hammer in 2.8 auftrat. 4 neue Tests:
+  - Stride: variable Sprungweiten (64B-512B) vor/rückwärts, stresst
     IMC-Prefetcher-Logik und tRCD/tRP unter nicht-linearem Zugriff.
-  - RowCross: schreibt Row A, aktiviert sofort Row B (zwingt Precharge von
-    A) — stresst tRAS/tRC/tRRD direkt über Row-Aktivierungsrate.
-  - SeqStorm: non-temporal Stores (_mm_stream_si64) umgehen den Cache
-    komplett, gefolgt von Reads — stresst IMC-Write-Buffer und tRFC.
-  - TwoLane: Buffer in zwei Hälften mit komplementären Patterns, interleaved
-    verifiziert — zielt auf DDR5-Sub-Channel-Interleave (2×32-bit pro DIMM).
+  - RowCross: schreibt Row A, aktiviert sofort Row B (erzwingt Precharge
+    von A) — stresst tRAS/tRC/tRRD über die Row-Aktivierungsrate.
+  - SeqStorm: non-temporal Stores (_mm_stream_si64) umgehen den Cache,
+    gefolgt von Reads — stresst IMC-Write-Buffer und tRFC.
+  - TwoLane: Buffer in zwei Hälften mit komplementären Patterns,
+    interleaved verifiziert — zielt auf DDR5-Sub-Channel-Interleave
+    (2×32-bit pro DIMM).
 
-2.2 — 3 neue Tests (HammerStorm, CacheEvict, RefreshStr)
+2.2 — 3 neue Tests:
   - HammerStorm: kombiniert Row-Hammer (Subthread hämmert Aggressor-Rows)
-    mit simultanem Random-Write/Verify im Hauptthread auf demselben Buffer —
-    IMC muss Row-Aktivierung und normale R/W-Kommandos gleichzeitig
-    schedulen (härter als isoliertes Hammering).
-  - CacheEvict: schreibt zwei Fenster ohne expliziten clflush, sodass sich
-    der Cache durch Kapazitätsüberschreitung selbst leert — erzeugt
-    organische, unvorhersehbare Write-Back-Bursts statt kontrolliertem Flush.
-  - RefreshStr: nanosleep-Wartezeiten in Vielfachen von tREFI (7.8µs Basis,
-    bis 62.4µs = 8×) um gezielt Refresh-Fenster-Grenzen zu treffen.
+    mit simultanem Random-Write/Verify im Hauptthread auf demselben
+    Buffer — IMC muss Row-Aktivierung und normale R/W-Kommandos
+    gleichzeitig schedulen.
+  - CacheEvict: schreibt zwei Fenster ohne expliziten clflush, sodass
+    der Cache sich durch Kapazitätsüberschreitung selbst leert —
+    organische, unvorhersehbare Write-Back-Bursts statt kontrolliertem
+    Flush.
+  - RefreshStr: nanosleep-Wartezeiten in Vielfachen von tREFI (7.8µs
+    Basis, bis 8× = 62.4µs), um gezielt Refresh-Fenster-Grenzen zu
+    treffen.
 
-2.3 — 4 neue Tests (DepChain, PtrChase, BitReversal, RMWStorm)
-  - Ziel: y-cruncher-Härte annähern durch abhängige, nicht prefetchbare
-    Zugriffsmuster statt unabhängiger Reads/Writes.
-  - DepChain: verkettete Leseliste (jede gelesene Adresse bestimmt die
-    nächste) — ein einzelner Bitfehler bricht die gesamte Kette und wird
-    dadurch garantiert sichtbar (im Gegensatz zu unabhängigen Reads, wo ein
-    Fehler isoliert bleibt).
+2.3 — 4 neue Tests, Ziel: y-cruncher-Härte durch abhängige, nicht
+  prefetchbare Zugriffsmuster statt unabhängiger Reads/Writes:
+  - DepChain: verkettete Leseliste (jede Adresse bestimmt die nächste) —
+    ein einzelner Bitfehler bricht die gesamte Kette und wird dadurch
+    garantiert sichtbar.
   - PtrChase: Fisher-Yates-Permutation, Pointer-Chasing durch zufällige
-    Reihenfolge — kein Prefetch möglich, maximiert reine IMC-Zugriffslatenz.
+    Reihenfolge — kein Prefetch möglich, maximiert reine IMC-Latenz.
   - BitReversal: FFT-typisches Bit-Reversal-Zugriffsmuster, stresst
     Adressbits die für Dual-Channel-Interleave/Bank-Mapping relevant sind.
   - RMWStorm: atomare Read-Modify-Write-Operationen (XOR/ADD/AND/OR über
     __atomic_fetch_*) unter Volllast — Cache-Coherency und
     Write-Combining-Buffer.
 
-2.4 — Sortierung nach Härtegrad
-  - Testtabelle komplett umsortiert: härtester Test zuerst (Index 0).
-  - Grund: bei mehreren Passes (-p) soll thermische Coverage über die GANZE
-    Suite entstehen (Pass 1 = kalte DIMMs, Pass 2 = warme DIMMs), nicht durch
-    Wiederholung eines einzelnen Tests. Die Reihenfolge innerhalb eines
-    Passes ist deshalb fix nach Härte, nicht nach Test-Typ gruppiert.
-  - RefreshStr bewusst in die Mitte der Reihenfolge gesetzt, da
-    Retention-Fehler temperaturabhängig sind und der Test dadurch bei
-    mittlerer Aufwärmung am aussagekräftigsten ist.
+2.4 — Testtabelle nach Härtegrad sortiert (härtester zuerst, Index 0),
+  damit mehrere Passes thermische Coverage über die GESAMTE Suite liefern
+  (Pass 1 = kalte DIMMs, Pass 2 = warme), statt nur Wiederholung eines
+  einzelnen Tests. RefreshStr bewusst in die Mitte gesetzt — Retention-
+  Fehler sind temperaturabhängig, der Test ist bei mittlerer Aufwärmung
+  am aussagekräftigsten.
 
-2.5 — Neue Defaults (300s, 90% RAM)
-  - DEFAULT_TEST_SECS von 600 auf 300 (5 statt 10 Minuten pro Test),
-    DEFAULT_MEM_PERCENT von 85 auf 90 — beide Änderungen spiegeln die
-    tatsächlich vom Anwender verwendeten Standard-Aufrufparameter, damit
-    kürzere Kommandozeilen ohne explizite Flags möglich sind.
+2.5 — Neue Defaults: 300s/Test (statt 600), 90% RAM (statt 85) — spiegeln
+  die tatsächlich verwendeten Standardaufrufe.
 
-2.6 — DepChain-Fix (False Positive nach 2 Sekunden)
-  - Root Cause: Der ursprüngliche DepChain-Aufbau nutzte ein simples LCG
-    (Linear Congruential Generator) zur Erzeugung der Kettenindizes statt
-    einer echten Permutation. Ein LCG über einen begrenzten Modulus erzeugt
-    zwangsläufig Duplikate — bei n=16 Testwerten waren nur 11 von 16 Indizes
-    einzigartig. Mehrere Kettenglieder zeigten dadurch auf denselben Slot,
-    spätere Writes überschrieben frühere, und die Kette war strukturell
-    unbrauchbar — unabhängig vom tatsächlichen RAM-Zustand.
-  - Wurde vom Anwender empirisch entdeckt: Timings die nachweislich seit
-    über einem Jahr stabil liefen (auch mit erhöhter Spannung bis 1.41V)
-    scheiterten reproduzierbar nach exakt 2 Sekunden — ein klares Zeichen
-    für einen Logikfehler statt eines echten Hardwarebefunds.
-  - Fix: Fisher-Yates-Shuffle erzeugt eine garantiert bijektive Permutation
-    (jeder Index kommt exakt einmal vor), wie bereits bei PtrChase verwendet.
+2.6 — Bugfix DepChain: Root Cause war ein simples LCG (Linear
+  Congruential Generator) zur Erzeugung der Kettenindizes statt einer
+  echten Permutation — LCGs über begrenztem Modulus erzeugen zwangsläufig
+  Duplikate (bei n=16 nur 11 einzigartige Indizes), mehrere Kettenglieder
+  zeigten auf denselben Slot. Symptom: seit über einem Jahr stabile
+  Timings scheiterten reproduzierbar nach exakt 2 Sekunden — Indiz für
+  Logikfehler statt Hardwarebefund. Fix: Fisher-Yates-Shuffle (garantiert
+  bijektiv).
 
-2.7 — SIGKILL-Fix (OOM) bei DepChain und PtrChase
-  - Root Cause: beide Tests allokierten nach dem 2.6-Fix ein
-    Permutations-Array der Größe n (= komplette Buffergröße in
-    8-Byte-Worten) zusätzlich zum bereits belegten Hauptbuffer. Bei z.B.
-    32 GiB Testbuffer und 16 Threads bedeutete das ~2 GiB Zusatzallokation
-    pro Thread → 32 GiB zusätzlicher RAM-Bedarf gesamt → Kernel-OOM-Killer
-    beendete den Prozess nach ca. 20–25 Sekunden mit SIGKILL.
-  - Fix: Permutationsgröße auf ein festes Fenster von 32 Mio. Einträgen
-    (= 256 MiB pro Thread) gecappt. Das Fenster gleitet pro Iteration durch
-    den Gesamtbuffer (window_start rotiert), sodass über die Testlaufzeit
-    trotzdem der komplette Speicher abgedeckt wird — nur in Blöcken statt
-    auf einen Schlag.
+2.7 — Bugfix DepChain/PtrChase: nach dem 2.6-Fix allokierte jeder Thread
+  zusätzlich ein Permutations-Array in Buffergröße — bei z.B. 32 GiB
+  Testbuffer und 16 Threads ~32 GiB Zusatzbedarf gesamt → Kernel-OOM-
+  Killer (SIGKILL) nach ca. 20-25s. Fix: Permutationsgröße auf ein festes
+  256-MiB-Fenster gecappt, das pro Iteration durch den Gesamtbuffer
+  rotiert (window_start) — über die Testlaufzeit trotzdem vollständige
+  Abdeckung.
 
-2.8 — Deadline-Check ergänzt (Hammer hing bei 99% / "0s left")
-  - Root Cause: die Deadline wurde bis dahin nur zwischen kompletten
-    Testdurchläufen geprüft, nicht innerhalb der Row-Iterationsschleife von
-    test_rowhammer(). Bei großem Buffer (viele tausend DRAM-Rows) und vollem
-    HAMMER_REPS (500.000 Zugriffe pro Row) konnte eine einzelne Iteration
-    mehrere Minuten dauern, wodurch der Test weit über die eingestellte Zeit
-    hinaus lief, ohne dass von außen ein Hängenbleiben vs. normaler Betrieb
-    unterscheidbar war (Sorge: könnte für andere Nutzer wie ein Absturz
-    wirken).
-  - Fix: deadline_passed()-Prüfung zusätzlich zwischen jeder einzelnen Row
-    (goto hammer_done bei Überschreitung), UND HAMMER_REPS pro Row von
-    500.000 auf 50.000 reduziert — verteilt dieselbe Gesamt-Hammer-Last
-    gleichmäßiger über mehr, kürzere Row-Durchläufe, sodass der
-    Deadline-Check öfter greifen kann ohne die Teststärke zu verringern.
+2.8 — Bugfix Hammer: Deadline wurde bisher nur zwischen kompletten
+  Testdurchläufen geprüft, nicht innerhalb der Row-Iterationsschleife.
+  Bei großem Buffer und vollem HAMMER_REPS (500.000 Zugriffe/Row) konnte
+  eine Iteration mehrere Minuten dauern → Test hing scheinbar bei 99%/
+  "0s left". Fix: deadline_passed()-Check zusätzlich zwischen jeder Row,
+  HAMMER_REPS auf 50.000 reduziert (verteilt dieselbe Gesamtlast auf mehr,
+  kürzere Durchläufe).
 
-2.9 — 3 neue harte Tests (TLBStress, BankConflict, WriteStorm)
-  - Ausgelöst durch AM5-CBS-Timingliste des Anwenders (Primary/Secondary
-    Timings inkl. tRTP, tWTRS/L, tRDWR, tWRRD, tRDRD_SC/SD/DD,
-    tWRWR_SC/SD/DD) — Ziel war es, bis dahin ungetestete Timing-Klassen
-    gezielt abzudecken.
+2.9 — 3 neue Tests aus einer AM5-CBS-Timingliste
+  (tRTP, tWTRS/L, tRDWR, tWRRD, tRDRD_SC/SD/DD, tWRWR_SC/SD/DD):
   - BankConflict: gezielte Zugriffe auf dieselbe DRAM-Bank aus
-    verschiedenen Rows mit rotierenden Row-Abständen (8/16/32/64) — jeder
-    Zugriff erzwingt Precharge+Activate in derselben Bank, stresst
-    tRC/tRAS/tRP unter kontinuierlichem Konflikt statt gelegentlichem.
+    verschiedenen Rows mit rotierenden Abständen — erzwingt Precharge+
+    Activate in derselben Bank, stresst tRC/tRAS/tRP kontinuierlich.
   - TLBStress: schreibt sequentiell, liest in LCG-zufälliger 4K-Page-
-    Reihenfolge — jeder Lesezugriff ist ein TLB-Miss und erzwingt einen
-    Page-Table-Walk (zusätzliche RAM-Zugriffe parallel zum eigentlichen
-    Datenzugriff).
-  - WriteStorm: NT-Store-Flood über den gesamten Buffer, direkt gefolgt von
-    Verify (mit invertiertem Zweitpass) — maximaler IMC-Write-Queue-Druck,
-    stresst tWR/tWTR.
+    Reihenfolge — jeder Lesezugriff ist ein TLB-Miss + Page-Table-Walk.
+  - WriteStorm: NT-Store-Flood über den gesamten Buffer, direkt gefolgt
+    von Verify (invertierter Zweitpass) — maximaler IMC-Write-Queue-
+    Druck, stresst tWR/tWTR.
 
-2.10 — 3 redundante Tests entfernt (Modulo, AddrXOR, Checker)
-  - Bereinigung: alle drei Testklassen wurden als von neueren, härteren
-    Tests hinreichend mitabgedeckt eingeschätzt (Modulo/Checker durch
-    Stride/RowCross, AddrXOR durch DepChain/BitReversal) und entfernt, um
-    Gesamtlaufzeit ohne Verlust an Fehlerabdeckung zu reduzieren.
-  - Hielt die Gesamtzahl bei 19 Tests (3 raus, 3 aus 2.9 reingekommen).
+2.10 — 3 redundante Tests entfernt: Modulo, AddrXOR, Checker (von
+  Stride/RowCross bzw. DepChain/BitReversal hinreichend mitabgedeckt).
+  Hielt die Gesamtzahl bei 19 (3 raus, 3 aus 2.9 rein).
 
-2.11 — 3 neue Tests für bis dahin ungetestete Timings (BusTurn, RdRdStr, WrWrStr)
-  - Schließt die verbleibende Lücke aus der CBS-Timingliste (tRDWR/tWRRD,
-    tRDRD_SC/SD/DD, tWRWR_SC/SD/DD) — tWRPRE/tRDPRE ausgenommen, da laut
-    Anwender ohnehin nicht im BIOS einstellbar und damit nicht testrelevant.
-  - BusTurn: schnelle Write→Read→Write-Sequenzen in kleinen (1 MiB) Chunks,
-    die klein genug für den LLC sind, damit der Flaschenhals gezielt der
-    Bus-Richtungswechsel ist statt DRAM-Latenz — stresst tRDWR/tWRRD direkt.
-  - RdRdStr / WrWrStr: Buffer in 4 Regionen geteilt, pro Loop-Schritt wird
-    ein Wort aus/in JEDE Region gleichzeitig gelesen/geschrieben
-    (interleaved) — erzwingt schnelle Folgen von Read-Read bzw.
-    Write-Write-Kommandos über verschiedene Speicherbereiche hinweg.
+2.11 — 3 neue Tests, schließen die letzte CBS-Timing-Lücke
+  (tWRPRE/tRDPRE ausgenommen, laut User nicht im BIOS einstellbar):
+  - BusTurn: schnelle Write→Read→Write-Sequenzen in kleinen (1 MiB)
+    Chunks, klein genug für den LLC — Flaschenhals ist gezielt der
+    Bus-Richtungswechsel statt DRAM-Latenz, stresst tRDWR/tWRRD direkt.
+  - RdRdStr / WrWrStr: Buffer in 4 Regionen geteilt, pro Loop-Schritt
+    wird ein Wort aus/in JEDE Region gleichzeitig gelesen/geschrieben —
+    erzwingt schnelle Read-Read- bzw. Write-Write-Folgen über
+    verschiedene Bereiche hinweg.
 
-2.12 — 2 spezielle FCLK-Tests (FabricFlood, ProducerConsumer)
-  - Hintergrund: klassische RAM-Stresstests (auch TM5, y-cruncher) können
-    FCLK-Instabilität (Infinity-Fabric-Takt zwischen CCD und IOD/IMC, auch
-    bei Single-CCD-CPUs wie dem 9800X3D relevant) oft nicht zuverlässig
-    aufdecken, da der Fabric einzelne Übertragungsfehler durch eingebaute
-    Fehlerkorrektur still repariert, bevor sie als Datenfehler sichtbar
-    werden. Vom Anwender bestätigt via journalctl/MCE-Logs
-    (MC27_STATUS, "CMCI storm detected") bei einem FCLK-Takt, der unter
-    Windows WHEA-ID-19-Fehler (Interconnect) produzierte, aber TM5 und
-    y-cruncher sauber durchlief.
-  - FabricFlood: alle Threads feuern gleichzeitig unabhängige,
-    zufällige Cache-Line-Requests durch den gesamten Buffer — kein
-    Prefetch, keine Burst-Optimierung möglich, füllt die
-    Fabric-Request-Queue von allen Threads simultan.
-  - ProducerConsumer: eigene Producer/Consumer-Threads (unabhängig von den
-    normalen Worker-Threads) — Producer schreiben kontinuierlich in
-    64K Shared-Slots, Consumer lesen sofort dieselben Slots. Jeder
-    Producer-Write invalidiert die Cache-Line beim Consumer, was
-    Coherency-Invalidierungstraffic in beide Richtungen über den Fabric
-    erzeugt.
-  - Ausdrücklich als Educated-Guess-Tests dokumentiert: die genaue
-    Microarchitektur der Fabric-Fehlerkorrektur (Retry-Logik,
-    Puffergrößen) ist nicht öffentlich dokumentiert — Wirksamkeit wurde
-    empirisch statt theoriegeleitet validiert.
+2.12 — 2 FCLK-Tests (FabricFlood, ProducerConsumer). Hintergrund:
+  klassische Stresstests (auch TM5, y-cruncher) übersehen FCLK-
+  Instabilität oft, da der Infinity Fabric Übertragungsfehler durch
+  eingebaute Fehlerkorrektur still repariert. Vom User bestätigt via
+  journalctl/MCE-Logs ("CMCI storm detected") bei einem FCLK-Takt, der
+  unter Windows WHEA-Interconnect-Fehler produzierte, aber TM5/y-cruncher
+  sauber durchlief.
+  - FabricFlood: alle Threads feuern gleichzeitig unabhängige, zufällige
+    Cache-Line-Requests durch den gesamten Buffer — füllt die Fabric-
+    Request-Queue von allen Threads simultan.
+  - ProducerConsumer: eigene Producer/Consumer-Threads — Producer
+    schreiben kontinuierlich in Shared-Slots, Consumer lesen sofort
+    dieselben Slots, jeder Write invalidiert die Cache-Line beim
+    Consumer → Coherency-Traffic in beide Richtungen über den Fabric.
+  Ausdrücklich als Educated-Guess dokumentiert: die Fabric-Fehlerkorrektur-
+  Microarchitektur ist nicht öffentlich dokumentiert.
 
-2.13 — Fix für unbenutzte Variable (Compiler-Warning in WalkBit)
-  - `make` meldete "warning: Variable »iter« gesetzt, aber nicht verwendet"
-    in test_walking_bit(): die Variable wurde hochgezählt und an
-    g_iter_done übergeben, aber ihr Wert selbst nirgends gelesen — harmlos,
-    aber unsauber. iter-Variable und zugehöriger Increment entfernt, da
-    WalkBit ohnehin kein iterationsabhängiges Pattern hat (immer dieselben
-    64 Bit-Positionen × 2 Polaritäten).
+2.13 — Compiler-Warning-Fix: unbenutzte Variable "iter" in WalkBit
+  entfernt (wurde hochgezählt, aber nie gelesen).
 
-2.14 — 4 weitere redundante Tests entfernt (WalkBit, BitFade, Invert, Stride)
-  - Zweite Bereinigungsrunde nach kritischer Durchsicht: WalkBit (Stuck-Bits
-    werden von Random/Invert ohnehin gefunden, nur langsamer), BitFade
-    (vollständig von RefreshStr abgedeckt, welches gezielter auf
-    tREFI-Grenzen testet statt pauschaler Pausen), Invert (Teilmenge von
-    Random+RMWStorm), Stride (Kernidee bereits von RowCross+BusTurn+
-    PtrChase abgedeckt) — jeweils als nicht mehr eigenständig
-    erkenntnisbringend eingestuft.
-  - Hammer (isolierter Row-Hammer ohne Begleit-Traffic) explizit BEHALTEN,
-    da er eine von HammerStorm nicht vollständig abgedeckte Fehlerklasse
-    testet: reines Hammering ohne simultanen Random-Write-Verkehr kann
-    andere Timing-Charakteristika treffen als die kombinierte Variante.
-  - Reduzierte Gesamtzahl auf 20 Tests.
+2.14 — 4 weitere redundante Tests entfernt nach kritischer Durchsicht:
+  WalkBit (von Random/Invert mitgefunden), BitFade (vollständig von
+  RefreshStr abgedeckt), Invert (Teilmenge von Random+RMWStorm), Stride
+  (Kernidee bereits von RowCross+BusTurn+PtrChase abgedeckt). Hammer
+  bewusst behalten — testet als isoliertes Hammering ohne Begleit-
+  Traffic eine von HammerStorm nicht vollständig abgedeckte Fehlerklasse.
+  Reduziert auf 20 Tests.
 
-2.15 — Timestamp im [FAIL]-Block
-  - Motivation: Anwender wollte Fehler-Timestamps mit parallel
-    mitlaufender Temperatur-Logging-Software korrelieren können.
-  - localtime_r() + strftime() ("%Y-%m-%d %H:%M:%S") beim ersten Fehler,
-    ausgegeben sowohl im farbigen Terminal-[FAIL]-Block als auch als
-    zusätzliches Feld in der ramstress_errors.log-Zeile.
+2.15 — Timestamp im [FAIL]-Block (localtime_r + strftime), sowohl im
+  Terminal als auch im Error-Log — ermöglicht Korrelation mit parallel
+  mitlaufender Temperatur-Logging-Software.
 
-2.16 — 3 neue FCLK-Tests (FabChain, LLCThrash, ShareStorm)
-  - Weitere Fabric-Stress-Ansätze, nachdem 2.12 zwar einzelne, aber nicht
-    notwendigerweise die härtesten Muster abdeckte. Ziel: Retry-Kapazität
-    der Fabric-Fehlerkorrektur durch Kombination mehrerer Stressvektoren
-    gezielter überlasten.
+2.16 — 3 weitere FCLK-Tests, da 2.12 nicht notwendigerweise die
+  härtesten Fabric-Muster abdeckte:
   - FabChain: wie DepChain, aber alle Threads laufen gleichzeitig
-    abhängige Ketten durch denselben geteilten 128-MiB-Bereich statt durch
-    getrennte Thread-eigene Buffer — Stress liegt auf dem Fabric-Pfad
-    (Cross-Thread-Cache-Line-Konflikte + abhängige Latenz gleichzeitig),
-    nicht nur auf reiner DRAM-Latenz.
-  - LLCThrash: Threads paarweise aufgeteilt — eine Hälfte flutet den
-    Buffer mit NT-Store-Writes (IOD→DRAM-Richtung), die andere Hälfte
-    liest zufällig durch den gesamten Buffer und erzwingt dadurch
-    LLC-Evictions (CCD→IOD-Richtung) — beide Fabric-Richtungen gleichzeitig
-    unter Last.
+    abhängige Ketten durch denselben geteilten 128-MiB-Bereich statt
+    getrennte Thread-Buffer — Stress liegt auf dem Fabric-Pfad
+    (Cross-Thread-Konflikte + abhängige Latenz gleichzeitig).
+  - LLCThrash: Threads paarweise aufgeteilt — eine Hälfte flutet mit
+    NT-Store-Writes (IOD→DRAM), die andere liest zufällig und erzwingt
+    LLC-Evictions (CCD→IOD) — beide Fabric-Richtungen gleichzeitig.
   - ShareStorm: alle Threads schreiben wiederholt auf dieselben
-    Cache-Lines eines kleinen (64 KiB) Shared-Arena-Bereichs — soll
-    MESI-Invalidierungskaskaden erzeugen, die bei FCLK-Marginal die
-    Retry-Kapazität übersteigen sollen.
-  - Erhöhte Testanzahl auf 23.
+    Cache-Lines eines kleinen Shared-Bereichs — soll MESI-
+    Invalidierungskaskaden erzeugen, die die Fabric-Retry-Kapazität
+    übersteigen. Erhöhte Testanzahl auf 23.
 
-2.17 — ShareStorm-Fix 1 (SIGSEGV)
-  - Symptom: Programm stürzte bei ShareStorm reproduzierbar mit
-    Segmentation Fault ab.
-  - Root Cause: Race Condition bei Setup UND Cleanup des globalen
-    Shared-Arena-Buffers. Mehrere Threads konnten gleichzeitig prüfen
-    "ist der Buffer schon allokiert?" und dadurch parallel allokieren
-    (Doppelallokation/Leak), UND Thread 0 gab den Buffer per free() frei
-    während andere Threads noch aktiv im Verify-Loop darauf lasen/schrieben
-    (Use-After-Free).
-  - Fix (Zwischenstand): Allokation unter pthread_mutex_lock abgesichert,
-    Buffer wird nicht mehr pro Iteration freigegeben sondern lebt für die
-    gesamte Prozesslaufzeit. Zusätzlich pthread_barrier_t eingeführt, um
-    Threads am Anfang und Ende jeder Storm-Iteration zu synchronisieren.
-  - Hinweis: dieser Fix behob den SIGSEGV, aber NICHT die eigentliche
-    Testlogik vollständig — die Barrier-Teilnehmerzahl basierte auf
-    get_nprocs() statt der tatsächlichen Worker-Thread-Anzahl, was in einem
-    Folgeschritt weiterhin zu reproduzierbaren False-Positive-Datenfehlern
-    auf einem nachweislich stabilen System führte (vom Anwender bereits als
-    2.18 dokumentiert — zum Zeitpunkt dieser erweiterten Fassung noch
-    nicht abschließend gelöst).
+2.17 — ShareStorm-Fix 1 (SIGSEGV): Race Condition bei Setup UND Cleanup
+  des globalen Shared-Arena-Buffers — mehrere Threads konnten parallel
+  allokieren (Doppelallokation), und ein Thread gab den Buffer per free()
+  frei während andere noch aktiv darauf lasen/schrieben (Use-After-Free).
+  Zwischenfix: Allokation unter Mutex, Buffer lebt für die gesamte
+  Prozesslaufzeit, pthread_barrier_t synchronisiert Threads am Anfang/
+  Ende jeder Iteration — behob den Crash, aber die Barrier-
+  Teilnehmerzahl-Logik blieb fehlerhaft (siehe 2.18).
 
+2.18 — ShareStorm-Fix 2: die Barrier-Teilnehmerzahl basierte auf
+  get_nprocs() (logische CPUs des Systems), was nicht zwingend der
+  tatsächlichen Worker-Thread-Anzahl (abhängig von -t) entsprach — bei
+  Mismatch verließen Threads die Barrier nie synchron, Timing-Races
+  zwischen Schreib-/Lesezugriffen wurden fälschlich als RAM-Fehler
+  gemeldet. Reproduziert auf einem System, das nachweislich über ein Jahr
+  stabil bei FCLK 2167 MHz lief. Fix: kompletter Verzicht auf globalen
+  Buffer/Mutex/Barrier — jeder Thread arbeitet nur in seiner eigenen
+  Region und hämmert gezielt deren erste/letzte Cache-Lines ("Boundary-
+  Zone"). Da Chunk-Grenzen selten exakt auf 64-Byte-Cache-Line-Grenzen
+  fallen, liegt eine Cache-Line oft in zwei Nachbar-Regionen — echtes
+  False Sharing zwischen zwei Threads, aber ohne Data Race (kein Byte
+  wird von zwei Threads geschrieben, keine Synchronisation nötig).
+  Verifiziert auf echter Hardware bei FCLK 2167 MHz: PASS statt
+  sofortigem False-Positive.
 
-2.18 — ShareStorm-Fix 2 (globaler Shared-Buffer entfernt)
-  - Der in 2.17 eingeführte Zwischenfix (globaler Shared-Buffer + pthread_barrier_t
-    mit Teilnehmerzahl via get_nprocs()) behob den SIGSEGV, aber nicht die
-    eigentliche Testlogik: get_nprocs() liefert die Anzahl logischer CPUs des
-    Systems, die nicht zwingend der tatsächlichen Worker-Thread-Anzahl
-    entspricht (abhängig von -t). Bei Mismatch verließen Threads die Barrier
-    nie synchron zueinander → Timing-Races zwischen Schreib- und
-    Lesezugriffen auf denselben Arena-Bereich. Sichtbare "Fehler" waren in
-    Wahrheit nur Lesezugriffe während ein anderer Thread noch mitten im
-    Schreiben war, kein echter RAM-Fehler — reproduzierbar demonstriert auf
-    einem System, das nachweislich seit über einem Jahr stabil bei FCLK
-    2167 MHz lief.
-  - Fix: kompletter Verzicht auf globalen Shared-Buffer, Mutex und Barrier.
-    Jeder Thread arbeitet stattdessen ausschließlich in seiner eigenen,
-    exklusiven Region (ctx->buf/ctx->size) — wie jeder andere Test im
-    Programm auch. Da diese Regionen disjunkte, aber lückenlos
-    aneinandergrenzende Ausschnitte desselben großen mmap sind, hämmert der
-    Test gezielt die ersten und letzten Cache-Lines der eigenen Region
-    ("Boundary-Zone"). Weil die Chunk-Grenze zwischen zwei Thread-Regionen
-    selten exakt auf eine 64-Byte-Cache-Line-Grenze fällt, liegt eine
-    einzelne Cache-Line dadurch faktisch oft in beiden Nachbar-Regionen —
-    echtes False Sharing zwischen zwei Threads, aber ohne dass ein Byte je
-    von zwei Threads geschrieben wird (kein Data Race, keine Synchronisation
-    nötig).
-  - Auf echter Hardware bei FCLK 2167 MHz (dem bekannt stabilen Takt)
-    nachgetestet: PASS statt sofortigem False-Positive-Fail innerhalb von
-    Sekunden.
+3.0 — Windows-Release (.exe). Ziel: RAM-Tests auch für Windows-Nutzer
+  verfügbar, als einmaliger Port statt parallel gepflegter zweiter
+  Codebasis (Linux behält Priorität). Plattform-Abstraktionsschicht
+  ergänzt (ram_alloc_buffer, ram_free_buffer, ram_get_ncpus,
+  ram_get_free_bytes, ram_set_thread_affinity, ram_aligned_alloc/free,
+  ram_enable_ansi_console, ram_localtime) — kapselt mmap→VirtualAlloc,
+  get_nprocs()→GetSystemInfo(), sysinfo()→GlobalMemoryStatusEx(),
+  sched_setaffinity→SetThreadAffinityMask, aligned_alloc→
+  _aligned_malloc, localtime_r→localtime_s hinter #ifdef _WIN32. Rest
+  des Codes (alle Tests, CLI, Logging) bleibt plattformneutral.
+  Threading bleibt POSIX-pthreads (MinGW bringt winpthreads mit, keine
+  Änderung an der Testlogik nötig). Cross-Compile via
+  gcc-mingw-w64-x86-64, -static gelinkt (keine externen DLL-
+  Abhängigkeiten außer KERNEL32/msvcrt). Unter Wine getestet, inklusive
+  der Tests mit komplexester Thread-Koordination (ShareStorm, ProdCons)
+  — alle PASS.
 
-3.0 — Windows-Release (.exe)
-  - Ziel: Teile der Community nutzen Windows, RAM-Tests sollen dort ebenfalls
-    verfügbar sein — als einmaliger Port, nicht als parallel zu pflegende
-    zweite Codebasis (Linux behält 100% Priorität).
-  - Plattform-Abstraktionsschicht ergänzt (ram_alloc_buffer, ram_free_buffer,
-    ram_get_ncpus, ram_get_free_bytes, ram_set_thread_affinity,
-    ram_aligned_alloc/free, ram_enable_ansi_console, ram_localtime) —
-    kapselt die tatsächlich betriebssystemspezifischen Operationen:
-    mmap→VirtualAlloc, get_nprocs()→GetSystemInfo(),
-    sysinfo()→GlobalMemoryStatusEx(), sched_setaffinity→SetThreadAffinityMask,
-    aligned_alloc→_aligned_malloc, localtime_r→localtime_s. Restlicher Code
-    (alle 23 Tests, CLI, Logging) bleibt unverändert und plattformneutral,
-    Umschaltung rein über #ifdef _WIN32.
-  - Threading bleibt POSIX-pthreads: MinGW-w64 bringt mit winpthreads eine
-    vollständige pthread-Implementierung mit, daher war an der eigentlichen
-    Testlogik nichts zu ändern.
-  - Cross-Compile via gcc-mingw-w64-x86-64, -static gelinkt (bindet
-    libwinpthread fest ein) → eigenständige .exe ohne zusätzliche
-    DLL-Abhängigkeiten außer den Windows-Standard-DLLs (KERNEL32, msvcrt).
-  - Laufzeit-getestet unter Wine (RAM-Erkennung, Thread-Erstellung,
-    CPU-Affinität, Speicherallokation), explizit auch die beiden Tests mit
-    der komplexesten Thread-Koordination (ShareStorm, ProdCons) — alle PASS.
+3.1 — Windows-Fix: Box-Zeichen-Header (╔═╗) erschien als Mojibake, da die
+  Windows-Konsole standardmäßig Codepage 850/1252 statt UTF-8 nutzt. Fix:
+  SetConsoleOutputCP(CP_UTF8), zusammen mit dem bereits vorhandenen
+  ENABLE_VIRTUAL_TERMINAL_PROCESSING-Flag in einer gemeinsamen
+  ram_enable_ansi_console().
 
-3.1 — Windows-Interface-Fix (UTF-8-Codepage)
-  - Symptom (vom Anwender per Screenshot auf echter Windows-Hardware
-    gemeldet): der Box-Zeichen-Header (╔═╗ etc.) erschien als Mojibake;
-    Farben und Fortschrittsbalken (reines ASCII) waren davon nicht betroffen.
-  - Root Cause: die Windows-Konsole nutzt standardmäßig eine ältere
-    Codepage (meist 850/1252) statt UTF-8 — die UTF-8-kodierten Box-Zeichen
-    im Programm wurden dadurch falsch interpretiert.
-  - Fix: SetConsoleOutputCP(CP_UTF8) beim Programmstart, zusammen mit dem
-    bereits vorhandenen ENABLE_VIRTUAL_TERMINAL_PROCESSING-Flag für
-    ANSI-Farben in einer gemeinsamen ram_enable_ansi_console()-Funktion.
+3.2 — DIAGNOSIS[]-Tabelle ergänzt: bei einem [FAIL] wird jetzt
+  automatisch eine vermutete Ursache angezeigt (exakter String-Vergleich
+  ohne Prefix-Heuristik, da z.B. "Hammer" sonst fälschlich auf
+  "HammerStorm" matchen würde). Sub-Varianten (SeqStormInv,
+  TwoLaneHi/Lo/SwHi/SwLo) einzeln aufgeführt statt abgeleitet. Ausgabe
+  sowohl im Terminal als auch im Error-Log.
 
-3.2 — Vermutete Fehlerursache direkt im [FAIL]-Block
-  - Motivation: bis dahin musste bei jedem Fehler manuell in der README
-    nachgeschlagen werden, welcher Timing-Parameter wahrscheinlich betroffen
-    ist.
-  - DIAGNOSIS[]-Tabelle ergänzt: exakter String-Vergleich (keine
-    Prefix-Heuristik, da z.B. "Hammer" sonst fälschlich auf "HammerStorm"
-    matchen würde) zwischen Testname und wahrscheinlicher Ursache, gespiegelt
-    aus der README-Diagnosetabelle. Sub-Testvarianten (SeqStormInv,
-    TwoLaneHi/Lo/SwHi/SwLo) explizit einzeln aufgeführt statt über Prefix
-    abgeleitet, um Fehlzuordnungen auszuschließen.
-  - Ausgabe zusätzlich zum bisherigen [FAIL]-Block (Zeit/Test/Thread/Offset/
-    Expect/Got) sowohl im farbigen Terminal-Output als auch als zusätzliche
-    Zeile in rampage_errors.log, damit die Information auch beim
-    nachträglichen Log-Review verfügbar ist.
+3.3 — Umbenennung ramstress → RAMpage (Wortspiel, passend zum
+  aggressiven Charakter). Durchgezogen in Quelldatei (ramstress.c →
+  rampage.c), Banner (Box-Zeichnung neu ausgerichtet, Innenbreite exakt
+  50 Zeichen), Log-Dateiname, README. Interne Funktions-/Variablennamen
+  bewusst unverändert (nicht nutzersichtbar).
 
-3.3 — Namensänderung zu RAMpage
-  - Wortspiel auf "Rampage" (passend zum aggressiven Charakter des
-    Stresstests).
-  - Durchgezogen in: Quelldatei (ramstress.c → rampage.c), Terminal-Banner
-    (Box-Zeichnung neu ausgerichtet, da "RAMpage" 2 Zeichen kürzer als
-    "ramstress" ist — Innenbreite exakt auf 50 Zeichen beidseitig
-    nachgerechnet), Log-Dateiname (ramstress_errors.log →
-    rampage_errors.log), Log-Startmeldung, README (Titel, alle
-    Build-Befehle, alle Beispielaufrufe). usage()/Hilfetext übernimmt den
-    neuen Namen automatisch über argv[0], keine Handarbeit nötig. Interne
-    Funktions-/Variablennamen (test_random, g_errors etc.) bewusst nicht
-    umbenannt, da nicht nutzersichtbar und sonst unnötiges Diff-Rauschen.
+3.4 — Lösungsvorschlag zusätzlich zur Ursache: DIAGNOSIS[]-Struct um
+  drittes Feld (fix) erweitert, "Loesung:"-Zeile im [FAIL]-Block und
+  Error-Log. Vorschläge zunächst bewusst generisch/konservativ (Timing
+  +1, Spannung "leicht" erhöhen).
 
-3.4 — Lösungsvorschlag zusätzlich zur vermuteten Ursache
-  - Erweiterung von 3.2: DIAGNOSIS[]-Struct um ein drittes Feld (fix)
-    ergänzt, zusätzliche Ausgabezeile "Loesung:" im [FAIL]-Block und
-    "Moegliche Loesung:" im Error-Log.
-  - Vorschläge zunächst bewusst generisch/konservativ (Timing +1, Spannung
-    "leicht" erhöhen) — erste sinnvolle Stellschraube statt vollständigem
-    OC-Tuning-Wissen, das kontextabhängig stark variiert.
+3.5 — Manuelle Korrektur der Lösungsvorschläge anhand User-Fachwissen
+  (RAM-OC seit Jahren, Bachelorarbeit-Thema) — mehrere 3.4-Vorschläge
+  waren technisch falsch: tCL ist bei DDR5 nur in 2er-Schritten
+  einstellbar (AM4 zusätzlich nur mit GDM off), tWR läuft auf AM5 in
+  6er-Schritten (z.B. 48→54→60, nicht +1), tRRD_S/L-Anpassungen fehlte
+  der Hinweis auf tFAW-Abhängigkeit (+4 mitziehen), tREFI-Richtung war
+  invertiert (senken = stabiler, nicht erhöhen), tRC wurde separat von
+  tRAS/tRP behandelt statt als deren Summe. Alle betroffenen Einträge in
+  DIAGNOSIS[] und README synchron korrigiert.
 
-3.5 — Manuelle Korrektur aller Lösungsvorschläge (Anwender-Fachwissen)
-  - Mehrere der in 3.4 generierten Vorschläge waren technisch falsch oder
-    unvollständig: tCL ist bei DDR5 nur in 2er-Schritten einstellbar (nicht
-    +1; bei AM4 zusätzlich nur mit GDM off), tWR läuft auf AM5 in
-    6er-Schritten (z.B. 48→54→60, nicht +1), tRRD_S/L-Anpassungen fehlte der
-    Hinweis auf die Abhängigkeit von tFAW (muss mitgezogen werden, +4),
-    tREFI-Richtung war invertiert (senken = häufigerer Refresh = stabiler,
-    nicht erhöhen), tRC wurde separat von tRAS/tRP behandelt statt als deren
-    Summe (tRC = tRAS + tRP).
-  - Alle betroffenen Einträge in DIAGNOSIS[] (Code) und der Diagnosetabelle
-    (README) synchron korrigiert: DepChain/PtrChase (tCL+2 statt +1),
-    BitReversal/HammerStorm/RowCross (tFAW+4 ergänzt), RMWStorm/WriteStorm
-    (tWR-6er-Schrittweite), RefreshStr/Hammer (tREFI senken statt erhöhen),
-    BankConfl (tRC als tRAS+tRP), SeqStorm/SeqStormInv (tRFC+15, ≈5ns bei
-    6000 MT/s).
+3.6 — Community-Logo (Pixelart-Widder rammt DDR5-Riegel) als Windows-
+  Icon eingebettet: aus der 512px-PNG ein Multi-Resolution-.ico
+  (16-256px) erzeugt, per windres + .rc-Datei in die .exe eingelinkt
+  (.rsrc-Sektion ~130 KB nachgewiesen). Logo zusätzlich oben im README.
 
-3.6 — Icon eingebettet
-  - Von einem Community-Mitglied gestaltetes Pixelart-Logo (Widder rammt
-    DDR5-Riegel) als Windows-.exe-Icon eingebettet: aus der 512px-PNG ein
-    Multi-Resolution-.ico (16/32/48/64/128/256px) erzeugt, per windres +
-    .rc-Ressourcendatei in die .exe eingelinkt. .rsrc-Sektion im Binary
-    nachgewiesen (~130 KB).
-  - Logo zusätzlich oben im README eingefügt (zentriert, referenziert als
-    assets/RAMpage.png).
-  - .rc-Datei später wieder aus dem Projekt-Ordner entfernt (wird bei Bedarf
-    automatisch neu erzeugt, kein eigenständig zu pflegendes Asset) — nur
-    die .ico-Bilddatei bleibt als tatsächliches Asset relevant.
+3.7/3.8 — GB/s-Live-Anzeige: globaler Byte-Zähler (g_bytes_done), den
+  jeder Test an der Stelle inkrementiert, wo tatsächlich gelesen/
+  geschrieben wird — mit der jeweils korrekten testspezifischen
+  Datenmenge (volle Buffer-Scans bei Random/WriteStorm, gefensterte
+  Mengen bei DepChain/PtrChase/FabChain), nicht pauschal geschätzt.
+  Anfangs reine Momentanmessung (Δ Bytes/Δ Zeit zwischen 500ms-
+  Refreshes) sprang stark — Fix: gleitender Mittelwert der letzten 10
+  Samples für die Live-Anzeige, zusätzlich ein "Ø X.X GB/s über Ys" nach
+  Testende (Gesamt-Bytes/Gesamt-Zeit, der belastbare Wert für Vergleiche).
+  Bug bei der Instrumentierung: ein zu weit greifender String-Replace
+  entfernte versehentlich `hctx.stop = 1;` in test_hammerstorm() — der
+  Aggressor-Subthread hätte beim regulären Testende nie zum Stoppen
+  signalisiert, pthread_join() wäre für immer blockiert. Im 23-Test-
+  Regressionslauf vor Auslieferung gefunden (Fortschritt blieb bei ~83%
+  stehen) und gefixt, bevor irgendein Build ausgeliefert wurde. Lehre:
+  nach größeren Edits an Testfunktionen immer den vollen
+  Regressionslauf fahren, nicht nur den geänderten Test isoliert.
 
-3.7 — GB/s-Live-Anzeige
-  - Globaler Byte-Zähler (g_bytes_done) ergänzt, den jede der 23
-    Testfunktionen an der Stelle inkrementiert, wo tatsächlich Speicher
-    gelesen/geschrieben wird — mit der jeweils korrekten, testspezifischen
-    Datenmenge (volle Buffer-Scans bei z.B. Random/WriteStorm, gefensterte
-    Mengen bei DepChain/PtrChase/FabricChain, Boundary-Zonen bei
-    ShareStorm), nicht einer pauschalen Schätzung anhand der Iterationszahl
-    — die Tests unterscheiden sich um Größenordnungen darin, wie viele Daten
-    pro Iteration bewegt werden.
-  - Anzeige in der Fortschrittszeile berechnet aus Δ Bytes / Δ Zeit zwischen
-    den 500ms-Refreshes.
-  - Cache-Line-Layout des neuen Zählers geprüft: liegt nur mit dem ohnehin
-    bereits jede Iteration atomar beschriebenen g_iter_done in derselben
-    Line, nicht mit dem für die Testterminierung kritischen
-    g_stop/g_errors-Paar (41 KB entfernt) — keine neue Kontention auf dem
-    kritischen Pfad.
-  - Bei der Instrumentierung von HammerStorm fiel durch einen zu weit
-    greifenden String-Replace versehentlich die Zeile `hctx.stop = 1;`
-    heraus — dadurch hätte der Aggressor-Subthread beim regulären Testende
-    nie zum Stoppen signalisiert werden können, pthread_join() wäre für
-    immer blockiert. Im 23-Test-Regressionslauf vor Auslieferung gefunden
-    (Fortschritt blieb bei ~83% stehen statt zu terminieren) und gefixt,
-    bevor irgendein Build ausgeliefert wurde.
+3.9 — Lösung in 4 Unterkategorien aufgeteilt (Timings/Voltages/Misc/
+  Resistance) als benannter DiagEntry-Typedef, wegen einer vom Kollegen
+  in Arbeit befindlichen detaillierten Ursachen-Tabelle (RTT/ProcODT
+  etc.). Erster Durchlauf bewusst konservativ: bisheriger Text 1:1 in
+  timings übernommen, voltages/misc/resistance zunächst für alle 23
+  Tests leer (Platzhalter). Leere Felder als "-" statt leerer Zeile.
 
-3.8 — Gleitender Mittelwert + Gesamtdurchschnitt für GB/s-Anzeige
-  - Motivation: die in 3.7 eingeführte Momentanmessung (Δ Bytes / Δ Zeit
-    zwischen zwei 500ms-Refreshes) sprang bei jedem Test stark hin und her —
-    einzelne Iterationen unterschiedlicher Länge (v.a. bei Tests mit
-    Row-/Permutation-Aufbau) erzeugen kurzfristig sehr unterschiedliche
-    Momentanraten, ohne dass sich am tatsächlichen Durchsatz etwas ändert.
-  - Fix Live-Anzeige: gleitender Mittelwert der letzten 10 Samples (Ringpuffer
-    aus 10 doubles, alle ~500ms ein neuer Wert, älteste wird überschrieben).
-    Glättet die Anzeige während des Laufs sichtbar, ohne echte
-    Durchsatzänderungen (z.B. Phasenwechsel innerhalb eines Tests) komplett
-    zu verschleiern.
-  - Zusätzlich: nach jedem abgeschlossenen Test wird eine separate
-    "Ø X.X GB/s über Ys"-Zeile ausgegeben — berechnet aus
-    Gesamt-Bytes/Gesamt-Zeit über die KOMPLETTE Testlaufzeit, nicht aus den
-    letzten 10 Samples. Das ist der eigentlich belastbare Wert für
-    Vergleiche zwischen Testläufen oder Systemen, unabhängig von der
-    Glättungsfensterbreite der Live-Anzeige.
-  - Randnotiz zur Byte-Instrumentierung aus 3.7: bei der Erweiterung um die
-    Zähler wurde in test_hammerstorm() bei einem Zwischen-Edit versehentlich
-    die Zeile `hctx.stop = 1;` mitentfernt (String-Replace hat mehr erfasst
-    als beabsichtigt). Dadurch wäre der Aggressor-Subthread beim normalen
-    Testende nie zum Stoppen signalisiert worden — pthread_join() hätte für
-    immer blockiert, HammerStorm wäre bei jedem regulären (nicht durch
-    Fehler/Ctrl+C beendeten) Lauf hängen geblieben. Der 23-Test-
-    Regressionslauf vor Auslieferung hat das Hängenbleiben bei HammerStorm
-    aufgedeckt (Fortschritt blieb bei ~83% stehen statt zu terminieren);
-    Fix bestand im Wiedereinfügen der Zeile. Betraf nur einen internen
-    Zwischenstand, nie einen ausgelieferten Build.
+3.10 — Bestehende Vorschläge korrekt in die neuen Kategorien einsortiert:
+  FCLK-Empfehlungen gehören in Misc (kein Timing-Parameter),
+  Spannungsempfehlungen (VDD/VDDQ/VDDIO_MEM/VDDCR_SOC) in Voltages.
+  14 von 27 DIAGNOSIS-Einträgen betroffen (BitReversal, die 5 FCLK-Tests,
+  RefreshStr, TLBStress, TwoLane-Varianten, Hammer, Random). Resistance
+  bleibt für alle 23 Tests leer, wartet weiterhin auf die Kollegen-
+  Tabelle.
 
-3.9 — Lösung in 4 Unterkategorien aufgeteilt (Timings/Voltages/Misc/Resistance)
-  - Motivation: ein Community-Mitglied erstellt aktuell eine detaillierte
-    Tabelle mit weiteren Fehlerursachen, aufgeschlüsselt nach Primary/
-    Secondary Timings, Voltages, Drive Strength, Signal Conditioning,
-    Termination, Fabric und Cooling. Die bisherige einzelne
-    "Loesung"-Spalte war dafür zu grob strukturiert, um die Tabelle später
-    sauber einzupflegen.
-  - DIAGNOSIS[]-Struct von {name, cause, fix} auf {name, cause, timings,
-    voltages, misc, resistance} erweitert — als benannter DiagEntry-Typedef
-    statt anonymem Struct, um Inkonsistenzen bei mehrfacher
-    Struct-Definition (Tabelle vs. Lookup-Funktion vs. lokale Variable in
-    log_error()) von vornherein auszuschließen.
-  - Erster Durchlauf bewusst konservativ: bisheriger Text 1:1 unverändert in
-    timings übernommen, voltages/misc/resistance zunächst für alle 23 Tests
-    leer gelassen (Platzhalter, bis die externe Tabelle fertig ist) — keine
-    Vorab-Kategorisierung, um der finalen Tabelle nicht vorzugreifen.
-  - Ausgabe in [FAIL]-Block und Error-Log auf 4 Zeilen umgestellt; leere
-    Felder werden als "-" dargestellt statt einer leeren Zeile.
+4.0 — Interaktives Startmenü (Linux & Windows gleichwertig), ersetzt den
+  .bat-Wrapper-Ansatz eines Kollegen (der vor rampage.exe ein
+  Auswahlmenü mit System-Info + Presets zeigte, aber Windows-only war).
+  Erscheint nur ohne CLI-Flags (argc == 1) — mit Flags läuft der
+  bisherige CLI-Pfad unverändert (wichtig für bestehende Skripte).
+  Presets [1]-[4] entsprechen den README-"Empfohlenen Läufen", dazu
+  [5] List, [6] Help (ruft dieselbe usage()-Funktion wie -h auf), [0]
+  Exit. Logo als ANSI-Truecolor-Halbblock-Art: assets/RAMpage.png auf
+  64x64 herunterskaliert, als statisches RGB-Array einkompiliert, kein
+  Laden zur Laufzeit nötig. Neue Plattformfunktionen ram_get_total_bytes()
+  und ram_get_cpu_model() (Windows: Registry
+  ProcessorNameString, Linux: /proc/cpuinfo "model name").
+  Windows-Build braucht dafür neu -ladvapi32. Verifiziert: voller
+  23-Test-Regressionslauf über CLI-Pfad unverändert (0 Fehler, kein
+  Hang), Menü-Pfad auf Linux und unter Wine durchgespielt, Icon-Ressource
+  im Windows-Build via objdump bestätigt.
 
-3.10 — Korrekte Kategorisierung der bereits bekannten Vorschläge
-  - Klarstellung: die "1:1 übernehmen"-Vorgabe aus 3.9 bezog sich nur auf
-    die reinen Timing-Werte, nicht auf ohnehin schon eindeutig zuordenbare
-    Inhalte, die zufällig im selben Freitext standen. FCLK-Empfehlungen
-    gehören inhaltlich in Misc (kein Timing-Parameter), Spannungsempfehlungen
-    (VDD/VDDQ/VDDIO_MEM/VDDCR_SOC) gehören in Voltages.
-  - 14 der 27 DIAGNOSIS-Einträge betroffen (alle mit bis dahin gemischtem
-    Text): BitReversal, die 5 FCLK-Tests (FabricFld/ProdCons/FabChain/
-    LLCThrash/ShareStorm), RefreshStr, TLBStress, die 4 TwoLane-Varianten,
-    Hammer, Random. Reine Timing-Tests (RMWStorm, BusTurn, RdRdStr,
-    WrWrStr, BankConfl, SeqStorm/SeqStormInv, RowCross, DepChain, PtrChase,
-    HammerStorm, CacheEvict, WriteStorm) blieben unverändert, da dort nichts
-    zu trennen war.
-  - resistance bleibt für alle 23 Tests weiterhin leer — bisher kein
-    RTT/ProcODT-Vorschlag im Bestand, wartet auf die externe Tabelle.
+4.1 — Logo 64x64 → 120x120 (bei 64x64 laut User "zu wenig Pixel, man
+  erkennt nix"). Menü-Semantik geändert: Presets setzen jetzt nur die
+  Konfiguration und kehren zum Menü zurück statt sofort zu starten —
+  [0] = Start Test (führt die aktuelle Konfiguration aus), [9] = Exit
+  (vorher war [0] = Exit). Neue "Actual Testsettings"-Sektion zeigt
+  Preset-Name, RAM Usage, Time/Test, Iterations, Tests selected und
+  geschätzte Gesamtlaufzeit — live aktualisiert nach jeder Preset-Wahl.
+  Default beim Menü-Eintritt = "Standard Test"-Preset (identisch zum
+  alten Default-Verhalten ohne Menü).
 
-4.0 — Interaktives Startmenü (Linux & Windows gleichwertig)
-  - Motivation: der Kollege des Users hatte für Windows einen .bat-Wrapper
-    gebaut, der vor dem eigentlichen rampage.exe-Aufruf ein Auswahlmenü
-    zeigt (System-Info + vordefinierte Presets). User wollte das direkt im
-    Programm statt als externes Skript, und plattformübergreifend
-    (Linux + Windows), nicht nur Windows wie das .bat-Vorbild.
-  - Trigger-Bedingung: Menü erscheint NUR wenn `argc == 1`, d.h. ganz ohne
-    CLI-Flags gestartet. Sobald irgendein Flag (-m/-t/-p/-d/-T/-l/-h) dabei
-    ist, läuft exakt der bisherige CLI-Pfad unverändert durch — wichtig für
-    bestehende Skripte/Automation, die das Programm mit festen Parametern
-    aufrufen (z. B. der .bat-Wrapper des Kollegen selbst, falls er ihn
-    weiter nutzen will).
-  - Presets im Menü entsprechen 1:1 den bereits in README.md dokumentierten
-    "Empfohlenen Läufen": [1] Quick Test (Tests 0-11, 1 Pass, 300s/Test),
-    [2] Standard Test (alle Tests, Default-Passes), [3] Overnight Burn-In
-    (3 Passes, 600s/Test), [4] FCLK Tests (Tests 7-11, 1 Pass, 300s/Test).
-    Zusätzlich [5] List (identisch zur bisherigen -l-Ausgabe), [6] Help
-    (ruft dieselbe usage()-Funktion wie -h auf, keine Code-Duplizierung),
-    [0] Exit.
-  - Logo als ANSI-Truecolor-"Halbblock"-Art: assets/RAMpage.png (512x512,
-    vom User als Asset nachgeliefert) auf 64x64 herunterskaliert und als
-    statisches RGB-Array (LOGO_RGB[64][64][3]) einkompiliert — kein Laden
-    einer externen Bilddatei zur Laufzeit nötig, funktioniert identisch auf
-    Linux und Windows. Rendering nutzt den oberen Halbblock ▀ (Vordergrund
-    = oberes Pixel, Hintergrund = unteres Pixel), verdoppelt damit die
-    effektive vertikale Auflösung pro Terminalzeile. Setzt 24-bit-Truecolor-
-    ANSI voraus, das ist auf Windows bereits seit 3.1 über
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING aktiviert (ram_enable_ansi_console(),
-    wird in main() ohnehin als Erstes aufgerufen).
-  - Neue Plattform-Abstraktionsfunktionen (analog zu den bestehenden
-    ram_*-Funktionen): ram_get_total_bytes() (GlobalMemoryStatusEx
-    ullTotalPhys bzw. sysinfo totalram, für "Installed RAM" im Menü) und
-    ram_get_cpu_model() (Windows: Registry-Wert
-    HARDWARE\DESCRIPTION\System\CentralProcessor\0\ProcessorNameString,
-    von Windows selbst beim Boot aus CPUID befüllt, kein eigenes CPUID-
-    Parsing nötig; Linux: erste "model name"-Zeile aus /proc/cpuinfo).
-    Windows-Build braucht dafür neu -ladvapi32 (RegOpenKeyExA/
-    RegQueryValueExA/RegCloseKey).
-  - Bug beim ersten Kompilieren: fgets()-Rückgabewert an zwei Stellen
-    ignoriert ("Press Enter to return to menu…" nach List/Help) ->
-    -Wunused-result unter Linux-gcc. Fix: Rückgabewert prüfen, bei EOF/
-    Fehler regulär beenden (return 0) statt undefiniertes Verhalten zu
-    riskieren.
-  - Verifiziert: voller 23-Test-Regressionslauf über den CLI-Pfad (Sandbox,
-    -m 5 -p 1 -d 3, 1 physischer Core) — 0 Fehler, kein Hang, exakt wie vor
-    dieser Änderung. Menü-Pfad separat durchgespielt (List/Help/ungültige
-    Eingabe/Exit) auf Linux und unter Wine für den Windows-Build inkl.
-    HammerStorm-Subset (frühere Hang-Quelle, siehe 3.7/3.8) — läuft
-    fehlerfrei durch. Icon-Ressource (.rsrc, ~130 KiB) im Windows-Build via
-    objdump verifiziert vorhanden.
+4.2 — Bugfix: atoi() gab bei nicht-numerischer Menü-Eingabe (z.B.
+  versehentlich getippter CLI-Syntax "-T 1, 2, 3") still 0 zurück, und 0
+  war "Start Test" — ein Tippfehler startete dadurch ungewollt einen
+  Testlauf mit der zuvor aktiven Konfiguration, ohne jede Fehlermeldung.
+  Fix: neue Funktion parse_menu_choice() (strtol-basiert, prüft dass die
+  KOMPLETTE Zeile nach Trimmen eine gültige Ganzzahl ist), ungültige
+  Eingabe zeigt jetzt "Invalid selection." statt still auf 0 zu fallen.
+  Da der eigentliche Wunsch (Test-Indizes direkt im Menü setzen)
+  berechtigt war: neue Option [7] Custom Test Selection — Komma-Indizes
+  wie CLI -T, validiert jeden Index einzeln, lässt bei gar keinem
+  gültigen Wert die bisherige Auswahl unverändert statt sie zu löschen.
 
-4.1 — Menü-Feedback: höhere Logo-Auflösung, Settings-Anzeige, Start/Exit getrennt
-  - Logo-Auflösung von 64x64 auf 120x120 erhöht (LOGO_RGB-Array
-    entsprechend größer, ~150 KiB Quelltext, aber nur ~43 KiB tatsächliche
-    Binärdaten in .rodata) — bei 64x64 war das Motiv laut User "zu wenig
-    Pixel, man erkennt nix". 120x120 ist ein Kompromiss: deutlich schärfer,
-    ohne bei normalen 80-Spalten-Terminals unbrauchbar breit zu werden
-    (Halbblock-Rendering macht daraus 120 Zeichen breit x 60 Zeichenzeilen
-    hoch).
-  - Menü-Semantik geändert: Presets [1]-[4] setzen jetzt NUR die
-    Konfiguration (mem_pct/passes/test_secs/test_mask) und kehren zum Menü
-    zurück, statt sofort zu starten — man kann also mehrfach zwischen
-    Presets wechseln, bevor man loslegt. Neue Trennung: [0] = Start Test
-    (führt den zuletzt gewählten/Default-Preset aus), [9] = Exit ohne zu
-    testen (vorher war [0] = Exit). Return-Wert-Vertrag von
-    run_interactive_menu() an main() unverändert (0 = Exit, 1 = Start),
-    nur die interne Tastenbelegung hat sich verschoben.
-  - Neue Sektion "Actual Testsettings" im Menü, direkt unter "System":
-    zeigt Preset-Name, RAM Usage (%), Time/Test (s), Iterations (= passes),
-    Tests selected (aktiv/gesamt) und geschätzte Gesamtlaufzeit — alles live
-    neu berechnet nach jeder Preset-Auswahl, damit sofort sichtbar ist, was
-    [0] tatsächlich starten würde, bevor man es tut.
-  - Default-Konfiguration beim Menü-Eintritt = "Standard Test"-Preset
-    (identisch zum bisherigen Default-Verhalten ohne Menü), damit reines
-    Bestätigen mit [0] ohne vorherige Preset-Wahl sich exakt wie der alte
-    Default-Lauf verhält.
-  - Verifiziert: Preset-Wechsel aktualisiert die Settings-Anzeige korrekt
-    (mehrfach durchgetestet: 3 -> Overnight-Werte, 1 -> Quick-Werte, 4 ->
-    FCLK-Werte), [9] beendet ohne Testlauf (Exit-Code 0), [0] nach Preset-
-    Wahl startet tatsächlich mit exakt den angezeigten Parametern (verifiziert
-    per Timeout-Abbruch mit sichtbarem Pass/Test/Deadline-Ausgabe). Windows-
-    Build unter Wine mit FCLK-Preset gegengetestet, 0 Warnings auf beiden
-    Plattformen.
+4.3 — Preset-Zeilen einheitlich formatiert: Name, Tests-Bereich, Time/
+  Test, Iterationen immer in derselben Reihenfolge (vorher freier
+  Klammertext ohne erkennbare Struktur pro Preset). Neues Preset
+  "Non-FCLK Tests": alle 23 Tests außer den 5 FCLK-Tests (Index 7-11),
+  Ergänzung zu "FCLK Tests" für klassische Timing-Stabilität ohne
+  Fabric-Rauschen. Menü umnummeriert: [6] List, [7] Custom Selection,
+  [8] Help.
 
-4.2 — Bugfix: ungültige Menü-Eingabe startete ungewollt einen Testlauf + Custom-Testauswahl
-  - Gemeldeter Bug: User tippte im Menü "-T 1, 2, 3" in Erwartung von
-    CLI-Syntax. atoi() (bis 4.1 zur Auswertung der Selection-Zeile genutzt)
-    gibt bei nicht-numerischem Text klaglos 0 zurück -- und 0 war "Start
-    Test". Ergebnis: ungewollter Testlauf mit der zuvor aktiven
-    Konfiguration (im gemeldeten Fall alle 23 Tests), ohne jede Fehler-
-    meldung. Root Cause: atoi() unterscheidet nicht zwischen "der Text ist
-    die Zahl 0" und "der Text ist gar keine Zahl".
-  - Fix: neue Funktion parse_menu_choice() (strtol-basiert, prüft dass die
-    KOMPLETTE Eingabezeile nach Trimmen eine gültige Ganzzahl ist, sonst
-    Rückgabe "ungültig" statt stillschweigend 0). Ungültige Eingaben zeigen
-    jetzt "Invalid selection." und kehren zum Menü zurück, wie es bei den
-    Ziffern 1-9 schon der Fall war -- kein stiller Fallback mehr auf
-    irgendeine Aktion.
-  - Da der eigentliche Wunsch hinter der Eingabe (Test-Indizes wie bei der
-    CLI -T-Option direkt im Menü setzen) berechtigt ist: neue Menüoption
-    [7] "Custom test selection" -- fragt Komma-getrennte Indizes ab (exakt
-    dieselbe Syntax wie CLI -T, z.B. "0,3,7"), validiert jeden Index
-    einzeln (0 <= idx < NUM_TESTS), ignoriert ungültige Einzelwerte statt
-    die ganze Eingabe zu verwerfen, und lässt bei GAR keinem gültigen Wert
-    die bisherige Test-Auswahl unverändert (mit Hinweis) statt sie
-    stillschweigend zu löschen. Preset-Anzeige wechselt dabei auf "Custom".
-  - line-Puffer im Menü von 64 auf 256 Byte vergrößert (Komma-Listen mit
-    bis zu 23 zweistelligen Indizes brauchen mehr Platz als eine einzelne
-    Menüziffer).
-  - Verifiziert: exakte Reproduktion des gemeldeten Inputs ("-T 1, 2, 3")
-    zeigt jetzt "Invalid selection." statt einen Testlauf zu starten
-    (Linux nativ + Windows unter Wine). Zusätzliche Edge Cases geprüft:
-    leere Zeile, reiner Buchstabentext, und bei [7] eine Mischung aus
-    gültigen/ungültigen/out-of-range-Indizes ("99,-5,abc" -> korrekt als
-    "kein gültiger Index" erkannt, Auswahl unverändert gelassen). 0
-    Warnings auf beiden Plattformen.
+4.4 — "Est. Time" pro Preset ergänzt (vor der Tests-Spalte), berechnet
+  aus Time/Test × Testanzahl × Iterationen. Bisherige Lücke geschlossen:
+  nur die Testauswahl war frei anpassbar, RAM%/Time-per-Test/Iterationen
+  nur über die fixen Presets erreichbar. [7] wurde zum "Edit Settings"-
+  Assistenten: fragt der Reihe nach RAM Usage, Time/Test, Iterationen und
+  Test-Indizes ab (Enter = aktueller Wert bleibt, 'all' als Kurzform für
+  alle Tests). Preset-Anzeige wechselt danach auf "Custom".
 
-4.3 — Konsistente Preset-Anzeige, neues "Non-FCLK Tests"-Preset, Menü-Umsortierung
-  - "Recommended Tests" zeigte bisher pro Preset einen frei formulierten
-    Klammertext (unterschiedliche Reihenfolge/Informationsgehalt je Zeile,
-    z. B. "(12 hardest tests, ~60 min)" vs. "(~25 min)" ohne erkennbare
-    Struktur). User wollte stattdessen für jedes Preset auf einen Blick
-    dieselben Angaben in derselben Reihenfolge sehen: welche Tests
-    (Indexbereich), Time/Test, Iterationen. Neue Helper-Funktion
-    print_preset_line() erzwingt jetzt ein einheitliches Spaltenformat für
-    alle 5 Presets:
-      [1] Quick Test         Tests 0-11        Time/Test: 300s  Iterations: 1
-      [2] Standard Test      Tests 0-22        Time/Test: 300s  Iterations: 2
-      [3] Overnight Burn-In  Tests 0-22        Time/Test: 600s  Iterations: 3
-      [4] FCLK Tests         Tests 7-11        Time/Test: 300s  Iterations: 1
-      [5] Non-FCLK Tests     Tests 0-6,12-22   Time/Test: 300s  Iterations: 1
-  - Neues Preset [5] "Non-FCLK Tests": alle 23 Tests AUSSER den 5
-    FCLK-spezifischen Tests (Index 7-11) — Ergänzung zu "FCLK Tests", um
-    gezielt klassische Timing-/Latenz-Stabilität ohne Infinity-Fabric-
-    Rauschen zu prüfen. Maske: test_mask[i] = !(i >= 7 && i <= 11).
-  - Menü dadurch umnummeriert: Tools sind jetzt [6] List, [7] Custom test
-    selection, [8] Help (vorher [5]/[6]/[7], vor der Zwischenversion sogar
-    kurz [6]/[7]/[8] in anderer Reihenfolge — auf expliziten User-Wunsch
-    nochmal getauscht: Custom test selection vor Help, da praktisch
-    relevanter). [0] Start Test / [9] Exit unverändert.
-  - Kleiner Formatierungsbug beim ersten Kompilieren: "%-5ds"-Format
-    erzeugte "300  s" (doppeltes Leerzeichen vor der Einheit, da die
-    Breitenangabe VOR dem Suffix "s" griff). Fix: Breite direkt vor "d"
-    gesetzt (%3ds), Suffix "s" bleibt direkt am Zahlenwert kleben.
-  - Verifiziert: [5] setzt korrekt 18/23 Tests (alle außer 7-11), [7]/[8]
-    Custom-Selection bzw. Help funktionieren nach der Umnummerierung wie
-    erwartet, Preset-Zeilen zeigen konsistent formatiert an. Linux + Windows
-    (nativ bzw. unter Wine) je 0 Warnings, Verhalten identisch.
-
-4.4 — Est. Time pro Preset, "Edit Settings"-Wizard statt reiner Testauswahl
-  - "Est. Time" pro Preset-Zeile ergänzt, wie gewünscht VOR der Tests-Spalte
-    (Reihenfolge jetzt: Name, Est. Time, Tests, Time/Test, Iterationen).
-    Berechnung: (Time/Test * Anzahl Tests im Preset * Iterationen) / 60,
-    Anzeige als "Xm" unter 60 Minuten, sonst "X.Xh" -- deckt sich mit den
-    in README.md schon länger dokumentierten Richtwerten (Quick ~60 min /
-    1.0h, Standard ~3.8h, Overnight ~11.5h, FCLK ~25 min, Non-FCLK ~1.5h).
-  - Bisherige Lücke: nur die Testauswahl war im Menü frei anpassbar ([7]
-    Custom test selection), RAM%/Time-per-Test/Iterationen dagegen nur
-    über die fixen Presets [1]-[5] erreichbar. [7] ist jetzt ein "Edit
-    Settings"-Assistent, der der Reihe nach alle vier Werte abfragt:
-        RAM Usage [90%]:
-        Time/Test (s) [300]:
-        Iterations [2]:
-        Test indices (comma, 'all') [all]:
-    Enter behält jeweils den aktuellen Wert (kein Zwang, alle vier zu
-    tippen). RAM Usage wird auf 1-100 geklemmt, Time/Test und Iterationen
-    müssen > 0 sein, ungültige Eingaben werden ignoriert (Altwert bleibt).
-    Bei den Testindizes zusätzlich "all" als Kurzform für alle 23 Tests
-    unterstützt; Default-Anzeige des Felds zeigt die aktuell aktive Auswahl
-    entweder als "all" oder als Komma-Liste (neue Hilfsfunktion
-    format_test_mask()) -- man sieht also vor dem Überschreiben, was
-    gerade eingestellt ist. Nach dem Dialog wechselt die Preset-Anzeige auf
-    "Custom", unabhängig davon ob tatsächlich etwas geändert wurde.
-  - Menü-Text [7] entsprechend von "Custom test selection (indices, like
-    -T)" auf "Edit settings (RAM%/Time per Test/Iterations/Tests)"
-    umbenannt. Menü-Nummerierung sonst unverändert ([6] List, [8] Help,
-    [0] Start, [9] Exit).
-  - Verifiziert: kompletter Durchlauf nur mit Enter (alle vier Felder leer)
-    lässt Konfiguration unverändert; gezielte Änderung aller vier Werte
-    (80% / 120s / 5 Iterationen / Tests 3,7,15) wird korrekt übernommen und
-    in "Actual Testsettings" sofort sichtbar -- auf Linux nativ und unter
-    Wine für den Windows-Build, je 0 Warnings.
+4.5 — Presets angepasst: Quick Test 300s/1 Iteration → 120s/2
+  Iterationen (zunächst kurz auf 180s gesetzt, noch am selben Tag auf
+  120s nachjustiert — bessere Coverage bei kurzer Gesamtdauer); FCLK
+  Tests und Non-FCLK Tests von 1 auf 2 Iterationen erhöht. Größere
+  strukturelle Änderung: CLI-Flags (-m/-t/-p/-d/-T/-l/-h) vollständig
+  entfernt, da das interaktive Menü inzwischen jede Funktion abdeckt.
+  main() ruft jetzt immer run_interactive_menu() auf, unabhängig von
+  argc/argv — getopt() und die Options-Auswertung sind komplett raus.
+  usage() durch print_help() ersetzt (erklärt Programmverhalten statt
+  Flag-Syntax, weiterhin über [8] Help). README entsprechend bereinigt.

@@ -2655,30 +2655,31 @@ static void sig_handler(int sig)
 }
 
 /* =========================================================================
- * Usage / main
+ * Hilfe / main
  * ========================================================================= */
-static void usage(const char *prog)
+/* CLI-Flags (-m/-t/-p/-d/-T/-l/-h) sind mit 4.5 entfallen -- alles laeuft
+ * jetzt ueber das interaktive Menue (siehe run_interactive_menu()). Diese
+ * Funktion ersetzt die alte usage() und erklaert stattdessen kurz das
+ * Verhalten des Programms selbst, aufgerufen ueber Menuepunkt [8] Help. */
+static void print_help(void)
 {
     printf(
-        COL_BOLD "Usage:" COL_RESET "  %s [options]\n\n"
-        "Options:\n"
-        "  -m <%%>    %% of available RAM to use (default %d)\n"
-        "  -t <n>    threads (default: logical CPU count)\n"
-        "  -p <n>    passes – full sweeps through all tests (default: %d)\n"
-        "  -d <sec>  seconds per test per pass (default: %d = %d min)\n"
-        "  -T <list> comma-separated test indices (0-%d), default: all\n"
-        "  -l        list tests and exit\n"
-        "  -h        this help\n\n"
-        "Examples:\n"
-        "  %s -m 90 -p 2 -d 600   # 2 passes, 10 min/test (~240 min total)\n"
-        "  %s -m 90 -p 1 -d 120   # quick validation run (~24 min)\n"
-        "  %s -m 90 -p 1 -d 60    # smoke test (~12 min)\n\n"
+        COL_BOLD "RAMpage - RAM Stability Tester\n" COL_RESET "\n"
+        "Testet RAM- und FCLK-Stabilitaet mit 23 zunehmend haerteren\n"
+        "Testmustern (siehe [6] List available tests).\n\n"
+        "  - Fail-fast: bricht sofort beim ersten gefundenen Fehler ab,\n"
+        "    kein unkontrolliertes Weiterschreiben bei instabilem RAM.\n"
+        "  - Fehler werden zusaetzlich in rampage_errors.log protokolliert\n"
+        "    (mit Timestamp, ueberlebt einen Systemabsturz).\n"
+        "  - Root/Administrator-Rechte werden empfohlen (groesserer\n"
+        "    nutzbarer Testpuffer), sind aber nicht zwingend erforderlich.\n"
+        "  - Presets [1]-[5] sind fertige Konfigurationen; [7] Edit\n"
+        "    Settings erlaubt individuelle RAM-Nutzung, Testdauer,\n"
+        "    Iterationen und Testauswahl.\n\n"
         COL_YELLOW
-        "Warning: allocates most of your RAM. Close other apps first.\n"
-        COL_RESET,
-        prog, DEFAULT_MEM_PERCENT, DEFAULT_PASSES,
-        DEFAULT_TEST_SECS, DEFAULT_TEST_SECS/60,
-        NUM_TESTS-1, prog, prog, prog);
+        "Warnung: reserviert einen Grossteil des freien RAMs. Andere\n"
+        "speicherintensive Anwendungen vorher schliessen.\n"
+        COL_RESET);
 }
 
 /* Einheitliches Zeilenformat für "Recommended Tests" -- immer in derselben
@@ -2748,7 +2749,7 @@ static int parse_menu_choice(const char *line, int *out)
  * Presets [1]-[4] setzen nur die Einstellungen (mehrfach wechselbar, bevor
  * man startet) — [0] startet den Testlauf mit der zuletzt gewählten
  * Konfiguration, [9] beendet das Programm ohne zu testen. */
-static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
+static int run_interactive_menu(int *mem_pct, int *passes,
                                  int *test_secs, int *test_mask)
 {
     char cpu_model[256];
@@ -2803,11 +2804,11 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "─────────────────────────────────────────────────────────\n\n");
-        print_preset_line("1", "Quick Test",        12, "0-11",     DEFAULT_TEST_SECS, 1);
+        print_preset_line("1", "Quick Test",        12, "0-11",     120,               2);
         print_preset_line("2", "Standard Test",     23, "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES);
         print_preset_line("3", "Overnight Burn-In", 23, "0-22",     600,               3);
-        print_preset_line("4", "FCLK Tests",         5, "7-11",     DEFAULT_TEST_SECS, 1);
-        print_preset_line("5", "Non-FCLK Tests",    18, "0-6,12-22",DEFAULT_TEST_SECS, 1);
+        print_preset_line("4", "FCLK Tests",         5, "7-11",     DEFAULT_TEST_SECS, 2);
+        print_preset_line("5", "Non-FCLK Tests",    18, "0-6,12-22",DEFAULT_TEST_SECS, 2);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -2826,10 +2827,10 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
         if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = ungueltig */
 
         switch (choice) {
-        case 1: /* Quick Test: die 12 härtesten Tests, Index 0-11, 1 Pass */
+        case 1: /* Quick Test: die 12 härtesten Tests, Index 0-11, 120s, 2 Passes */
             *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 1;
-            *test_secs = DEFAULT_TEST_SECS;
+            *passes    = 2;
+            *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 11);
             active_preset = "Quick Test";
             continue;
@@ -2847,17 +2848,17 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Overnight Burn-In";
             continue;
-        case 4: /* Nur die 5 FCLK-Tests, Index 7-11 */
+        case 4: /* Nur die 5 FCLK-Tests, Index 7-11, 2 Passes */
             *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 1;
+            *passes    = 2;
             *test_secs = DEFAULT_TEST_SECS;
             for (int i = 0; i < NUM_TESTS; i++)
                 test_mask[i] = (i >= 7 && i <= 11);
             active_preset = "FCLK Tests";
             continue;
-        case 5: /* Alle Tests AUSSER den 5 FCLK-Tests (Index 7-11) */
+        case 5: /* Alle Tests AUSSER den 5 FCLK-Tests (Index 7-11), 2 Passes */
             *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 1;
+            *passes    = 2;
             *test_secs = DEFAULT_TEST_SECS;
             for (int i = 0; i < NUM_TESTS; i++)
                 test_mask[i] = !(i >= 7 && i <= 11);
@@ -2945,7 +2946,7 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
         }
         case 8:
             printf("\n");
-            usage(prog);
+            print_help();
             printf("\nPress Enter to return to menu...");
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
@@ -2963,6 +2964,8 @@ static int run_interactive_menu(const char *prog, int *mem_pct, int *passes,
 
 int main(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
     ram_enable_ansi_console();
 
     int mem_pct   = DEFAULT_MEM_PERCENT;
@@ -2973,41 +2976,12 @@ int main(int argc, char **argv)
 
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
 
-    if (argc == 1) {
-        /* Keine CLI-Flags -> interaktives Menü statt stillem Default-Lauf.
-         * Skripte/Automation, die -m/-p/-d/-T übergeben, landen nie hier
-         * (argc > 1) und laufen exakt wie bisher, unverändert. */
-        if (!run_interactive_menu(argv[0], &mem_pct, &passes,
-                                   &test_secs, test_mask)) {
-            return 0;
-        }
-    } else {
-        int opt;
-        while ((opt = getopt(argc, argv, "m:t:p:d:T:lh")) != -1) {
-            switch (opt) {
-            case 'm': mem_pct   = atoi(optarg); break;
-            case 't': nthreads  = atoi(optarg); break;
-            case 'p': passes    = atoi(optarg); break;
-            case 'd': test_secs = atoi(optarg); break;
-            case 'l':
-                printf(COL_BOLD "Available tests:\n" COL_RESET);
-                for (int i = 0; i < NUM_TESTS; i++)
-                    printf("  %2d  %-12s  %s\n", i, TESTS[i].name, TESTS[i].desc);
-                return 0;
-            case 'T': {
-                for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 0;
-                char *tok = strtok(optarg, ",");
-                while (tok) {
-                    int idx = atoi(tok);
-                    if (idx >= 0 && idx < NUM_TESTS) test_mask[idx] = 1;
-                    tok = strtok(NULL, ",");
-                }
-                break;
-            }
-            case 'h': usage(argv[0]); return 0;
-            default:  usage(argv[0]); return 1;
-            }
-        }
+    /* CLI-Flags sind mit 4.5 entfallen -- die Konfiguration laeuft jetzt
+     * ausschliesslich ueber das interaktive Menue, auch bei Aufruf ohne
+     * Terminal-Interaktion (z.B. aus einer Verknuepfung/einem Doppelklick
+     * gestartet) landet man hier. */
+    if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask)) {
+        return 0;
     }
 
     g_passes    = passes;

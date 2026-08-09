@@ -12,17 +12,13 @@ und Windows (identische Test-Logik, gleiche Ergebnisse).
 
 ## Build
 
-**Linux (per Makefile, empfohlen):**
+**Linux (Makefile):**
 ```bash
 make
 ```
 Baut `rampage` im aktuellen Ordner. `make clean` räumt auf, `make install`
 kopiert nach `/usr/local/bin/`.
 
-**Linux (manuell, ohne Makefile):**
-```bash
-gcc -O2 -march=native -Wall -Wextra -std=c11 -o rampage rampage.c -lpthread -lm
-```
 
 **Windows (Cross-Compile unter Linux mit MinGW-w64):**
 ```bash
@@ -36,15 +32,18 @@ interaktive Startmenü benötigt (liest den CPU-Modellnamen aus der Registry).
 `-static` bindet `libwinpthread` fest ein — die `.exe` ist damit eigenständig
 lauffähig, ohne dass Nutzer zusätzliche DLLs installieren müssen. Für native
 Builds direkt unter Windows funktioniert auch MSYS2/MinGW-w64 mit demselben
-Befehl. Der Windows-Build ist bewusst nicht im Makefile — er wird nicht
-parallel zur Linux-Version gepflegt, sondern nur bei Bedarf einmalig erzeugt.
+Befehl. 
 
 ## Verwendung
 
-**Ohne Argumente**: interaktives Startmenü (Linux & Windows identisch) —
-zeigt System-Infos (CPU, Kerne, RAM) und die aktuell gewählten
+```bash
+sudo ./rampage          (Linux)
+rampage.exe              (Windows, als Administrator empfohlen)
+```
+
+Das Menü zeigt System-Infos (CPU, Kerne, RAM) und die aktuell gewählten
 Testeinstellungen, per Zifferntaste umschaltbar auf einen der
-vordefinierten Presets, ohne die CLI-Flags von Hand eintippen zu müssen:
+vordefinierten Presets:
 
 ```
 Actual Testsettings
@@ -55,11 +54,11 @@ Actual Testsettings
   Tests selected : 23 / 23
   Est. total     : ~230 min
 
-[1] Quick Test         Est. Time: 1.0h   Tests 0-11        Time/Test: 300s  Iterations: 1
+[1] Quick Test         Est. Time: 48m    Tests 0-11        Time/Test: 120s  Iterations: 2
 [2] Standard Test      Est. Time: 3.8h   Tests 0-22        Time/Test: 300s  Iterations: 2
 [3] Overnight Burn-In  Est. Time: 11.5h  Tests 0-22        Time/Test: 600s  Iterations: 3
-[4] FCLK Tests         Est. Time: 25m    Tests 7-11        Time/Test: 300s  Iterations: 1
-[5] Non-FCLK Tests     Est. Time: 1.5h   Tests 0-6,12-22   Time/Test: 300s  Iterations: 1
+[4] FCLK Tests         Est. Time: 50m    Tests 7-11        Time/Test: 300s  Iterations: 2
+[5] Non-FCLK Tests     Est. Time: 3.0h   Tests 0-6,12-22   Time/Test: 300s  Iterations: 2
 [6] List available tests
 [7] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [8] Help
@@ -67,55 +66,6 @@ Actual Testsettings
 [9] Exit
 ```
 
-Presets `[1]`–`[5]` setzen nur die Konfiguration (mehrfach wechselbar,
-bevor man startet) — die Settings-Anzeige aktualisiert sich live, und die
-Preset-Zeilen selbst zeigen bereits konsistent geschätzte Gesamtzeit,
-Testbereich, Time/Test und Iterationen. `[7]` öffnet einen kleinen
-Assistenten, der der Reihe nach RAM-Nutzung, Time/Test, Iterationen und
-Test-Indizes abfragt — Enter behält jeweils den aktuellen Wert, bei den
-Test-Indizes ist zusätzlich `all` als Kurzform für alle 23 Tests möglich.
-`[0]` startet den Testlauf mit der aktuell angezeigten Konfiguration,
-`[9]` beendet ohne zu testen. Sobald irgendein Flag übergeben wird (auch
-nur `-h` oder `-l`), erscheint das Menü **nicht** — Skripte und
-Automation, die feste Parameter übergeben, verhalten sich unverändert.
-
-**Mit Argumenten**: klassischer CLI-Betrieb, wie gewohnt:
-
-```
-sudo ./rampage [Optionen]          (Linux)
-rampage.exe [Optionen]             (Windows, als Administrator empfohlen)
-
-Optionen:
-  -m <%>    % des freien RAMs (Standard: 90)
-  -t <n>    Threads (Standard: Anzahl logischer CPUs)
-  -p <n>    Durchläufe – komplette Testsuiten (Standard: 2)
-  -d <sec>  Sekunden pro Test pro Durchlauf (Standard: 300 = 5 min)
-  -T <list> Kommagetrennte Test-Indizes (0–22, Standard: alle)
-  -l        Verfügbare Tests auflisten
-  -h        Hilfe
-```
-
-### Empfohlene Läufe
-
-**Schnelltest – nur die 12 härtesten Tests (~60 min):**
-```bash
-sudo ./rampage -d 300 -T 0,1,2,3,4,5,6,7,8,9,10,11
-```
-
-**Standardtest – alle Tests, 2 Passes (~3,8 h):**
-```bash
-sudo ./rampage
-```
-
-**Overnight-Burnin (~11,5 h):**
-```bash
-sudo ./rampage -p 3 -d 600
-```
-
-**Nur FCLK-Tests (~25 min):**
-```bash
-sudo ./rampage -d 300 -T 7,8,9,10,11
-```
 
 ## Tests (Index 0–22, sortiert nach Härtegrad)
 
