@@ -154,28 +154,28 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 
 | #  | Test        | Wahrscheinliche Ursache | Timings | Voltages | Misc | Resistance |
 |----|-------------|--------------------------|---------|----------|------|------------|
-| 0  | DepChain    | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 | - | - | - |
-| 1  | PtrChase    | Primäre Timings (tCL, tRCD) zu eng — Latenz-Marginal | tCL +2 (DDR5 nur gerade Werte, AM4 nur mit GDM off) und tRCD +1 | - | - | - |
-| 2  | RefreshStr  | tREFI zu aggressiv, Retention-Problem (temperaturabhängig) | tREFI senken (häufigerer Refresh = stabiler) | - | RAM-Temperatur senken (Airflow) | - |
-| 3  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +1 und tFAW +4 (tFAW hängt von tRRD ab) | VDDIO_MEM/VDDQ leicht erhöhen | - | - |
-| 4  | RMWStorm    | Write-Combining-Buffer-Fehler, tWR zu eng | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60) | - | - | - |
-| 5  | HammerStorm | IMC-Command-Queue-Überlauf, tRRD zu eng | tRRD_S / tRRD_L +1 und tFAW +4 | - | - | - |
-| 6  | CacheEvict  | Write-Back-Timing-Problem, tWTR zu eng | tWTR_S / tWTR_L +1 | - | - | - |
-| 7  | WriteStorm  | tWR / tWTR zu eng, IMC-Write-Queue-Überlauf | tWR in 6er-Schritten lockern (z.B. 48 → 54 → 60), danach tWTR_S / tWTR_L +1 | - | - | - |
-| 8  | FabChain    | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 9  | LLCThrash   | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 10 | ShareStorm  | FCLK-Marginal — Retry-Kapazität des Fabric überschritten | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 11 | BusTurn     | tRDWR / tWRRD zu eng — Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +1 | - | - | - |
-| 12 | FabricFld   | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 13 | ProdCons    | FCLK-Marginal — Infinity Fabric instabil oder in Fehlerkorrektur | - | SoC-Spannung (VDDCR_SOC) erhöhen | FCLK-Takt senken | - |
-| 14 | RdRdStr     | tRDRD_SC / tRDRD_SD / tRDRD_DD zu eng | tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1 | - | - | - |
-| 15 | WrWrStr     | tWRWR_SC / tWRWR_SD / tWRWR_DD zu eng | tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1 | - | - | - |
-| 16 | BankConfl   | tRC / tRAS / tRP zu eng unter Bank-Konflikt-Last | tRP / tRAS +1 und tRC +1/2 (tRC = tRAS + tRP) | - | - | - |
-| 17 | TLBStress   | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | Primäre Timings lockern (tCL/tRCD/tRP) | VDD/VDDQ leicht erhöhen | - | - |
-| 18 | SeqStorm    | tRFC zu eng, IMC-Write-Buffer-Überlauf | tRFC +15 (bei 6000 MT/s ca. 5 ns) — bei Hynix-Chips mit 120–160ns Basis meist unproblematisch | - | - | - |
-| 19 | RowCross    | tRAS / tRC / tRRD_S zu aggressiv | tRAS / tRC / tRRD_S +1, ggf. zusätzlich tFAW +4 | - | - | - |
-| 20 | TwoLane     | Dual-Channel-Synchronisation, Sub-Channel-Timing | Sub-Channel-Timings angleichen | VDDQ/VDDIO_MEM leicht erhöhen | - | - |
-| 21 | Hammer      | Refresh-Marginal, tREFI zu aggressiv | tREFI senken (häufigerer Refresh = stabiler) | - | RAM-Temperatur senken (Airflow) | - |
+| 0  | DepChain    | Latenz-Marginal | tCL +2 / tRCD +1 | - | - | - |
+| 1  | PtrChase    | Latenz-Marginal | tCL +2 / tRCD +1 | - | - | - |
+| 2  | RefreshStr  | Retention (temperaturabhängig) | tREFI -5000 | - | RAM-Temperatur senken (Airflow) | - |
+| 3  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +1 und tFAW +4 | VDDIO/VDD(Q) leicht erhöhen | - | - |
+| 4  | RMWStorm    | Write-Combining-Buffer-Fehler | tWR +6 | - | - | - |
+| 5  | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +1 und tFAW +4 | - | - | - |
+| 6  | CacheEvict  | Write-Back-Timing-Problem | tWTR_S +2 / tWTR_L +2 | - | - | - |
+| 7  | WriteStorm  | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6 / tWTR_S +2 / tWTR_L +2 | - | - | - |
+| 8  | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
+| 9  | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
+| 10 | ShareStorm  | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
+| 11 | BusTurn     | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +1 | - | - | - |
+| 12 | FabricFld   | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
+| 13 | ProdCons    | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
+| 14 | RdRdStr     | Bus-Kollision bei dicht aufeinanderfolgenden Reads (Sub-Channel-/Rank-Wechsel) | tRDRD_SC/SCL/SD/DD +1 | - | - | - |
+| 15 | WrWrStr     | Bus-Kollision bei dicht aufeinanderfolgenden Writes (Sub-Channel-/Rank-Wechsel) | tWRWR_SC/SCL/SD/DD +1 | - | - | - |
+| 16 | BankConfl   | Precharge/Activate-Zyklus zu kurz bei wiederholtem Zugriff auf dieselbe Bank | tRP/tRAS +1 und tRC +1/2 | - | - | - |
+| 17 | TLBStress   | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | tCL/tRCD/tRP +1 | VDD(Q) leicht erhöhen | - | - |
+| 18 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über | tRFC +15 | - | - | - |
+| 19 | RowCross    | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_S/tRRD_L +1, ggf. tFAW +4 | - | - | - |
+| 20 | TwoLane     | Sub-Channel-Synchronisationsfehler (DDR5 2×32-bit-IMC) | Sub-Channel-Timings angleichen | VDDQ/VDDIO_MEM leicht erhöhen | - | - |
+| 21 | Hammer      | Refresh-Marginal (Retention) unter isoliertem Hammering | tREFI -5000 | - | RAM-Temperatur senken (Airflow) | - |
 | 22 | Random      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - | - |
 
 

@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.3  -  DIAGNOSIS[]-Tabelle entschlackt
+--------------------------------------------------------------------------------
+  - Die "Vermutung"-Spalte war bei mehreren Einträgen redundant zur
+    "Timings"-Spalte (z.B. RdRdStr nannte als Ursache dieselben Timing-Namen
+    wie die Lösung).
+  - Fix: "Vermutung" beschreibt jetzt durchgehend den technischen Mechanismus
+    statt die Timing-Bezeichnung aus der Lösung zu wiederholen (z.B.
+    RdRdStr/WrWrStr jetzt "Bus-Kollision bei dicht aufeinanderfolgenden
+    Reads/Writes", Hammer "Refresh-Marginal unter isoliertem Hammering" -
+    jetzt klar unterscheidbar von RefreshStr). Lösungsvorschläge selbst
+    gestrafft (z.B. tWR "in 6er-Schritten lockern" -> "tWR +6"). DIAGNOSIS[]
+    in rampage.c und die Diagnose-Tabelle in README.md synchron aktualisiert.
+
+--------------------------------------------------------------------------------
 v5.2  -  Preset-Highlight: grüner Text statt grüner Hintergrund
 --------------------------------------------------------------------------------
   - Der grüne Hintergrund der 5.1-Preset-Markierung (COL_PRESET_HL, schwarzer

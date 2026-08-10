@@ -153,28 +153,28 @@ confusing than a clear "nothing here").
 
 | #  | Test        | Suspected Cause | Timings | Voltages | Misc | Resistance |
 |----|-------------|--------------------------|---------|----------|------|------------|
-| 0  | DepChain    | Primary timings (tCL, tRCD) too tight — latency marginal | tCL +2 (DDR5 even values only, AM4 only with GDM off) and tRCD +1 | - | - | - |
-| 1  | PtrChase    | Primary timings (tCL, tRCD) too tight — latency marginal | tCL +2 (DDR5 even values only, AM4 only with GDM off) and tRCD +1 | - | - | - |
-| 2  | RefreshStr  | tREFI too aggressive, retention issue (temperature-dependent) | Lower tREFI (more frequent refresh = more stable) | - | Lower RAM temperature (airflow) | - |
-| 3  | BitReversal | Address-bit error, dual-channel interleave issue | tRRD_S/tRRD_L +1 and tFAW +4 (tFAW depends on tRRD) | Slightly raise VDDIO_MEM/VDDQ | - | - |
-| 4  | RMWStorm    | Write-combining buffer error, tWR too tight | Loosen tWR in steps of 6 (e.g. 48 → 54 → 60) | - | - | - |
-| 5  | HammerStorm | IMC command-queue overflow, tRRD too tight | tRRD_S / tRRD_L +1 and tFAW +4 | - | - | - |
-| 6  | CacheEvict  | Write-back timing issue, tWTR too tight | tWTR_S / tWTR_L +1 | - | - | - |
-| 7  | WriteStorm  | tWR / tWTR too tight, IMC write-queue overflow | Loosen tWR in steps of 6 (e.g. 48 → 54 → 60), then tWTR_S / tWTR_L +1 | - | - | - |
-| 8  | FabChain    | FCLK marginal — Fabric retry capacity exceeded | - | Raise SoC voltage (VDDCR_SOC) | Lower FCLK clock | - |
-| 9  | LLCThrash   | FCLK marginal — Fabric retry capacity exceeded | - | Raise SoC voltage (VDDCR_SOC) | Lower FCLK clock | - |
-| 10 | ShareStorm  | FCLK marginal — Fabric retry capacity exceeded | - | Raise SoC voltage (VDDCR_SOC) | Lower FCLK clock | - |
-| 11 | BusTurn     | tRDWR / tWRRD too tight — bus collision on direction switch | tRDWR / tWRRD +1 | - | - | - |
-| 12 | FabricFld   | FCLK marginal — Infinity Fabric unstable or in error correction | - | Raise SoC voltage (VDDCR_SOC) | Lower FCLK clock | - |
-| 13 | ProdCons    | FCLK marginal — Infinity Fabric unstable or in error correction | - | Raise SoC voltage (VDDCR_SOC) | Lower FCLK clock | - |
-| 14 | RdRdStr     | tRDRD_SC / tRDRD_SD / tRDRD_DD too tight | tRDRD_SC / tRDRD_SCL / tRDRD_SD / tRDRD_DD +1 | - | - | - |
-| 15 | WrWrStr     | tWRWR_SC / tWRWR_SD / tWRWR_DD too tight | tWRWR_SC / tWRWR_SCL / tWRWR_SD / tWRWR_DD +1 | - | - | - |
-| 16 | BankConfl   | tRC / tRAS / tRP too tight under bank-conflict load | tRP / tRAS +1 and tRC +1/2 (tRC = tRAS + tRP) | - | - | - |
-| 17 | TLBStress   | General data corruption under combined page-walk + data access | Loosen primary timings (tCL/tRCD/tRP) | Slightly raise VDD/VDDQ | - | - |
-| 18 | SeqStorm    | tRFC too tight, IMC write-buffer overflow | tRFC +15 (~5 ns at 6000 MT/s) — usually not an issue on Hynix chips with a 120–160ns base | - | - | - |
-| 19 | RowCross    | tRAS / tRC / tRRD_S too aggressive | tRAS / tRC / tRRD_S +1, possibly also tFAW +4 | - | - | - |
-| 20 | TwoLane     | Dual-channel synchronization, sub-channel timing | Align sub-channel timings | Slightly raise VDDQ/VDDIO_MEM | - | - |
-| 21 | Hammer      | Refresh marginal, tREFI too aggressive | Lower tREFI (more frequent refresh = more stable) | - | Lower RAM temperature (airflow) | - |
+| 0  | DepChain    | Latency marginal | tCL +2 / tRCD +1 | - | - | - |
+| 1  | PtrChase    | Latency marginal | tCL +2 / tRCD +1 | - | - | - |
+| 2  | RefreshStr  | Retention (temperature-dependent) | tREFI -5000 | - | Lower RAM temperature (airflow) | - |
+| 3  | BitReversal | Address-bit error, dual-channel interleave issue | tRRD_S/tRRD_L +1 and tFAW +4 | Slightly raise VDDIO/VDD(Q) | - | - |
+| 4  | RMWStorm    | Write-combining buffer error | tWR +6 | - | - | - |
+| 5  | HammerStorm | IMC command-queue overflow | tRRD_S/tRRD_L +1 and tFAW +4 | - | - | - |
+| 6  | CacheEvict  | Write-back timing issue | tWTR_S +2 / tWTR_L +2 | - | - | - |
+| 7  | WriteStorm  | IMC write-queue overflow under sustained write pressure | tWR +6 / tWTR_S +2 / tWTR_L +2 | - | - | - |
+| 8  | FabChain    | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
+| 9  | LLCThrash   | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
+| 10 | ShareStorm  | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
+| 11 | BusTurn     | Bus collision on direction switch | tRDWR / tWRRD +1 | - | - | - |
+| 12 | FabricFld   | FCLK marginal — Fabric unstable/in error correction | - | Raise VDDCR_SOC | Lower FCLK clock | - |
+| 13 | ProdCons    | FCLK marginal — Fabric unstable/in error correction | - | Raise VDDCR_SOC | Lower FCLK clock | - |
+| 14 | RdRdStr     | Bus collision on tightly consecutive reads (sub-channel/rank switch) | tRDRD_SC/SCL/SD/DD +1 | - | - | - |
+| 15 | WrWrStr     | Bus collision on tightly consecutive writes (sub-channel/rank switch) | tWRWR_SC/SCL/SD/DD +1 | - | - | - |
+| 16 | BankConfl   | Precharge/activate cycle too short under repeated access to the same bank | tRP/tRAS +1 and tRC +1/2 | - | - | - |
+| 17 | TLBStress   | General data corruption under combined page-walk + data access | tCL/tRCD/tRP +1 | Slightly raise VDD(Q) | - | - |
+| 18 | SeqStorm    | Refresh cycle too short — IMC write buffer overflows during the refresh pause | tRFC +15 | - | - | - |
+| 19 | RowCross    | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_S/tRRD_L +1, possibly tFAW +4 | - | - | - |
+| 20 | TwoLane     | Sub-channel synchronization error (DDR5 2×32-bit IMC) | Align sub-channel timings | Slightly raise VDDQ/VDDIO_MEM | - | - |
+| 21 | Hammer      | Refresh marginal (retention) under isolated hammering | tREFI -5000 | - | Lower RAM temperature (airflow) | - |
 | 22 | Random      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - | - |
 
 
