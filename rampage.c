@@ -327,10 +327,12 @@ static void ram_localtime(const time_t *t, struct tm *out)
 #define COL_CYAN    "\033[1;36m"
 #define COL_BOLD    "\033[1m"
 /* v5.1: markiert die aktuell aktive Preset-Zeile im "Recommended Tests"-
- * Menue (schwarzer Text auf gruenem Hintergrund) - Standard-SGR-Codes
- * statt Truecolor, damit es auch ueber ENABLE_VIRTUAL_TERMINAL_PROCESSING
- * unter Windows und in jedem 16-Farben-Terminal zuverlaessig funktioniert. */
-#define COL_PRESET_HL "\033[1;30;42m"
+ * Menue gruen. Erst als schwarzer Text auf gruenem Hintergrund umgesetzt,
+ * in v5.2 auf User-Feedback ("davon bekommt man Augenschmerzen") auf
+ * reinen gruenen Text ohne Hintergrund geaendert - Standard-SGR-Code,
+ * kein Truecolor, funktioniert damit auch ueber ENABLE_VIRTUAL_TERMINAL_
+ * PROCESSING unter Windows und in jedem 16-Farben-Terminal. */
+#define COL_PRESET_HL "\033[1;32m"
 /* Auto-generated from assets/RAMpage_notitle.png (200x100 downsample,
  * Logo ohne Untertitel -- Viertelblock-Rendering: 2x2 Pixel pro
  * Zeichen, 100x50 Zeichen. */
@@ -2946,10 +2948,9 @@ static void print_help(void)
  * v5.1: is_active markiert die Zeile des aktuell gewählten Presets farbig
  * (COL_PRESET_HL) - auf User-Wunsch, damit auf einen Blick klar ist, was
  * gerade aktiv ist, statt es nur textuell im "Preset:"-Feld weiter oben
- * abzulesen. Der Inhalt wird auf 100 Zeichen aufgefüllt (Breite der
- * Menü-Trennlinien, siehe 4.11) statt nur die Textlänge einzufärben -
- * ergibt einen durchgehenden Balken über die volle Zeilenbreite, keinen
- * nur teilweise eingefärbten Rest. */
+ * abzulesen. Seit v5.2 kein Hintergrund-Balken mehr (siehe
+ * COL_PRESET_HL-Kommentar) - daher auch kein Auffüllen auf 100 Zeichen
+ * mehr nötig, nur der Text selbst wird eingefärbt. */
 static void print_preset_line(const char *num, const char *name, int ntests,
                                const char *test_range, int secs, int passes,
                                int is_active)
@@ -2959,22 +2960,11 @@ static void print_preset_line(const char *num, const char *name, int ntests,
     if (total_min < 60) snprintf(est, sizeof(est), "%dm", total_min);
     else                snprintf(est, sizeof(est), "%.1fh", total_min / 60.0);
 
-    char line[128];
-    int  len = snprintf(line, sizeof(line),
-            "  [%s] %-18s Est. Time: %-6s Tests %-12s  Time/Test: %3ds  Iterations: %d",
-            num, name, est, test_range, secs, passes);
-
-    if (!is_active) {
-        printf("%s\n", line);
-        return;
-    }
-
-    /* Auf 100 Zeichen auffuellen (Trennlinienbreite) fuer einen
-     * durchgehenden Farbbalken, aber nur falls die Zeile das nicht
-     * ohnehin schon ueberschreitet (z.B. sehr lange Test-Range-Strings). */
-    printf(COL_PRESET_HL "%s", line);
-    if (len >= 0 && len < 100) printf("%*s", 100 - len, "");
-    printf(COL_RESET "\n");
+    if (is_active) printf(COL_PRESET_HL);
+    printf("  [%s] %-18s Est. Time: %-6s Tests %-12s  Time/Test: %3ds  Iterations: %d",
+           num, name, est, test_range, secs, passes);
+    if (is_active) printf(COL_RESET);
+    printf("\n");
 }
 
 /* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 23 aktiv

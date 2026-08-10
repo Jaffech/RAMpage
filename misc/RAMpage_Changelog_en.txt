@@ -3,6 +3,16 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.2  -  Preset highlight: green text instead of green background
+--------------------------------------------------------------------------------
+  - The green background of the 5.1 preset highlight (COL_PRESET_HL, black
+    text on a green background) causes eye strain.
+  - Fix: changed COL_PRESET_HL from black-on-green to plain green text, no
+    background - the same SGR code as the already-existing COL_GREEN. The
+    padding in print_preset_line() (previously needed for the background bar)
+    was also removed.
+
+--------------------------------------------------------------------------------
 v5.1  -  Active preset highlighted, console output cleaned up
 --------------------------------------------------------------------------------
   - Which preset is currently active used to only be shown as text in the

@@ -3,6 +3,16 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.2  -  Preset-Highlight: grüner Text statt grüner Hintergrund
+--------------------------------------------------------------------------------
+  - Der grüne Hintergrund der 5.1-Preset-Markierung (COL_PRESET_HL, schwarzer
+    Text auf grünem Hintergrund) verursacht Augenschmerzen.
+  - Fix: COL_PRESET_HL von schwarz-auf-grün auf reinen grünen Text ohne
+    Hintergrund geändert - identischer SGR-Code wie das bereits vorhandene
+    COL_GREEN. Das Padding in print_preset_line() (bisher für den
+    Hintergrund-Balken nötig) wurde ebenfalls entfernt.
+
+--------------------------------------------------------------------------------
 v5.1  -  Aktives Preset farbig markiert, Konsolenausgabe bereinigt
 --------------------------------------------------------------------------------
   - Welches Preset gerade aktiv ist, stand bisher nur textuell im
