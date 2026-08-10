@@ -273,7 +273,7 @@ static void ram_localtime(const time_t *t, struct tm *out)
 #define CACHE_LINE              64
 #define DRAM_ROW                4096    /* assumed DRAM row size in bytes   */
 
-/* Fixe Arbeitsfenster fuer die row-/bank-sensitiven Tests (v4.12).
+/* Fixe Arbeitsfenster fuer die row-/bank-sensitiven Tests (v5.0).
  *
  * Hintergrund: TM5/anta777 ("Ryzen3D DDR5", "Absolut") allokiert zwar
  * ebenfalls ~85-90% des verfuegbaren RAM (unabhaengig ob 32 oder 128 GiB -
@@ -326,6 +326,11 @@ static void ram_localtime(const time_t *t, struct tm *out)
 #define COL_YELLOW  "\033[1;33m"
 #define COL_CYAN    "\033[1;36m"
 #define COL_BOLD    "\033[1m"
+/* v5.1: markiert die aktuell aktive Preset-Zeile im "Recommended Tests"-
+ * Menue (schwarzer Text auf gruenem Hintergrund) - Standard-SGR-Codes
+ * statt Truecolor, damit es auch ueber ENABLE_VIRTUAL_TERMINAL_PROCESSING
+ * unter Windows und in jedem 16-Farben-Terminal zuverlaessig funktioniert. */
+#define COL_PRESET_HL "\033[1;30;42m"
 /* Auto-generated from assets/RAMpage_notitle.png (200x100 downsample,
  * Logo ohne Untertitel -- Viertelblock-Rendering: 2x2 Pixel pro
  * Zeichen, 100x50 Zeichen. */
@@ -911,7 +916,7 @@ static uint64_t test_random(ThreadCtx *ctx)
 /* --- 6. Row Hammer -------------------------------------------------------- */
 static uint64_t test_rowhammer(ThreadCtx *ctx)
 {
-    /* v4.12: fixes STRESS_WINDOW_BYTES-Fenster statt Sweep durch ctx->size
+    /* v5.0: fixes STRESS_WINDOW_BYTES-Fenster statt Sweep durch ctx->size
      * (siehe Kommentar bei der Konstante) - deutlich hoehere Wiederholrate
      * pro Row innerhalb von test_secs. */
     size_t win_off, win_size;
@@ -974,7 +979,7 @@ hammer_done:;
  * ---------------------------------------------------------------------- */
 static uint64_t test_rowcross(ThreadCtx *ctx)
 {
-    /* v4.12: fixes Fenster statt Sweep durch ctx->size, siehe
+    /* v5.0: fixes Fenster statt Sweep durch ctx->size, siehe
      * STRESS_WINDOW_BYTES-Kommentar. */
     size_t win_off, win_size;
     compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
@@ -1238,7 +1243,7 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
     uint64_t  err  = 0, iter = 0;
 
     /* Aggressor subthread operates on the upper quarter of our buffer.
-     * v4.12: additionally capped to STRESS_WINDOW_BYTES within that
+     * v5.0: additionally capped to STRESS_WINDOW_BYTES within that
      * quarter (fixed offset for the whole call, derived from ctx->seed) -
      * same reasoning as test_rowhammer: without the cap, HammerStorm's
      * aggressor rotates through millions of rows once each instead of
@@ -1393,7 +1398,7 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
  * ---------------------------------------------------------------------- */
 static uint64_t test_refreshstress(ThreadCtx *ctx)
 {
-    /* v4.12: REFRESH_WINDOW_BYTES statt ctx->size - siehe Kommentar bei der
+    /* v5.0: REFRESH_WINDOW_BYTES statt ctx->size - siehe Kommentar bei der
      * Konstante. Ohne Cap dauert memset()/Invertierung bei grossem Puffer
      * selbst schon zig-hunderte ms, die 7.8-62.4us tREFI-Sleeps gehen
      * dagegen im Rauschen unter. */
@@ -1794,7 +1799,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * ---------------------------------------------------------------------- */
 static uint64_t test_bankconflict(ThreadCtx *ctx)
 {
-    /* v4.12: fixes Fenster statt Sweep durch ctx->size, siehe
+    /* v5.0: fixes Fenster statt Sweep durch ctx->size, siehe
      * STRESS_WINDOW_BYTES-Kommentar. */
     size_t win_off, win_size;
     compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
@@ -2576,7 +2581,7 @@ static int fabchain_ensure_shared(void)
  * Bei FCLK-Marginal: Retry-Kaskaden weil jeder fehlerhafte Transfer den
  * nächsten blockiert — die Fehlerkorrektur kommt nicht mehr hinterher.
  *
- * BUGFIX v4.12: `shared = p` war vorher nur ein Alias auf ctx->buf — den
+ * BUGFIX v5.0: `shared = p` war vorher nur ein Alias auf ctx->buf — den
  * DISJUNKTEN Chunk des jeweils aufrufenden Threads (siehe main():
  * ctxs[t].buf = buf + t*chunk). Der Kommentar "all threads share the
  * start of the buffer" stimmte nicht: es gab nie echtes Cross-Thread-
@@ -2936,17 +2941,40 @@ static void print_help(void)
 /* Einheitliches Zeilenformat für "Recommended Tests" -- immer in derselben
  * Reihenfolge (Name, geschätzte Gesamtzeit, betroffene Tests, Time/Test,
  * Iterationen), damit auf einen Blick vergleichbar ist, was jedes Preset
- * tatsächlich tut und wie lange es dauert. */
+ * tatsächlich tut und wie lange es dauert.
+ *
+ * v5.1: is_active markiert die Zeile des aktuell gewählten Presets farbig
+ * (COL_PRESET_HL) - auf User-Wunsch, damit auf einen Blick klar ist, was
+ * gerade aktiv ist, statt es nur textuell im "Preset:"-Feld weiter oben
+ * abzulesen. Der Inhalt wird auf 100 Zeichen aufgefüllt (Breite der
+ * Menü-Trennlinien, siehe 4.11) statt nur die Textlänge einzufärben -
+ * ergibt einen durchgehenden Balken über die volle Zeilenbreite, keinen
+ * nur teilweise eingefärbten Rest. */
 static void print_preset_line(const char *num, const char *name, int ntests,
-                               const char *test_range, int secs, int passes)
+                               const char *test_range, int secs, int passes,
+                               int is_active)
 {
     int  total_min = (secs * ntests * passes) / 60;
     char est[16];
     if (total_min < 60) snprintf(est, sizeof(est), "%dm", total_min);
     else                snprintf(est, sizeof(est), "%.1fh", total_min / 60.0);
 
-    printf("  [%s] %-18s Est. Time: %-6s Tests %-12s  Time/Test: %3ds  Iterations: %d\n",
-           num, name, est, test_range, secs, passes);
+    char line[128];
+    int  len = snprintf(line, sizeof(line),
+            "  [%s] %-18s Est. Time: %-6s Tests %-12s  Time/Test: %3ds  Iterations: %d",
+            num, name, est, test_range, secs, passes);
+
+    if (!is_active) {
+        printf("%s\n", line);
+        return;
+    }
+
+    /* Auf 100 Zeichen auffuellen (Trennlinienbreite) fuer einen
+     * durchgehenden Farbbalken, aber nur falls die Zeile das nicht
+     * ohnehin schon ueberschreitet (z.B. sehr lange Test-Range-Strings). */
+    printf(COL_PRESET_HL "%s", line);
+    if (len >= 0 && len < 100) printf("%*s", 100 - len, "");
+    printf(COL_RESET "\n");
 }
 
 /* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 23 aktiv
@@ -3068,11 +3096,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
-        print_preset_line("1", "Quick & Dirty",        12, "0-11",     120,               2);
-        print_preset_line("2", "Standard Test",     23, "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES);
-        print_preset_line("3", "Overnight Burn-In", 23, "0-22",     600,               3);
-        print_preset_line("4", "FCLK Tests",         5, "8-10,12-13",  DEFAULT_TEST_SECS, 2);
-        print_preset_line("5", "Non-FCLK Tests",    18, "0-7,11,14-22",DEFAULT_TEST_SECS, 2);
+        print_preset_line("1", "Quick & Dirty",        12, "0-11",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
+        print_preset_line("2", "Standard Test",     23, "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
+        print_preset_line("3", "Overnight Burn-In", 23, "0-22",     600,               3, strcmp(active_preset, "Overnight Burn-In") == 0);
+        print_preset_line("4", "FCLK Tests",         5, "8-10,12-13",  DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
+        print_preset_line("5", "Non-FCLK Tests",    18, "0-7,11,14-22",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -3400,7 +3428,13 @@ int main(int argc, char **argv)
 
             print_progress(pass, passes, TESTS[ti].name,
                            total_elapsed_test, (double)test_secs, avg_gbps);
-            printf("\n   Ø %.1f GB/s ueber %.0fs\n", avg_gbps, total_elapsed_test);
+            /* v5.1: die frühere Extra-Zeile "Ø X.X GB/s ueber Ys" wurde auf
+             * User-Wunsch entfernt (zweizeilige Optik pro Test, siehe
+             * Screenshot) - reines \n schliesst die \r-basierte
+             * Progress-Zeile sauber ab, ohne dass der naechste Test sie
+             * ueberschreibt. avg_gbps/total_elapsed_test landen weiterhin
+             * vollstaendig im Pro-Test-Log-Block direkt darunter. */
+            printf("\n");
 
             /* Pro-Test-Block ins Log, auf User-/Kollegen-Wunsch: bisher
              * stand im Log NUR die STATUS-Tabelle (nur bei Fehlern befuellt)

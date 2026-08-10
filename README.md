@@ -66,6 +66,11 @@ Actual Testsettings
 [9] Exit
 ```
 
+Im echten Terminal ist die Zeile des aktuell aktiven Presets (hier `[2]
+Standard Test`) komplett grün hinterlegt — im obigen Text-Beispiel ohne
+Farbunterstützung nicht sichtbar, aber im Menü selbst auf einen Blick
+erkennbar, welches Preset gerade gewählt ist.
+
 
 ## Tests (Index 0–22, sortiert nach Härtegrad)
 
@@ -113,11 +118,11 @@ Zufallszugriffe statt Durchsatz optimiert sind; reine Bandbreiten-Tests
 
 Damit die Anzeige während des Laufs nicht bei jedem Refresh springt, wird ein
 gleitender Mittelwert der letzten 10 Messungen (alle ~500ms eine) angezeigt.
-Nach Abschluss eines Tests erscheint zusätzlich eine Zeile
-`Ø X.X GB/s über Ys` — das ist der echte Durchschnitt über die komplette
-Testlaufzeit (Gesamt-Bytes ÷ Gesamt-Zeit), nicht nur über die letzten 10
-Samples. Für Vergleiche zwischen Testläufen oder Systemen ist dieser
-Ø-Wert die belastbarere Zahl.
+Die letzte Aktualisierung pro Test zeigt den **echten Durchschnitt** über die
+komplette Testlaufzeit (Gesamt-Bytes ÷ Gesamt-Zeit, nicht nur die letzten 10
+Samples) — dieser Wert steht zusätzlich in `rampage_errors.log` im
+Pro-Test-Block (`Bandwidth`, siehe unten), für Vergleiche zwischen Testläufen
+oder Systemen ist das die belastbarere Zahl als die live springende Anzeige.
 
 ## Fehlerverhalten
 
@@ -188,9 +193,9 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 - RefreshStr (Test 2) läuft bewusst direkt nach DepChain/PtrChase — laut
   User-Temperatur-Tracking liegt das thermische Peak dort, nicht in der
   Suiten-Mitte wie ursprünglich angenommen; Retention-Fehler sind
-  temperaturabhängig (korrigierter Hinweis, war hier bis v4.12 noch mit dem
+  temperaturabhängig (korrigierter Hinweis, war hier bis v5.0 noch mit dem
   alten Index 12/"Mitte" aus der Zeit vor der 4.9-Umsortierung stehengeblieben)
-- **Fixe Stress-Fenster (seit v4.12):** Hammer, HammerStorm, BankConfl und
+- **Fixe Stress-Fenster (seit v5.0):** Hammer, HammerStorm, BankConfl und
   RowCross arbeiten unabhängig von der eingestellten Puffergröße in einem
   festen 64-MiB-Fenster (RefreshStr in 4 MiB), das für die komplette
   Testdauer stabil bleibt, statt einmal komplett durch den (bei großem RAM

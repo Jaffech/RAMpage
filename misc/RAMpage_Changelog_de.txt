@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.1  -  Aktives Preset farbig markiert, Konsolenausgabe bereinigt
+--------------------------------------------------------------------------------
+  - Welches Preset gerade aktiv ist, stand bisher nur textuell im
+    "Preset:"-Feld, nicht in der "Recommended Tests"-Liste selbst. Fix:
+    print_preset_line() bekam einen is_active-Parameter, der die Zeile bei
+    Übereinstimmung mit active_preset farbig hinterlegt (COL_PRESET_HL), auf
+    100 Zeichen aufgefüllt für einen durchgehenden Balken.
+  - Zwei Kosmetik-Probleme in der Live-Fortschrittsanzeige behoben: die
+    Zusatzzeile "durchschnittliche GB/s über Ys" machte die Anzeige pro Test
+    zweizeilig statt einzeilig und war zudem auf Deutsch statt Englisch. Fix:
+    Zusatzzeile komplett entfernt statt übersetzt, übrig bleibt nur ein `\n`
+    zum sauberen Abschluss der \r-basierten Progress-Zeile.
+
+--------------------------------------------------------------------------------
 v5.0  -  Fixe Stress-Fenster statt Voll-Sweep, FabChain-Bugfix
 --------------------------------------------------------------------------------
   - Root Cause: Hammer, HammerStorm, BankConfl und RowCross sweepten bisher

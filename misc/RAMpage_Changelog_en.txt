@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.1  -  Active preset highlighted, console output cleaned up
+--------------------------------------------------------------------------------
+  - Which preset is currently active used to only be shown as text in the
+    "Preset:" field, not in the "Recommended Tests" list itself. Fix:
+    print_preset_line() got an is_active parameter that highlights the line
+    when it matches active_preset (COL_PRESET_HL), padded to 100 characters
+    for a continuous bar.
+  - Fixed two cosmetic issues in the live progress display: the extra line
+    "average GB/s over Ys" made the display two lines instead of one per test,
+    and was also in German instead of English. Fix: the extra line was removed
+    entirely rather than just translated, leaving only a `\n` to cleanly close
+    the \r-based progress line.
+
+--------------------------------------------------------------------------------
 v5.0  -  Fixed stress windows instead of full sweep, FabChain bugfix
 --------------------------------------------------------------------------------
   - Root cause: Hammer, HammerStorm, BankConfl, and RowCross used to sweep
