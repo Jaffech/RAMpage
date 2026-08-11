@@ -31,6 +31,16 @@
 #endif
 
 /* -------------------------------------------------------------------------
+ * Programmversion
+ *
+ * Wird in der Kopfzeile des interaktiven Menues, im Start-Banner und im
+ * Help-Text ([8] Help) angezeigt. Versionsnummern werden vom User manuell
+ * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
+ * anpassen, der Rest des Programms zieht sie ueberall von hier.
+ * ---------------------------------------------------------------------- */
+#define RAMPAGE_VERSION "5.5"
+
+/* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
  *
  * RAMpage war ursprünglich reines Linux (mmap, get_nprocs, sched_setaffinity,
@@ -846,6 +856,13 @@ static void log_error(int tid, const char *name, uint64_t off,
         const char *misc       = diag ? dash_if_empty(diag->misc)       : "-";
         const char *resistance = diag ? dash_if_empty(diag->resistance) : "-";
 
+        /* v5.5: stdout explizit flushen, BEVOR wir auf stderr schreiben --
+         * stellt sicher, dass ein evtl. noch unter dem Mutex haengender,
+         * aber noch nicht an die Konsole durchgereichter Rest der letzten
+         * Fortschrittszeile (print_progress() haelt denselben g_mutex)
+         * garantiert vollstaendig geschrieben ist, bevor der [FAIL]-Block
+         * folgt. */
+        fflush(stdout);
         fprintf(stderr,
                 "\n\033[1;31m"
                 "[FAIL] First error detected! Stopping all threads.\n"
@@ -865,6 +882,7 @@ static void log_error(int tid, const char *name, uint64_t off,
                 "\033[0m",
                 ts, name, tid, off, exp, got, cause,
                 timings, voltages, misc, resistance, g_logpath);
+        fflush(stderr);
 
         if (g_logfile) {
             fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
@@ -896,8 +914,25 @@ static void flush_buffer(const uint8_t *buf, size_t size)
 /* -------------------------------------------------------------------------
  * Progress display
  * ---------------------------------------------------------------------- */
+/* v5.5: `aborted` unterscheidet den ganz normalen Live-Fortschritt (in-place
+ * per \r aktualisiert) von der abschliessenden Meldung, wenn ein Test durch
+ * einen Fehler VOR Ablauf von test_secs gestoppt wurde. Ohne diese
+ * Unterscheidung sah die letzte Zeile eines abgebrochenen Tests aus wie ein
+ * fast identisches Duplikat der letzten Live-Zeile (z.B. 37% -> 38%) -
+ * laut User-Feedback verwirrend, da es wie ein Glitch statt eines bewussten
+ * Abbruchs wirkte.
+ *
+ * g_mutex schuetzt hier zusaetzlich die eigentliche Konsolenausgabe: log_error()
+ * haelt beim Schreiben des [FAIL]-Blocks (auf stderr) denselben Mutex.
+ * Vorher konnte ein Worker-Thread mitten in log_error() drucken, waehrend
+ * der Haupt-Thread parallel per \r die Fortschrittszeile (auf stdout)
+ * ueberschrieb - beide Schreibzugriffe liefen unsynchronisiert auf dasselbe
+ * Konsolenfenster, das Ergebnis war wirr verschraenkter Text (auf Windows
+ * beobachtet, siehe User-Report). Mit gemeinsamem Mutex kann immer nur
+ * einer der beiden Schreiber gleichzeitig aktiv sein. */
 static void print_progress(int pass, int total_passes, const char *test,
-                            double elapsed, double total_secs, double gbps)
+                            double elapsed, double total_secs, double gbps,
+                            int aborted)
 {
     int pct = (total_secs > 0) ? (int)(elapsed / total_secs * 100.0) : 0;
     if (pct > 100) pct = 100;
@@ -907,12 +942,22 @@ static void print_progress(int pass, int total_passes, const char *test,
     int remaining = (int)(total_secs - elapsed);
     if (remaining < 0) remaining = 0;
 
+    pthread_mutex_lock(&g_mutex);
+
     printf("\r  Pass %d/%d  [", pass, total_passes);
     for (int i = 0; i < PROGRESS_BAR_WIDTH; i++) putchar(i < bar ? '#' : '.');
-    printf("] %3d%%  %-10s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
-           pct, test, remaining,
-           g_errors ? COL_RED : COL_GREEN, g_errors, COL_RESET, gbps);
+    if (aborted) {
+        printf("] %s%3d%%%s  %-10s  %-8s  Errors: %s%"PRIu64"%s   %6.1f GB/s   \n",
+               COL_RED, pct, COL_RESET, test, "ABORTED",
+               COL_RED, g_errors, COL_RESET, gbps);
+    } else {
+        printf("] %3d%%  %-10s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
+               pct, test, remaining,
+               g_errors ? COL_RED : COL_GREEN, g_errors, COL_RESET, gbps);
+    }
     fflush(stdout);
+
+    pthread_mutex_unlock(&g_mutex);
 }
 
 /* =========================================================================
@@ -2650,7 +2695,7 @@ static int fabchain_ensure_shared(void)
  * Coverage). ---------------------------------------------------------- */
 static uint64_t test_fabricchain(ThreadCtx *ctx)
 {
-    uint64_t err = 0, iter = 0;
+    uint64_t err = 0;
 
     if (!fabchain_ensure_shared()) { ctx->errors += err; return err; }
 
@@ -2676,7 +2721,6 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
             pos = actual;
         }
 
-        iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, (uint64_t)wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
@@ -2962,7 +3006,7 @@ static void sig_handler(int sig)
 static void print_help(void)
 {
     printf(
-        COL_BOLD "RAMpage - RAM Stability Tester\n" COL_RESET "\n"
+        COL_BOLD "RAMpage - RAM Stability Tester v" RAMPAGE_VERSION "\n" COL_RESET "\n"
         "Testet RAM- und FCLK-Stabilitaet mit 23 zunehmend haerteren\n"
         "Testmustern (siehe [6] List available tests).\n\n"
         "  - Fail-fast: bricht sofort beim ersten gefundenen Fehler ab,\n"
@@ -2978,6 +3022,46 @@ static void print_help(void)
         "Warnung: reserviert einen Grossteil des freien RAMs. Andere\n"
         "speicherintensive Anwendungen vorher schliessen.\n"
         COL_RESET);
+}
+
+/* v5.5: die beiden folgenden Helper zentrieren einen Titel-Text dynamisch
+ * (per strlen()) statt mit von Hand ausgezaehlten Leerzeichen/"═"-Laeufen.
+ * Hintergrund: die Titelzeilen tragen jetzt zusaetzlich die Versionsnummer
+ * (RAMPAGE_VERSION) - waere die Polsterung weiterhin hart kodiert, muesste
+ * sie bei jedem Versionsbump mit anderer Ziffernzahl (z.B. "5.5" -> "5.10")
+ * erneut von Hand nachgezaehlt werden, genau das wiederkehrende Muster
+ * hinter den Breiten-Fixes in v4.7/v4.9/v4.11. Beide Helper gehen von
+ * reinem ASCII-Text aus (strlen == sichtbare Zeichenzahl); das Fuellzeichen
+ * selbst darf mehrbytig sein (UTF-8 "═"), da es zeichenweise (nicht
+ * byteweise) ausgegeben wird.
+ * ---------------------------------------------------------------------- */
+
+/* Zentriert `text` innerhalb einer Box mit fester Innenbreite `inner_w`
+ * (Leerzeichen-Polsterung, ungerader Rest wandert nach rechts) und gibt
+ * eine komplette "║ ... ║\n"-Zeile aus. */
+static void print_boxed_title(const char *text, int inner_w)
+{
+    int len = (int)strlen(text);
+    int pad = inner_w - len;
+    if (pad < 0) pad = 0;
+    int left  = pad / 2;
+    int right = pad - left;
+    printf("║%*s%s%*s║\n", left, "", text, right, "");
+}
+
+/* Zentriert `text` zwischen zwei "═"-Laeufen auf Gesamtbreite `total_w`
+ * (inkl. je einem Leerzeichen Abstand zum Text) und gibt die Zeile aus. */
+static void print_centered_rule(const char *text, int total_w)
+{
+    int len = (int)strlen(text);
+    int pad = total_w - len - 2; /* je 1 Leerzeichen links/rechts vom Text */
+    if (pad < 0) pad = 0;
+    int left  = pad / 2;
+    int right = pad - left;
+    for (int i = 0; i < left; i++)  fputs("═", stdout);
+    printf(" %s ", text);
+    for (int i = 0; i < right; i++) fputs("═", stdout);
+    putchar('\n');
 }
 
 /* Einheitliches Zeilenformat für "Recommended Tests" -- immer in derselben
@@ -3094,10 +3178,14 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         for (int i = 0; i < NUM_TESTS; i++) ntests += test_mask[i];
         int total_mins = (*test_secs * ntests * *passes) / 60;
 
+        char menu_title[80];
+        snprintf(menu_title, sizeof(menu_title),
+                 "RAMpage Memory Stress Test  v%s", RAMPAGE_VERSION);
+
         print_logo();
-        printf("\n" COL_BOLD COL_CYAN
-               "════════════════════════════════════ RAMpage Memory Stress Test ════════════════════════════════════\n"
-               COL_RESET "\n");
+        printf("\n" COL_BOLD COL_CYAN);
+        print_centered_rule(menu_title, 100);
+        printf(COL_RESET "\n");
 
         printf(COL_BOLD "System\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
@@ -3347,10 +3435,13 @@ int main(int argc, char **argv)
     for (int i = 0; i < NUM_TESTS; i++) ntests += test_mask[i];
     int total_mins = (test_secs * ntests * passes) / 60;
 
+    char banner_title[64];
+    snprintf(banner_title, sizeof(banner_title),
+             "RAMpage - RAM Stability Tester  v%s", RAMPAGE_VERSION);
     printf(COL_BOLD COL_CYAN
-           "╔══════════════════════════════════════════════════╗\n"
-           "║          RAMpage – RAM Stability Tester          ║\n"
-           "╚══════════════════════════════════════════════════╝\n"
+           "╔══════════════════════════════════════════════════╗\n");
+    print_boxed_title(banner_title, 50);
+    printf("╚══════════════════════════════════════════════════╝\n"
            COL_RESET);
     printf("  Threads    : %d\n", nthreads);
     printf("  Buffer     : %.1f GiB  (%d%% of free RAM)\n",
@@ -3423,7 +3514,7 @@ int main(int argc, char **argv)
             int    gbps_hist_n   = 0;
             int    gbps_hist_pos = 0;
 
-            print_progress(pass, passes, TESTS[ti].name, 0, test_secs, 0.0);
+            print_progress(pass, passes, TESTS[ti].name, 0, test_secs, 0.0, 0);
 
             for (int t = 0; t < nthreads; t++)
                 pthread_create(&tids[t], NULL, thread_worker, &works[t]);
@@ -3449,7 +3540,7 @@ int main(int argc, char **argv)
                 double smoothed_gbps = (gbps_hist_n > 0) ? sum / gbps_hist_n : 0.0;
 
                 print_progress(pass, passes, TESTS[ti].name,
-                               elapsed, (double)test_secs, smoothed_gbps);
+                               elapsed, (double)test_secs, smoothed_gbps, 0);
             }
 
             for (int t = 0; t < nthreads; t++)
@@ -3472,15 +3563,29 @@ int main(int argc, char **argv)
             g_summary[ti].errors         += (g_errors - errors_before_test);
             g_summary[ti].ran             = 1;
 
+            /* v5.5: g_stop ist an dieser Stelle NUR dann noch gesetzt, wenn
+             * log_error() waehrend dieses Tests tatsaechlich einen Fehler
+             * gemeldet hat (ein normal bis test_secs durchgelaufener Test
+             * setzt g_stop nie - siehe die Testfunktionen, deren
+             * do-while-Schleife bei erreichtem deadline_passed() einfach
+             * sauber endet). Damit laesst sich hier zuverlaessig erkennen,
+             * ob dieser Testlauf vorzeitig abgebrochen wurde. */
+            int stopped_early = g_stop;
+
             print_progress(pass, passes, TESTS[ti].name,
-                           total_elapsed_test, (double)test_secs, avg_gbps);
+                           total_elapsed_test, (double)test_secs, avg_gbps,
+                           stopped_early);
             /* v5.1: die frühere Extra-Zeile "Ø X.X GB/s ueber Ys" wurde auf
              * User-Wunsch entfernt (zweizeilige Optik pro Test, siehe
              * Screenshot) - reines \n schliesst die \r-basierte
              * Progress-Zeile sauber ab, ohne dass der naechste Test sie
              * ueberschreibt. avg_gbps/total_elapsed_test landen weiterhin
-             * vollstaendig im Pro-Test-Log-Block direkt darunter. */
-            printf("\n");
+             * vollstaendig im Pro-Test-Log-Block direkt darunter.
+             * v5.5: im ABORTED-Fall bringt print_progress() das
+             * abschliessende \n bereits selbst mit (siehe dort) - hier
+             * daher nur noch im regulaeren Fall noetig, sonst gaebe es
+             * eine leere Zusatzzeile. */
+            if (!stopped_early) printf("\n");
 
             /* Pro-Test-Block ins Log, auf User-/Kollegen-Wunsch: bisher
              * stand im Log NUR die STATUS-Tabelle (nur bei Fehlern befuellt)

@@ -3,6 +3,28 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.5  -  Version number in the header, console race fix
+--------------------------------------------------------------------------------
+  - New central RAMPAGE_VERSION macro, shown in the menu title line, startup
+    banner, and help text. Both title lines now use strlen()-based runtime
+    centering (print_boxed_title(), print_centered_rule()) instead of hard-
+    coded padding, so future version bumps with a different digit count don't
+    shift the width.
+  - Bugfix: interleaved console output on Windows - the main thread wrote the
+    progress line to stdout without synchronization while log_error() wrote to
+    stderr from a worker thread at the same time. Fix: print_progress() now
+    holds the same g_mutex as log_error() during console output, plus
+    fflush(stdout) before and fflush(stderr) after the [FAIL] block.
+  - UX fix: after a test stopped early due to an error, a second, nearly
+    identical progress line used to appear. Fix: new `aborted` parameter for
+    print_progress(), shows a red "ABORTED" tag instead of the remaining-time
+    countdown on early stop.
+  - Compiler-warning fix: removed the unused variable "iter" in
+    test_fabricchain (mirrors the WalkBit fix in v2.13) - the FabChain chain
+    is fixed for the entire process lifetime by v5.0 design, so iter never had
+    any effect.
+
+--------------------------------------------------------------------------------
 v5.4  -  Errors now stop only the current test, results table
 --------------------------------------------------------------------------------
   - Progress bar shortened from 20 to 12 characters - divides cleanly into
