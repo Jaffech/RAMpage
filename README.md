@@ -156,15 +156,15 @@ confusing than a clear "nothing here").
 | 0  | DepChain    | Latency marginal | tCL +2 / tRCD +1 | - | - | - |
 | 1  | PtrChase    | Latency marginal | tCL +2 / tRCD +1 | - | - | - |
 | 2  | RefreshStr  | Retention (temperature-dependent) | tREFI -5000 | - | Lower RAM temperature (airflow) | - |
-| 3  | BitReversal | Address-bit error, dual-channel interleave issue | tRRD_S/tRRD_L +1 and tFAW +4 | Slightly raise VDDIO/VDD(Q) | - | - |
+| 3  | BitReversal | Address-bit error, dual-channel interleave issue | tRRD_S/tRRD_L +2 and tFAW +8 | Slightly raise VDDIO/VDD(Q) | - | - |
 | 4  | RMWStorm    | Write-combining buffer error | tWR +6 | - | - | - |
-| 5  | HammerStorm | IMC command-queue overflow | tRRD_S/tRRD_L +1 and tFAW +4 | - | - | - |
+| 5  | HammerStorm | IMC command-queue overflow | tRRD_S/tRRD_L +2 and tFAW +8 | - | - | - |
 | 6  | CacheEvict  | Write-back timing issue | tWTR_S +2 / tWTR_L +2 | - | - | - |
 | 7  | WriteStorm  | IMC write-queue overflow under sustained write pressure | tWR +6 / tWTR_S +2 / tWTR_L +2 | - | - | - |
 | 8  | FabChain    | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
 | 9  | LLCThrash   | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
 | 10 | ShareStorm  | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
-| 11 | BusTurn     | Bus collision on direction switch | tRDWR / tWRRD +1 | - | - | - |
+| 11 | BusTurn     | Bus collision on direction switch | tRDWR / tWRRD +2 | - | - | - |
 | 12 | FabricFld   | FCLK marginal — Fabric unstable/in error correction | - | Raise VDDCR_SOC | Lower FCLK clock | - |
 | 13 | ProdCons    | FCLK marginal — Fabric unstable/in error correction | - | Raise VDDCR_SOC | Lower FCLK clock | - |
 | 14 | RdRdStr     | Bus collision on tightly consecutive reads (sub-channel/rank switch) | tRDRD_SC/SCL/SD/DD +1 | - | - | - |
@@ -172,7 +172,7 @@ confusing than a clear "nothing here").
 | 16 | BankConfl   | Precharge/activate cycle too short under repeated access to the same bank | tRP/tRAS +1 and tRC +1/2 | - | - | - |
 | 17 | TLBStress   | General data corruption under combined page-walk + data access | tCL/tRCD/tRP +1 | Slightly raise VDD(Q) | - | - |
 | 18 | SeqStorm    | Refresh cycle too short — IMC write buffer overflows during the refresh pause | tRFC +15 | - | - | - |
-| 19 | RowCross    | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_S/tRRD_L +1, possibly tFAW +4 | - | - | - |
+| 19 | RowCross    | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8 | - | - | - |
 | 20 | TwoLane     | Sub-channel synchronization error (DDR5 2×32-bit IMC) | Align sub-channel timings | Slightly raise VDDQ/VDDIO_MEM | - | - |
 | 21 | Hammer      | Refresh marginal (retention) under isolated hammering | tREFI -5000 | - | Lower RAM temperature (airflow) | - |
 | 22 | Random      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - | - |

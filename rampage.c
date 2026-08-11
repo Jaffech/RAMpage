@@ -38,7 +38,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.5"
+#define RAMPAGE_VERSION "5.6"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -117,6 +117,38 @@ static int ram_get_ncpus(void)
     GetSystemInfo(&si);
     int n = (int)si.dwNumberOfProcessors;
     return n > 0 ? n : 1;
+}
+
+/* v5.6: L3-Cache-Groesse fuer den System-Info-Header im Error-Log. Kein
+ * direkter CPUID-Aufruf noetig - GetLogicalProcessorInformation() (seit
+ * Windows XP SP3/Vista verfuegbar, keine zusaetzliche Lib noetig) liefert
+ * ein Array von SYSTEM_LOGICAL_PROCESSOR_INFORMATION-Eintraegen, darunter
+ * je einen CACHE_DESCRIPTOR pro Cache-Level/Core-Gruppe. Erster Aufruf mit
+ * NULL-Buffer liefert die benoetigte Groesse (Windows-uebliches Zwei-Schritt-
+ * Muster), da die Anzahl der Eintraege von der CPU-Topologie abhaengt. */
+static size_t ram_get_l3_cache_bytes(void)
+{
+    DWORD len = 0;
+    GetLogicalProcessorInformation(NULL, &len);
+    if (len == 0) return 0;
+
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION *buf =
+        (SYSTEM_LOGICAL_PROCESSOR_INFORMATION *)malloc(len);
+    if (!buf) return 0;
+
+    size_t result = 0;
+    if (GetLogicalProcessorInformation(buf, &len)) {
+        DWORD count = len / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION);
+        for (DWORD i = 0; i < count; i++) {
+            if (buf[i].Relationship == RelationCache &&
+                buf[i].Cache.Level == 3) {
+                result = buf[i].Cache.Size;
+                break;
+            }
+        }
+    }
+    free(buf);
+    return result;
 }
 
 static void ram_set_thread_affinity(int cpu_id)
@@ -238,6 +270,47 @@ static int ram_get_ncpus(void)
 {
     int n = get_nprocs();
     return n > 0 ? n : 1;
+}
+
+/* v5.6: L3-Cache-Groesse fuer den System-Info-Header im Error-Log. Kein
+ * Syscall dafuer verfuegbar -> sysfs: /sys/devices/system/cpu/cpu0/cache/
+ * enthaelt einen indexN-Ordner pro Cache-Level dieser CPU (Reihenfolge nicht
+ * garantiert, z.B. index0=L1d, index1=L1i, index2=L2, index3=L3 ist nur die
+ * uebliche, keine feste Zuordnung) - daher ueber alle Indizes iterieren und
+ * den mit level=3 suchen statt einen festen Index anzunehmen. Das size-File
+ * dort hat ein Format wie "32768K" oder "1M" (Einheit als letztes Zeichen). */
+static size_t ram_get_l3_cache_bytes(void)
+{
+    for (int idx = 0; idx < 10; idx++) {
+        char path[128];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu0/cache/index%d/level", idx);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int level = 0;
+        int ok = (fscanf(f, "%d", &level) == 1);
+        fclose(f);
+        if (!ok || level != 3) continue;
+
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu0/cache/index%d/size", idx);
+        f = fopen(path, "r");
+        if (!f) continue;
+        char buf[32] = {0};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        if (n == 0) continue;
+
+        char *end = NULL;
+        double val = strtod(buf, &end);
+        if (!end || end == buf || val <= 0) continue;
+        size_t mult = 1;
+        if (*end == 'K' || *end == 'k') mult = 1024UL;
+        else if (*end == 'M' || *end == 'm') mult = 1024UL * 1024;
+        else if (*end == 'G' || *end == 'g') mult = 1024UL * 1024 * 1024;
+        return (size_t)(val * (double)mult);
+    }
+    return 0;
 }
 
 static void ram_set_thread_affinity(int cpu_id)
@@ -619,7 +692,13 @@ static unsigned        g_errlog_idx = 0;
 static int             g_passes     = DEFAULT_PASSES;
 static int             g_test_secs  = DEFAULT_TEST_SECS;
 static FILE           *g_logfile    = NULL;
-static const char     *g_logpath    = "rampage_errors.log";
+/* v5.6: statischer Dateiname ersetzt durch einen mit Zeitstempel versehenen
+ * (siehe main(), Format "errorlog_DDMMYY_HHMM.log") - verhindert, dass ein
+ * neuer Lauf den Log eines vorherigen Laufs stillschweigend ueberschreibt,
+ * und macht die Datei ohne Blick auf die Dateisystem-Metadaten zeitlich
+ * einordenbar. "rampage_errors.log" als Fallback, falls strftime() aus
+ * irgendeinem Grund fehlschlaegt. */
+static char             g_logpath[64] = "rampage_errors.log";
 static volatile uint64_t g_iter_done  = 0;
 static volatile uint64_t g_bytes_done = 0; /* fuer GB/s-Anzeige - reale gelesene+geschriebene Bytes */
 static volatile uint64_t g_iter_total = 0;
@@ -717,13 +796,13 @@ static const DiagEntry DIAGNOSIS[] = {
                        "tCL +2 / tRCD +1",
                        "", "", "" },
     { "BitReversal",  "Adressbit-Fehler, Dual-Channel-Interleave-Problem",
-                       "tRRD_S/tRRD_L +1 und tFAW +4",
+                       "tRRD_S/tRRD_L +2 und tFAW +8",
                        "VDDIO/VDD(Q) leicht erhoehen", "", "" },
     { "RMWStorm",     "Write-Combining-Buffer-Fehler",
                        "tWR +6",
                        "", "", "" },
     { "HammerStorm",  "IMC-Command-Queue-Ueberlauf",
-                       "tRRD_S/tRRD_L +1 und tFAW +4",
+                       "tRRD_S/tRRD_L +2 und tFAW +8",
                        "", "", "" },
     { "CacheEvict",   "Write-Back-Timing-Problem",
                        "tWTR_S +2 / tWTR_L +2",
@@ -750,7 +829,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "tREFI -5000",
                        "", "RAM-Temperatur senken (Airflow)", "" },
     { "BusTurn",      "Bus-Kollision bei Richtungswechsel",
-                       "tRDWR / tWRRD +1",
+                       "tRDWR / tWRRD +2",
                        "", "", "" },
     { "RdRdStr",      "Bus-Kollision bei dicht aufeinanderfolgenden Reads (Sub-Channel-/Rank-Wechsel)",
                        "tRDRD_SC/SCL/SD/DD +1",
@@ -771,7 +850,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "tRFC +15",
                        "", "", "" },
     { "RowCross",     "Row-Aktivierungsrate zu hoch - Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt",
-                       "tRAS/tRC +1, tRRD_S/tRRD_L +1, ggf. tFAW +4",
+                       "tRAS/tRC +1, tRRD_S/tRRD_L +2, ggf. tFAW +8",
                        "", "", "" },
     { "TwoLaneHi",    "Sub-Channel-Synchronisationsfehler (DDR5 2x32-bit-IMC)",
                        "Sub-Channel-Timings angleichen",
@@ -3272,6 +3351,20 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = !is_fclk_test(i);
             active_preset = "Non-FCLK Tests";
             continue;
+        case 42: /* nicht im Menue gelistet, persoenliches Preset */
+            *mem_pct   = DEFAULT_MEM_PERCENT;
+            *passes    = 1;
+            *test_secs = 180;
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
+            active_preset = "Preset 42 Setup";
+            continue;
+        case 69: /* nicht im Menue gelistet, persoenliches Preset */
+            *mem_pct   = DEFAULT_MEM_PERCENT;
+            *passes    = 2;
+            *test_secs = 120;
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
+            active_preset = "Setting 69";
+            continue;
         case 6:
             printf("\n" COL_BOLD "Available tests:\n" COL_RESET);
             for (int i = 0; i < NUM_TESTS; i++)
@@ -3402,6 +3495,21 @@ int main(int argc, char **argv)
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
 
+    /* v5.6: Dateiname mit Zeitstempel statt fixem "rampage_errors.log" -
+     * Format "errorlog_DDMMYY_HHMM.log" (Tag/Monat/Jahr, dann Stunde/Minute,
+     * jeweils 2-stellig). Faellt auf den in g_logpath vorbelegten Default
+     * zurueck, falls strftime() aus irgendeinem Grund 0 liefert (z.B. ein
+     * kaputtes Locale-Setup). */
+    {
+        time_t    now = time(NULL);
+        struct tm tm_info;
+        ram_localtime(&now, &tm_info);
+        char stamp[32];
+        if (strftime(stamp, sizeof(stamp), "%d%m%y_%H%M", &tm_info) > 0) {
+            snprintf(g_logpath, sizeof(g_logpath), "errorlog_%s.log", stamp);
+        }
+    }
+
     g_logfile = fopen(g_logpath, "w");
     if (!g_logfile) {
         fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
@@ -3409,6 +3517,32 @@ int main(int argc, char **argv)
     } else {
         time_t now = time(NULL);
         fprintf(g_logfile, "RAMpage started: %s", ctime(&now));
+
+        /* v5.6: Systeminfo (CPU/RAM/Cache) an den Log-Anfang - dieselben
+         * Werte, die auch im interaktiven Menue unter "System" stehen,
+         * damit ein spaeter betrachtetes Log-File auch ohne Screenshot des
+         * Menues nachvollziehbar ist, auf welcher Hardware ein Fehler
+         * auftrat. Fehlende Werte (z.B. Cache auf exotischen Systemen ohne
+         * lesbare sysfs-Cache-Topologie) werden als "unknown" statt eines
+         * falschen/erratenen Werts ausgegeben. */
+        char log_cpu[256];
+        ram_get_cpu_model(log_cpu, sizeof(log_cpu));
+        size_t log_ram_bytes   = ram_get_total_bytes();
+        size_t log_l3_bytes    = ram_get_l3_cache_bytes();
+
+        fprintf(g_logfile, "CPU : %s\n", log_cpu);
+        if (log_ram_bytes > 0)
+            fprintf(g_logfile, "RAM : %.1f GB\n",
+                    (double)log_ram_bytes / (1000.0 * 1000 * 1000));
+        else
+            fprintf(g_logfile, "RAM : unknown\n");
+        if (log_l3_bytes > 0)
+            fprintf(g_logfile, "Cache: %.1f MB L3\n",
+                    (double)log_l3_bytes / (1024.0 * 1024));
+        else
+            fprintf(g_logfile, "Cache: unknown\n");
+        fprintf(g_logfile, "\n");
+
         fprintf(g_logfile, "%-6s  %-4s  %-12s  %-18s  %-18s  %-18s\n",
                 "STATUS", "T#", "Test", "Offset", "Expected", "Got");
         fflush(g_logfile);

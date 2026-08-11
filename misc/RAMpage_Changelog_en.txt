@@ -3,6 +3,28 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.6  -  Timing corrections, system info + timestamp in the error log
+--------------------------------------------------------------------------------
+  - tRRD_S/tRRD_L fix suggestions (BitReversal, HammerStorm, RowCross)
+    corrected from +1 to +2, mirroring the v3.5 correction. tFAW must always
+    move with it (tFAW >= 4x tRRD_S), so it was adjusted from +4 to +8 in
+    each case.
+  - tRDWR/tWRRD suggestion for BusTurn likewise corrected from +1 to +2.
+  - The error-log filename now carries a timestamp instead of the fixed name
+    "rampage_errors.log" - format errorlog_DDMMYY_HHMM.log (e.g.
+    errorlog_250726_1832.log for 25 July 2026 at 18:32), generated at program
+    start via strftime(). Prevents silently overwriting a previous run log and
+    lets the file be dated without relying on filesystem metadata.
+  - New system-info header at the top of the log (CPU model, RAM size, L3
+    cache size) - the same values already shown under "System" in the
+    interactive menu, so a log viewed later can be tied to its hardware
+    without a screenshot of the menu. New platform function
+    ram_get_l3_cache_bytes(): on Linux via
+    /sys/devices/system/cpu/cpu0/cache/indexN/{level,size} (iterates over all
+    indices, assumes no fixed mapping), on Windows via
+    GetLogicalProcessorInformation() with RelationCache/Level==3.
+
+--------------------------------------------------------------------------------
 v5.5  -  Version number in the header, console race fix
 --------------------------------------------------------------------------------
   - New central RAMPAGE_VERSION macro, shown in the menu title line, startup

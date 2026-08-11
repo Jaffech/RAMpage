@@ -157,15 +157,15 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 | 0  | DepChain    | Latenz-Marginal | tCL +2 / tRCD +1 | - | - | - |
 | 1  | PtrChase    | Latenz-Marginal | tCL +2 / tRCD +1 | - | - | - |
 | 2  | RefreshStr  | Retention (temperaturabhängig) | tREFI -5000 | - | RAM-Temperatur senken (Airflow) | - |
-| 3  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +1 und tFAW +4 | VDDIO/VDD(Q) leicht erhöhen | - | - |
+| 3  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tRRD_S/tRRD_L +2 und tFAW +8 | VDDIO/VDD(Q) leicht erhöhen | - | - |
 | 4  | RMWStorm    | Write-Combining-Buffer-Fehler | tWR +6 | - | - | - |
-| 5  | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +1 und tFAW +4 | - | - | - |
+| 5  | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +2 und tFAW +8 | - | - | - |
 | 6  | CacheEvict  | Write-Back-Timing-Problem | tWTR_S +2 / tWTR_L +2 | - | - | - |
 | 7  | WriteStorm  | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6 / tWTR_S +2 / tWTR_L +2 | - | - | - |
 | 8  | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
 | 9  | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
 | 10 | ShareStorm  | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
-| 11 | BusTurn     | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +1 | - | - | - |
+| 11 | BusTurn     | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - | - |
 | 12 | FabricFld   | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
 | 13 | ProdCons    | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
 | 14 | RdRdStr     | Bus-Kollision bei dicht aufeinanderfolgenden Reads (Sub-Channel-/Rank-Wechsel) | tRDRD_SC/SCL/SD/DD +1 | - | - | - |
@@ -173,7 +173,7 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 | 16 | BankConfl   | Precharge/Activate-Zyklus zu kurz bei wiederholtem Zugriff auf dieselbe Bank | tRP/tRAS +1 und tRC +1/2 | - | - | - |
 | 17 | TLBStress   | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | tCL/tRCD/tRP +1 | VDD(Q) leicht erhöhen | - | - |
 | 18 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über | tRFC +15 | - | - | - |
-| 19 | RowCross    | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_S/tRRD_L +1, ggf. tFAW +4 | - | - | - |
+| 19 | RowCross    | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_S/tRRD_L +2, ggf. tFAW +8 | - | - | - |
 | 20 | TwoLane     | Sub-Channel-Synchronisationsfehler (DDR5 2×32-bit-IMC) | Sub-Channel-Timings angleichen | VDDQ/VDDIO_MEM leicht erhöhen | - | - |
 | 21 | Hammer      | Refresh-Marginal (Retention) unter isoliertem Hammering | tREFI -5000 | - | RAM-Temperatur senken (Airflow) | - |
 | 22 | Random      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - | - |
