@@ -273,6 +273,12 @@ static void ram_localtime(const time_t *t, struct tm *out)
 #define CACHE_LINE              64
 #define DRAM_ROW                4096    /* assumed DRAM row size in bytes   */
 
+/* v5.4: 20 -> 12 Zeichen, spart Platz in der Fortschrittszeile. 12 wurde
+ * bewusst gewaehlt, weil es sich sauber in gaengige Testlaengen teilt
+ * (60/120/180/240/300s, ...) -- bei 120s z.B. kommt alle 10s ein neues #
+ * dazu, bei 300s alle 25s. */
+#define PROGRESS_BAR_WIDTH      12
+
 /* Fixe Arbeitsfenster fuer die row-/bank-sensitiven Tests (v5.0).
  *
  * Hintergrund: TM5/anta777 ("Ryzen3D DDR5", "Absolut") allokiert zwar
@@ -568,8 +574,34 @@ typedef struct {
     int       use_deadline;
 } ThreadCtx;
 
+/* v5.4: Pro-Test-Zusammenfassung fuer die abschliessende Ergebnistabelle.
+ * Wird ueber alle Passes hinweg aufsummiert (ein Test kann in mehreren
+ * Passes laufen) -- total_bytes/total_duration ergibt damit den echten
+ * Durchschnittsdurchsatz ueber die gesamte Laufzeit des Tests, nicht nur
+ * den letzten Pass. */
+typedef struct {
+    double   total_duration;  /* Summe Testlaufzeit ueber alle Passes (s) */
+    double   total_bytes;     /* Summe gelesener+geschriebener Bytes      */
+    uint64_t errors;          /* Summe der Fehler ueber alle Passes       */
+    int      ran;             /* wurde dieser Test mindestens 1x ausgefuehrt */
+} TestSummary;
+
 /* Global state */
-static volatile int    g_stop       = 0;
+/* v5.4: g_stop ist jetzt bewusst TEST-lokal statt lauf-global -- jeder
+ * Testfunktion prueft weiterhin `!g_stop` in ihrer Schleife, aber main()
+ * setzt g_stop vor jedem neuen Test explizit auf 0 zurueck (siehe
+ * Testschleife weiter unten). Ein Fehler stoppt damit nur noch den
+ * GERADE LAUFENDEN Test, nicht mehr den kompletten restlichen Lauf.
+ * Hintergrund: gerade die vorderen, haertesten Tests (DepChain, PtrChase,
+ * ...) triggern gelegentlich Fehler, die mit den eigentlich fehlerhaften
+ * Timings/Settings gar nichts zu tun haben -- der Test, der die
+ * tatsaechliche Ursache aufgedeckt haette, kam bisher nie mehr dran, weil
+ * der gesamte Lauf schon vorher abgebrochen wurde.
+ * g_interrupted ist NEU und bleibt reserviert fuer einen echten
+ * Nutzerabbruch (Ctrl+C/SIGTERM, siehe sig_handler) -- der stoppt
+ * weiterhin den GESAMTEN Lauf inkl. aller noch ausstehenden Tests/Passes. */
+static volatile int    g_stop        = 0;
+static volatile int    g_interrupted = 0;
 static uint64_t        g_errors     = 0;
 static pthread_mutex_t g_mutex      = PTHREAD_MUTEX_INITIALIZER;
 static Error           g_errlog[MAX_ERRORS];
@@ -869,12 +901,14 @@ static void print_progress(int pass, int total_passes, const char *test,
 {
     int pct = (total_secs > 0) ? (int)(elapsed / total_secs * 100.0) : 0;
     if (pct > 100) pct = 100;
-    int bar = pct / 5;
+    /* pct/5 ging bei 20 Zeichen glatt auf; bei 12 Zeichen (100/12 = 8.33)
+     * rundet reines pct/N zu ungleichmaessig, daher ueber pct*WIDTH/100. */
+    int bar = pct * PROGRESS_BAR_WIDTH / 100;
     int remaining = (int)(total_secs - elapsed);
     if (remaining < 0) remaining = 0;
 
     printf("\r  Pass %d/%d  [", pass, total_passes);
-    for (int i = 0; i < 20; i++) putchar(i < bar ? '#' : '.');
+    for (int i = 0; i < PROGRESS_BAR_WIDTH; i++) putchar(i < bar ? '#' : '.');
     printf("] %3d%%  %-10s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
            pct, test, remaining,
            g_errors ? COL_RED : COL_GREEN, g_errors, COL_RESET, gbps);
@@ -2884,6 +2918,11 @@ static const struct {
 };
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
 
+/* v5.4: Pro-Test-Zusammenfassung fuer die abschliessende Ergebnistabelle,
+ * indiziert wie TESTS[] selbst. Global (statisch nullinitialisiert), da
+ * ueber alle Passes hinweg aufsummiert wird. */
+static TestSummary g_summary[NUM_TESTS];
+
 /* =========================================================================
  * Thread worker
  * ========================================================================= */
@@ -2908,7 +2947,8 @@ static void *thread_worker(void *arg)
 static void sig_handler(int sig)
 {
     (void)sig;
-    g_stop = 1;
+    g_stop        = 1;
+    g_interrupted = 1; /* im Gegensatz zu einem Testfehler: stoppt den GESAMTEN Lauf */
     printf("\n" COL_YELLOW "[!] Interrupted – finalising…" COL_RESET "\n");
 }
 
@@ -3333,11 +3373,19 @@ int main(int argc, char **argv)
 
     double ts_start = now_secs();
 
-    for (int pass = 1; pass <= passes && !g_stop; pass++) {
+    for (int pass = 1; pass <= passes && !g_interrupted; pass++) {
         printf(COL_BOLD "  Pass %d / %d\n" COL_RESET, pass, passes);
 
-        for (int ti = 0; ti < NUM_TESTS && !g_stop; ti++) {
+        for (int ti = 0; ti < NUM_TESTS && !g_interrupted; ti++) {
             if (!test_mask[ti]) continue;
+
+            /* v5.4: g_stop vor JEDEM Test zuruecksetzen -- ein Fehler im
+             * vorherigen Test darf den naechsten nicht sofort wieder
+             * abbrechen (die Testfunktionen wuerden mit g_stop==1 gar
+             * nicht erst in ihre Schleife eintreten). Bei einem echten
+             * Nutzerabbruch (g_interrupted) wird diese Zeile ohnehin nicht
+             * mehr erreicht, da die Schleifenbedingung oben bereits greift. */
+            g_stop = 0;
 
             struct timespec deadline;
             make_deadline(&deadline, test_secs);
@@ -3416,6 +3464,14 @@ int main(int argc, char **argv)
             double   avg_gbps      = (total_elapsed_test > 0)
                 ? (double)bytes_final / total_elapsed_test / 1e9 : 0.0;
 
+            /* v5.4: Ergebnis dieses Testlaufs in die Pro-Test-Summary
+             * aufsummieren (ueber alle Passes hinweg) -- Grundlage fuer die
+             * abschliessende Test/Errors/Speed-Tabelle am Programmende. */
+            g_summary[ti].total_duration += total_elapsed_test;
+            g_summary[ti].total_bytes    += (double)bytes_final;
+            g_summary[ti].errors         += (g_errors - errors_before_test);
+            g_summary[ti].ran             = 1;
+
             print_progress(pass, passes, TESTS[ti].name,
                            total_elapsed_test, (double)test_secs, avg_gbps);
             /* v5.1: die frühere Extra-Zeile "Ø X.X GB/s ueber Ys" wurde auf
@@ -3452,16 +3508,43 @@ int main(int argc, char **argv)
 
     double total_elapsed = now_secs() - ts_start;
 
+    /* v5.4: die RESULTS-Kurzuebersicht (Duration/Total errors/PASS-FAIL)
+     * steht jetzt als UEBERSCHRIFT ganz oben, gefolgt von der neuen
+     * Pro-Test-Tabelle (Test/Errors/Speed) und erst danach -- falls
+     * vorhanden -- dem detaillierten Fehlerlog. Vorher stand die
+     * RESULTS-Box am Ende, was bei vielen Tests/Fehlern erst nach viel
+     * Scrollen sichtbar war. */
     printf("\n");
     printf(COL_BOLD "══════════════════════ RESULTS ════════════════════════\n"
            COL_RESET);
     printf("  Duration    : %.1f min  (%.0f s)\n",
            total_elapsed/60.0, total_elapsed);
     printf("  Total errors: ");
-    if (g_errors == 0) {
+    if (g_errors == 0)
         printf(COL_GREEN "0  – PASS\n" COL_RESET);
-    } else {
+    else
         printf(COL_RED "%" PRIu64 "  – FAIL\n" COL_RESET, g_errors);
+    printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
+           COL_RESET);
+
+    /* Pro-Test-Zusammenfassung: nur Tests auflisten, die tatsaechlich
+     * gelaufen sind (test_mask kann einzelne Tests ausgeschlossen haben).
+     * Speed = Gesamt-Bytes / Gesamt-Zeit ueber alle Passes hinweg (echter
+     * Durchschnitt, keine Momentanmessung). */
+    printf("\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
+    for (int i = 0; i < NUM_TESTS; i++) {
+        if (!g_summary[i].ran) continue;
+        double gbps = (g_summary[i].total_duration > 0)
+            ? g_summary[i].total_bytes / g_summary[i].total_duration / 1e9
+            : 0.0;
+        printf("  %-12s  %s%8" PRIu64 "%s  %9.1f GB/s\n",
+               TESTS[i].name,
+               g_summary[i].errors ? COL_RED : COL_GREEN,
+               g_summary[i].errors, COL_RESET,
+               gbps);
+    }
+
+    if (g_errors > 0) {
         printf("\n  Error log (first %u):\n", g_errlog_idx);
         printf("  %-4s  %-12s  %-18s  %-18s  %-18s\n",
                "T#", "Test", "Offset", "Expected", "Got");
@@ -3473,8 +3556,6 @@ int main(int argc, char **argv)
                    g_errlog[i].expected, g_errlog[i].actual);
         }
     }
-    printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
-           COL_RESET);
 
     if (g_logfile) {
         if (g_errors == 0)

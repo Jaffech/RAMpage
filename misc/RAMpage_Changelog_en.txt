@@ -3,6 +3,23 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.4  -  Errors now stop only the current test, results table
+--------------------------------------------------------------------------------
+  - Progress bar shortened from 20 to 12 characters - divides cleanly into
+    common test durations (60/120/180/240/300s), a new # every 10s at 120s.
+    `bar = pct/5` replaced with `bar = pct*WIDTH/100` (100/12 doesn't divide
+    evenly).
+  - g_stop is now test-scoped instead of run-global: main() resets it before
+    every new test, so an error now only ends the test currently running
+    instead of aborting the entire remaining run. A new g_interrupted flag
+    takes over the old run-global role exclusively for Ctrl+C/SIGTERM.
+  - New results table at program end: Test/Errors/Speed per test, summed
+    across all passes. New TestSummary struct and global g_summary[] array,
+    indexed like TESTS[]. The compact RESULTS overview now appears as a
+    heading at the top, followed by the per-test table and - if present - the
+    detailed error log.
+
+--------------------------------------------------------------------------------
 v5.3  -  DIAGNOSIS[] table decluttered
 --------------------------------------------------------------------------------
   - The "Suspected Cause" column was redundant with the "Timings" column for

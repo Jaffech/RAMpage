@@ -3,6 +3,24 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.4  -  Fehlerstopp jetzt pro Test, Ergebnistabelle
+--------------------------------------------------------------------------------
+  - Progress-Bar von 20 auf 12 Zeichen verkürzt - teilt sich sauber in
+    gängige Testlängen (60/120/180/240/300s), bei 120s ein # alle 10s. `bar
+    = pct/5` durch `bar = pct*WIDTH/100` ersetzt (100/12 geht nicht glatt
+    auf).
+  - g_stop ist jetzt TEST-lokal statt lauf-global: main() setzt es vor jedem
+    neuen Test zurück, ein Fehler beendet dadurch nur noch den gerade
+    laufenden Test statt den kompletten restlichen Lauf abzubrechen. Neues
+    Flag g_interrupted übernimmt die alte lauf-globale Rolle exklusiv für
+    Ctrl+C/SIGTERM.
+  - Neue Ergebnistabelle am Programmende: Test/Errors/Speed pro Test,
+    aufsummiert über alle Passes. Neue TestSummary-Struct und globales
+    g_summary[]-Array, indiziert wie TESTS[]. Die RESULTS-Kurzübersicht steht
+    jetzt als Überschrift ganz oben, gefolgt von der Pro-Test-Tabelle und -
+    falls vorhanden - dem detaillierten Fehlerlog.
+
+--------------------------------------------------------------------------------
 v5.3  -  DIAGNOSIS[]-Tabelle entschlackt
 --------------------------------------------------------------------------------
   - Die "Vermutung"-Spalte war bei mehreren Einträgen redundant zur
