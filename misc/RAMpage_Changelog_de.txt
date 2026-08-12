@@ -3,6 +3,34 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.7  -  Wandernder Cursor behoben, Programmausgabe komplett auf Englisch
+--------------------------------------------------------------------------------
+  - Bugfix "wandernder Cursor": auf Windows blieb ein sichtbar an der
+    Fortschrittszeile "entlangwandernder" Blink-Cursor stehen. Ursache: die
+    \r-basierte Live-Aktualisierung lässt den Konsolen-Cursor einfach dort
+    stehen, wo der letzte printf()-Aufruf endete. Fix: neue Makros
+    COL_HIDE_CURSOR/COL_SHOW_CURSOR (ANSI "\033[?25l"/"\033[?25h", läuft über
+    dieselbe ENABLE_VIRTUAL_TERMINAL_PROCESSING-Aktivierung wie COL_RED/
+    COL_GREEN) - Cursor wird EINMALIG vor der Pass-Schleife versteckt und
+    danach wieder eingeblendet, nicht bei jedem Progress-Refresh; deckt damit
+    auch einen per Ctrl+C unterbrochenen Lauf ab (g_interrupted fällt an
+    derselben Stelle durch). Ein sichtbarer Cursor während schneller
+    \r-Updates kann auf Legacy-Windows-Konsolen zusätzlichen Redraw-Aufwand
+    verursachen (Grund, warum Bibliotheken wie Python "rich" ihn während
+    Progress-Bars grundsätzlich ausblenden) - bei RAMpages 500ms-Refresh-Rate
+    ist der Effekt aber ohnehin nicht messbar, der Fix behebt primär die
+    Optik.
+  - Sichtbare Programmausgabe komplett auf Englisch vereinheitlicht (war
+    zuvor an mehreren Stellen Deutsch/Englisch gemischt): print_help() (dabei
+    auch einen veralteten Verweis auf "rampage_errors.log" korrigiert), die
+    "Vermutung:"/"Lösung:"-Labels im [FAIL]-Block zu "Cause:"/"Fix:" bzw.
+    "Suspected cause:"/"Possible fix:", und die komplette DIAGNOSIS[]-Tabelle
+    (Ursache-/Fix-Texte für alle 23 Tests) - deckungsgleich mit den bereits
+    vorhandenen Formulierungen aus README_en.md, nur Anzeigesprache geändert,
+    technische Werte unverändert. README_de.md bleibt deutsch, mit neuer
+    Hinweise-Zeile dazu.
+
+--------------------------------------------------------------------------------
 v5.6  -  Timing-Korrekturen, Systeminfo + Zeitstempel im Error-Log
 --------------------------------------------------------------------------------
   - tRRD_S/tRRD_L-Lösungsvorschläge (BitReversal, HammerStorm, RowCross) von

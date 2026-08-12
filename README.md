@@ -187,6 +187,10 @@ confusing than a clear "nothing here").
 
 - Root is not strictly required, but recommended (larger test buffer)
 - Close all other memory-intensive applications beforehand
+- **Program language:** The program's own visible output (menu, progress
+  display, help, `[FAIL]` block including cause/fix suggestion) has been
+  fully English since v5.7, regardless of which README language you're
+  reading.
 - Order: each pass runs through tests 0–22 completely, then pass 2 begins —
   this ensures thermal coverage (later passes run on warmed-up DIMMs)
 - RefreshStr (test 2) deliberately runs right after DepChain/PtrChase — per

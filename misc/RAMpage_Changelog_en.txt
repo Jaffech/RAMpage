@@ -3,6 +3,32 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.7  -  Fixed wandering cursor, program output now fully English
+--------------------------------------------------------------------------------
+  - Bugfix "wandering cursor": on Windows, a visibly "wandering" blinking
+    cursor rode along the progress line. Root cause:
+    the \r-based live update just leaves the console cursor wherever the
+    last printf() call ended. Fix: new macros COL_HIDE_CURSOR/
+    COL_SHOW_CURSOR (ANSI "\033[?25l"/"\033[?25h", runs through the same
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING opt-in as COL_RED/COL_GREEN) - the
+    cursor is hidden ONCE before the pass loop and shown again afterward,
+    not on every progress refresh; this also covers a Ctrl+C-interrupted run
+    (g_interrupted falls through to the same restore point). A visible
+    cursor during fast \r updates can add extra redraw overhead on legacy
+    Windows consoles (why libraries like Python's "rich" hide it during
+    progress bars as a rule) - at RAMpage's 500ms refresh rate the effect
+    isn't measurable either way, so the fix is primarily cosmetic.
+  - Visible program output fully unified to English (previously an
+    inconsistent mix of German and English in places): print_help() (also
+    fixed a stale reference to "rampage_errors.log" while at it), the
+    "Vermutung:"/"Loesung:" labels in the [FAIL] block to "Cause:"/"Fix:"
+    resp. "Suspected cause:"/"Possible fix:", and the full DIAGNOSIS[] table
+    (cause/fix text for all 23 tests) - matching the wording already present
+    in README_en.md, only the display language changed, technical values
+    unchanged. README_de.md stays German, with a new note in Hinweise about
+    this.
+
+--------------------------------------------------------------------------------
 v5.6  -  Timing corrections, system info + timestamp in the error log
 --------------------------------------------------------------------------------
   - tRRD_S/tRRD_L fix suggestions (BitReversal, HammerStorm, RowCross)

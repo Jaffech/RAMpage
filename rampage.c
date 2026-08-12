@@ -38,7 +38,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.6"
+#define RAMPAGE_VERSION "5.7"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -415,6 +415,17 @@ static void ram_localtime(const time_t *t, struct tm *out)
 #define COL_YELLOW  "\033[1;33m"
 #define COL_CYAN    "\033[1;36m"
 #define COL_BOLD    "\033[1m"
+/* v5.7: hides/shows the terminal's blinking text cursor. Windows users
+ * reported the console cursor visibly "flying along" the live progress
+ * line as it gets rewritten in place via '\r' every ~500ms - the cursor
+ * just sits wherever the last printf() left it, and the eye reads that as
+ * it "wandering" across the screen. Standard fix: hide it for the
+ * duration of the live-updating display, show it again afterwards. Works
+ * through the same ENABLE_VIRTUAL_TERMINAL_PROCESSING opt-in that already
+ * makes COL_RED/COL_GREEN/etc. work on Windows (see
+ * ram_enable_ansi_console()), so no extra platform code is needed. */
+#define COL_HIDE_CURSOR "\033[?25l"
+#define COL_SHOW_CURSOR "\033[?25h"
 /* v5.1: markiert die aktuell aktive Preset-Zeile im "Recommended Tests"-
  * Menue gruen. Erst als schwarzer Text auf gruenem Hintergrund umgesetzt,
  * in v5.2 auf User-Feedback ("davon bekommt man Augenschmerzen") auf
@@ -789,87 +800,87 @@ typedef struct {
 } DiagEntry;
 
 static const DiagEntry DIAGNOSIS[] = {
-    { "DepChain",     "Latenz-Marginal",
+    { "DepChain",     "Latency marginal",
                        "tCL +2 / tRCD +1",
                        "", "", "" },
-    { "PtrChase",     "Latenz-Marginal",
+    { "PtrChase",     "Latency marginal",
                        "tCL +2 / tRCD +1",
                        "", "", "" },
-    { "BitReversal",  "Adressbit-Fehler, Dual-Channel-Interleave-Problem",
-                       "tRRD_S/tRRD_L +2 und tFAW +8",
-                       "VDDIO/VDD(Q) leicht erhoehen", "", "" },
-    { "RMWStorm",     "Write-Combining-Buffer-Fehler",
+    { "BitReversal",  "Address-bit error, dual-channel interleave issue",
+                       "tRRD_S/tRRD_L +2 and tFAW +8",
+                       "Slightly raise VDDIO/VDD(Q)", "", "" },
+    { "RMWStorm",     "Write-combining buffer error",
                        "tWR +6",
                        "", "", "" },
-    { "HammerStorm",  "IMC-Command-Queue-Ueberlauf",
-                       "tRRD_S/tRRD_L +2 und tFAW +8",
+    { "HammerStorm",  "IMC command-queue overflow",
+                       "tRRD_S/tRRD_L +2 and tFAW +8",
                        "", "", "" },
-    { "CacheEvict",   "Write-Back-Timing-Problem",
+    { "CacheEvict",   "Write-back timing issue",
                        "tWTR_S +2 / tWTR_L +2",
                        "", "", "" },
-    { "WriteStorm",   "IMC-Write-Queue-Ueberlauf bei anhaltendem Schreibdruck",
+    { "WriteStorm",   "IMC write-queue overflow under sustained write pressure",
                        "tWR +6 / tWTR_S +2 / tWTR_L +2",
                        "", "", "" },
-    { "FabricFld",    "FCLK-Marginal - Fabric instabil/in Fehlerkorrektur",
+    { "FabricFld",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
-                       "VDDCR_SOC erhoehen", "FCLK-Takt senken", "" },
-    { "ProdCons",     "FCLK-Marginal - Fabric instabil/in Fehlerkorrektur",
+                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+    { "ProdCons",     "FCLK marginal - Fabric unstable/in error correction",
                        "",
-                       "VDDCR_SOC erhoehen", "FCLK-Takt senken", "" },
-    { "FabChain",     "FCLK-Marginal - Retry-Kapazitaet ueberschritten",
+                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+    { "FabChain",     "FCLK marginal - retry capacity exceeded",
                        "",
-                       "VDDCR_SOC erhoehen", "FCLK-Takt senken", "" },
-    { "LLCThrash",    "FCLK-Marginal - Retry-Kapazitaet ueberschritten",
+                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+    { "LLCThrash",    "FCLK marginal - retry capacity exceeded",
                        "",
-                       "VDDCR_SOC erhoehen", "FCLK-Takt senken", "" },
-    { "ShareStorm",   "FCLK-Marginal - Retry-Kapazitaet ueberschritten",
+                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+    { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
                        "",
-                       "VDDCR_SOC erhoehen", "FCLK-Takt senken", "" },
-    { "RefreshStr",   "Retention (temperaturabhaengig)",
+                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+    { "RefreshStr",   "Retention (temperature-dependent)",
                        "tREFI -5000",
-                       "", "RAM-Temperatur senken (Airflow)", "" },
-    { "BusTurn",      "Bus-Kollision bei Richtungswechsel",
+                       "", "Lower RAM temperature (airflow)", "" },
+    { "BusTurn",      "Bus collision on direction switch",
                        "tRDWR / tWRRD +2",
                        "", "", "" },
-    { "RdRdStr",      "Bus-Kollision bei dicht aufeinanderfolgenden Reads (Sub-Channel-/Rank-Wechsel)",
+    { "RdRdStr",      "Bus collision on tightly consecutive reads (sub-channel/rank switch)",
                        "tRDRD_SC/SCL/SD/DD +1",
                        "", "", "" },
-    { "WrWrStr",      "Bus-Kollision bei dicht aufeinanderfolgenden Writes (Sub-Channel-/Rank-Wechsel)",
+    { "WrWrStr",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
                        "tWRWR_SC/SCL/SD/DD +1",
                        "", "", "" },
-    { "BankConfl",    "Precharge/Activate-Zyklus zu kurz bei wiederholtem Zugriff auf dieselbe Bank",
-                       "tRP/tRAS +1 und tRC +1/2",
+    { "BankConfl",    "Precharge/activate cycle too short under repeated access to the same bank",
+                       "tRP/tRAS +1 and tRC +1/2",
                        "", "", "" },
-    { "TLBStress",    "Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff",
+    { "TLBStress",    "General data corruption under combined page-walk + data access",
                        "tCL/tRCD/tRP +1",
-                       "VDD(Q) leicht erhoehen", "", "" },
-    { "SeqStorm",     "Refresh-Zyklus zu kurz - IMC-Write-Buffer laeuft waehrend der Refresh-Pause ueber",
+                       "Slightly raise VDD(Q)", "", "" },
+    { "SeqStorm",     "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
                        "tRFC +15",
                        "", "", "" },
-    { "SeqStormInv",  "Refresh-Zyklus zu kurz - IMC-Write-Buffer laeuft waehrend der Refresh-Pause ueber",
+    { "SeqStormInv",  "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
                        "tRFC +15",
                        "", "", "" },
-    { "RowCross",     "Row-Aktivierungsrate zu hoch - Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt",
-                       "tRAS/tRC +1, tRRD_S/tRRD_L +2, ggf. tFAW +8",
+    { "RowCross",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
+                       "tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8",
                        "", "", "" },
-    { "TwoLaneHi",    "Sub-Channel-Synchronisationsfehler (DDR5 2x32-bit-IMC)",
-                       "Sub-Channel-Timings angleichen",
-                       "VDDQ/VDDIO_MEM leicht erhoehen", "", "" },
-    { "TwoLaneLo",    "Sub-Channel-Synchronisationsfehler (DDR5 2x32-bit-IMC)",
-                       "Sub-Channel-Timings angleichen",
-                       "VDDQ/VDDIO_MEM leicht erhoehen", "", "" },
-    { "TwoLaneSwHi",  "Sub-Channel-Synchronisationsfehler (DDR5 2x32-bit-IMC)",
-                       "Sub-Channel-Timings angleichen",
-                       "VDDQ/VDDIO_MEM leicht erhoehen", "", "" },
-    { "TwoLaneSwLo",  "Sub-Channel-Synchronisationsfehler (DDR5 2x32-bit-IMC)",
-                       "Sub-Channel-Timings angleichen",
-                       "VDDQ/VDDIO_MEM leicht erhoehen", "", "" },
-    { "Hammer",       "Refresh-Marginal (Retention) unter isoliertem Hammering",
+    { "TwoLaneHi",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+                       "Align sub-channel timings",
+                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+    { "TwoLaneLo",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+                       "Align sub-channel timings",
+                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+    { "TwoLaneSwHi",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+                       "Align sub-channel timings",
+                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+    { "TwoLaneSwLo",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+                       "Align sub-channel timings",
+                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+    { "Hammer",       "Refresh marginal (retention) under isolated hammering",
                        "tREFI -5000",
-                       "", "RAM-Temperatur senken (Airflow)", "" },
-    { "Random",       "Allgemeine Datenkorruption, breites Timing-Spektrum",
-                       "Primaere Timings lockern und Tests einzeln nachtesten",
-                       "VDD/VDDQ leicht erhoehen", "", "" },
+                       "", "Lower RAM temperature (airflow)", "" },
+    { "Random",       "General data corruption, broad timing spectrum",
+                       "Loosen primary timings and retest individual tests",
+                       "Slightly raise VDD/VDDQ", "", "" },
 };
 #define NUM_DIAGNOSIS (sizeof(DIAGNOSIS) / sizeof(DIAGNOSIS[0]))
 
@@ -878,7 +889,7 @@ static const char *diagnose_cause(const char *name)
     for (size_t i = 0; i < NUM_DIAGNOSIS; i++)
         if (strcmp(name, DIAGNOSIS[i].name) == 0)
             return DIAGNOSIS[i].cause;
-    return "Unbekannter Test - siehe README fuer Details";
+    return "Unknown test - see README for details";
 }
 
 /* Liefert den Diagnose-Eintrag fuer name, oder NULL wenn nicht gefunden.
@@ -951,8 +962,8 @@ static void log_error(int tid, const char *name, uint64_t off,
                 "       Offset  : 0x%016" PRIx64 "\n"
                 "       Expect  : 0x%016" PRIx64 "\n"
                 "       Got     : 0x%016" PRIx64 "\n"
-                "       Vermutung: %s\n"
-                "       Loesung:\n"
+                "       Cause   : %s\n"
+                "       Fix:\n"
                 "         Timings   : %s\n"
                 "         Voltages  : %s\n"
                 "         Misc      : %s\n"
@@ -967,8 +978,8 @@ static void log_error(int tid, const char *name, uint64_t off,
             fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
                     "  exp=0x%016" PRIx64 "  got=0x%016" PRIx64
                     "  time=%s\n"
-                    "       Vermutete Ursache: %s\n"
-                    "       Moegliche Loesung:\n"
+                    "       Suspected cause: %s\n"
+                    "       Possible fix:\n"
                     "         Timings   : %s\n"
                     "         Voltages  : %s\n"
                     "         Misc      : %s\n"
@@ -3086,20 +3097,21 @@ static void print_help(void)
 {
     printf(
         COL_BOLD "RAMpage - RAM Stability Tester v" RAMPAGE_VERSION "\n" COL_RESET "\n"
-        "Testet RAM- und FCLK-Stabilitaet mit 23 zunehmend haerteren\n"
-        "Testmustern (siehe [6] List available tests).\n\n"
-        "  - Fail-fast: bricht sofort beim ersten gefundenen Fehler ab,\n"
-        "    kein unkontrolliertes Weiterschreiben bei instabilem RAM.\n"
-        "  - Fehler werden zusaetzlich in rampage_errors.log protokolliert\n"
-        "    (mit Timestamp, ueberlebt einen Systemabsturz).\n"
-        "  - Root/Administrator-Rechte werden empfohlen (groesserer\n"
-        "    nutzbarer Testpuffer), sind aber nicht zwingend erforderlich.\n"
-        "  - Presets [1]-[5] sind fertige Konfigurationen; [7] Edit\n"
-        "    Settings erlaubt individuelle RAM-Nutzung, Testdauer,\n"
-        "    Iterationen und Testauswahl.\n\n"
+        "Tests RAM and FCLK stability with 23 increasingly aggressive\n"
+        "test patterns (see [6] List available tests).\n\n"
+        "  - Fail-fast: stops immediately on the first error found,\n"
+        "    no uncontrolled continued writing on unstable RAM.\n"
+        "  - Errors are additionally logged to a timestamped\n"
+        "    errorlog_*.log file in the current directory\n"
+        "    (flushed immediately, survives a system crash).\n"
+        "  - Root/Administrator privileges are recommended (larger\n"
+        "    usable test buffer), but not strictly required.\n"
+        "  - Presets [1]-[5] are ready-made configurations; [7] Edit\n"
+        "    Settings allows custom RAM usage, test duration,\n"
+        "    iterations, and test selection.\n\n"
         COL_YELLOW
-        "Warnung: reserviert einen Grossteil des freien RAMs. Andere\n"
-        "speicherintensive Anwendungen vorher schliessen.\n"
+        "Warning: reserves most of the free RAM. Close other\n"
+        "memory-intensive applications beforehand.\n"
         COL_RESET);
 }
 
@@ -3598,6 +3610,15 @@ int main(int argc, char **argv)
 
     double ts_start = now_secs();
 
+    /* v5.7: hide the cursor for the entire test run (all passes/tests use
+     * the same \r-updating progress line) - see COL_HIDE_CURSOR comment
+     * above. Restored right after this loop, which is reached both on
+     * normal completion and on an interrupted run (g_interrupted breaks
+     * out of both loops and falls through here), so the shell prompt
+     * always gets a visible cursor back. */
+    printf(COL_HIDE_CURSOR);
+    fflush(stdout);
+
     for (int pass = 1; pass <= passes && !g_interrupted; pass++) {
         printf(COL_BOLD "  Pass %d / %d\n" COL_RESET, pass, passes);
 
@@ -3744,6 +3765,9 @@ int main(int argc, char **argv)
             #undef GBPS_WINDOW
         }
     }
+
+    printf(COL_SHOW_CURSOR);
+    fflush(stdout);
 
     double total_elapsed = now_secs() - ts_start;
 

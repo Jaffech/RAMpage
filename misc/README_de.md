@@ -188,6 +188,11 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 
 - Root ist nicht zwingend erforderlich, wird aber empfohlen (größerer Testpuffer)
 - Alle anderen speicherintensiven Anwendungen vorher schließen
+- **Programmsprache:** Die sichtbare Ausgabe des Programms selbst (Menü,
+  Fortschrittsanzeige, Hilfe, `[FAIL]`-Block inkl. Ursache/Lösungsvorschlag)
+  ist seit v5.7 durchgehend auf Englisch, unabhängig davon, welche Sprache
+  dieses README verwendet. Diese README bleibt bewusst auf Deutsch (Doku für
+  deutschsprachige Leser), beschreibt aber ein englischsprachiges Programm.
 - Reihenfolge: jeder Pass läuft Test 0–22 komplett durch, dann beginnt Pass 2 —
   thermische Coverage ist damit gewährleistet (spätere Passes laufen auf warmen DIMMs)
 - RefreshStr (Test 2) läuft bewusst direkt nach DepChain/PtrChase — laut
