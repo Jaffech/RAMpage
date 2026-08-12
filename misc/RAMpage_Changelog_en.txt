@@ -3,6 +3,24 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.8  -  Fixed missing Windows icon, error logs now in their own subfolder
+--------------------------------------------------------------------------------
+  - Windows build fix: rampage.ico/rampage.rc were missing from the .exe
+    builds shipped so far (icon resource never linked in, resulting in a
+    missing taskbar icon). New multi-resolution .ico (16-256px)
+    generated from the community logo, linked in via windres, extracted back
+    out of the finished .exe and visually verified.
+  - Error logs now go into a dedicated "Errorlogs" subfolder instead of
+    sitting loose in the working directory, for better organization. New
+    platform function ram_ensure_dir() (Windows: CreateDirectoryA, Linux:
+    mkdir(0755)) creates the folder at startup if it doesn't exist yet - an
+    already-existing folder (EEXIST/ERROR_ALREADY_EXISTS) is not treated as
+    an error. If folder creation fails for any other reason (e.g. missing
+    write permissions), the program falls back to the working directory
+    with a warning instead of running without a log entirely. The log
+    correctly lands in Errorlogs/, and the [FAIL] block shows the new path.
+
+--------------------------------------------------------------------------------
 v5.7  -  Fixed wandering cursor, program output now fully English
 --------------------------------------------------------------------------------
   - Bugfix "wandering cursor": on Windows, a visibly "wandering" blinking

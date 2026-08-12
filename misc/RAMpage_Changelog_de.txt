@@ -3,6 +3,24 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.8  -  Fehlendes Windows-Icon behoben, Error-Logs in eigenem Unterordner
+--------------------------------------------------------------------------------
+  - Windows-Build-Fix: rampage.ico/rampage.rc fehlten in den zuvor
+    ausgelieferten .exe-Builds (Icon-Ressource nie verlinkt, fehlendes
+    Icon in der Taskleiste). Neue Multi-Resolution-.ico (16-256px)
+    aus dem Community-Logo erzeugt, per windres eingebunden, Icon aus der
+    fertigen .exe zur Kontrolle wieder extrahiert und visuell verifiziert.
+  - Error-Logs liegen jetzt in einem eigenen Unterordner "Errorlogs" statt
+    lose im Arbeitsverzeichnis, fuer bessere Uebersicht. Neue Plattformfunktion
+    ram_ensure_dir() (Windows: CreateDirectoryA, Linux: mkdir(0755)) legt
+    den Ordner beim Start an, falls er noch nicht existiert - bereits
+    vorhandener Ordner (EEXIST/ERROR_ALREADY_EXISTS) ist dabei kein
+    Fehlerfall. Schlägt das Anlegen aus einem anderen Grund fehl (z.B.
+    fehlende Schreibrechte), fällt das Programm mit einer Warnung auf das
+    Arbeitsverzeichnis zurück statt komplett ohne Log dazustehen. Der Log
+    landet korrekt in Errorlogs/, der [FAIL]-Block zeigt den neuen Pfad.
+
+--------------------------------------------------------------------------------
 v5.7  -  Wandernder Cursor behoben, Programmausgabe komplett auf Englisch
 --------------------------------------------------------------------------------
   - Bugfix "wandernder Cursor": auf Windows blieb ein sichtbar an der

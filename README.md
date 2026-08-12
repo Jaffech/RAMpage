@@ -118,7 +118,7 @@ To keep the display from jumping around on every refresh, a moving average
 of the last 10 samples (roughly one every 500ms) is shown. The final update
 per test shows the **true average** over the complete test runtime (total
 bytes ÷ total time, not just the last 10 samples) — this value is also
-written to `rampage_errors.log` in the per-test block (`Bandwidth`, see
+written to the `errorlog_*.log` file in the per-test block (`Bandwidth`, see
 below); for comparisons between test runs or systems, that's the more
 reliable number than the live, jumpy display.
 
@@ -127,7 +127,7 @@ reliable number than the live, jumpy display.
 The program stops **immediately on the first error** — no uncontrolled
 continued writing on unstable RAM. On an error:
 - A red `[FAIL]` block in the terminal with timestamp, test, thread, offset, expected and actual value, suspected cause, and a fix suggestion broken down into 4 sub-categories (Timings/Voltages/Misc/Resistance)
-- `rampage_errors.log` in the current directory (flushed immediately, survives a system crash)
+- A timestamped `errorlog_DDMMYY_HHMM.log` file in an `Errorlogs/` subfolder (created automatically at startup if it doesn't exist yet; flushed immediately, survives a system crash)
 
 The timestamp allows correlation with external logging software (e.g. a
 temperature logger).

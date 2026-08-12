@@ -120,7 +120,7 @@ Damit die Anzeige während des Laufs nicht bei jedem Refresh springt, wird ein
 gleitender Mittelwert der letzten 10 Messungen (alle ~500ms eine) angezeigt.
 Die letzte Aktualisierung pro Test zeigt den **echten Durchschnitt** über die
 komplette Testlaufzeit (Gesamt-Bytes ÷ Gesamt-Zeit, nicht nur die letzten 10
-Samples) — dieser Wert steht zusätzlich in `rampage_errors.log` im
+Samples) — dieser Wert steht zusätzlich in der `errorlog_*.log`-Datei im
 Pro-Test-Block (`Bandwidth`, siehe unten), für Vergleiche zwischen Testläufen
 oder Systemen ist das die belastbarere Zahl als die live springende Anzeige.
 
@@ -129,7 +129,7 @@ oder Systemen ist das die belastbarere Zahl als die live springende Anzeige.
 Das Programm bricht beim **ersten Fehler sofort ab** — kein unkontrolliertes
 Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 - Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem und tatsächlichem Wert, vermuteter Ursache und einem in 4 Unterkategorien (Timings/Voltages/Misc/Resistance) aufgeschlüsselten Lösungsvorschlag
-- `rampage_errors.log` im aktuellen Verzeichnis (sofort geflusht, überlebt Systemabsturz)
+- Eine zeitgestempelte `errorlog_DDMMYY_HHMM.log`-Datei im Unterordner `Errorlogs/` (wird beim Start automatisch angelegt, falls noch nicht vorhanden; sofort geflusht, überlebt Systemabsturz)
 
 Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 

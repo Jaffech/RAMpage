@@ -28,6 +28,7 @@
   #include <sched.h>
   #include <sys/mman.h>
   #include <sys/sysinfo.h>
+  #include <sys/stat.h>
 #endif
 
 /* -------------------------------------------------------------------------
@@ -38,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.7"
+#define RAMPAGE_VERSION "5.8"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -186,6 +187,17 @@ static void ram_enable_ansi_console(void)
 static void ram_localtime(const time_t *t, struct tm *out)
 {
     localtime_s(out, t); /* Windows-CRT-Reihenfolge: Ziel zuerst, dann Zeit */
+}
+
+/* v5.8: legt ein Verzeichnis relativ zum aktuellen Arbeitsverzeichnis an
+ * (Errorlogs-Ordner, siehe main()). "Bereits vorhanden" (ERROR_ALREADY_
+ * EXISTS) ist ausdruecklich KEIN Fehlerfall -- jeder Programmstart nach
+ * dem allerersten trifft genau darauf, das Verzeichnis soll ja ueber
+ * mehrere Laeufe hinweg bestehen bleiben. */
+static int ram_ensure_dir(const char *path)
+{
+    if (CreateDirectoryA(path, NULL)) return 1;
+    return (GetLastError() == ERROR_ALREADY_EXISTS);
 }
 
 #else /* Linux / POSIX */
@@ -341,6 +353,15 @@ static void ram_localtime(const time_t *t, struct tm *out)
     localtime_r(t, out);
 }
 
+/* v5.8: siehe Windows-Variante oben - EEXIST ist der Normalfall ab dem
+ * zweiten Programmstart, kein Fehler. 0755 (rwxr-xr-x) reicht, das
+ * Verzeichnis muss nicht restriktiver sein als die Log-Dateien selbst. */
+static int ram_ensure_dir(const char *path)
+{
+    if (mkdir(path, 0755) == 0) return 1;
+    return (errno == EEXIST);
+}
+
 #endif
 
 /* -------------------------------------------------------------------------
@@ -355,6 +376,12 @@ static void ram_localtime(const time_t *t, struct tm *out)
 #define MODULO_X                20
 #define CACHE_LINE              64
 #define DRAM_ROW                4096    /* assumed DRAM row size in bytes   */
+/* v5.8: alle errorlog_*.log-Dateien landen ab jetzt in diesem Unterordner
+ * statt lose im Arbeitsverzeichnis zu liegen (User-Wunsch: mehrere Laeufe
+ * sollen nicht das Hauptverzeichnis zumuellen). Wird beim Programmstart
+ * per ram_ensure_dir() angelegt, falls noch nicht vorhanden -- siehe
+ * main(). */
+#define ERRORLOG_DIR             "Errorlogs"
 
 /* v5.4: 20 -> 12 Zeichen, spart Platz in der Fortschrittszeile. 12 wurde
  * bewusst gewaehlt, weil es sich sauber in gaengige Testlaengen teilt
@@ -708,8 +735,13 @@ static FILE           *g_logfile    = NULL;
  * neuer Lauf den Log eines vorherigen Laufs stillschweigend ueberschreibt,
  * und macht die Datei ohne Blick auf die Dateisystem-Metadaten zeitlich
  * einordenbar. "rampage_errors.log" als Fallback, falls strftime() aus
- * irgendeinem Grund fehlschlaegt. */
-static char             g_logpath[64] = "rampage_errors.log";
+ * irgendeinem Grund fehlschlaegt.
+ * v5.8: liegt im Normalfall im ERRORLOG_DIR-Unterordner (siehe main());
+ * der Fallback-Default hier bleibt bewusst ohne Ordnerpfad, falls dieser
+ * (extrem unwahrscheinliche) Fallback-Zweig UND das Anlegen von
+ * ERRORLOG_DIR gleichzeitig fehlschlagen sollten. Puffer von 64 auf 128
+ * vergroessert, damit der Ordnername mit Platz reicht. */
+static char             g_logpath[128] = "rampage_errors.log";
 static volatile uint64_t g_iter_done  = 0;
 static volatile uint64_t g_bytes_done = 0; /* fuer GB/s-Anzeige - reale gelesene+geschriebene Bytes */
 static volatile uint64_t g_iter_total = 0;
@@ -3102,7 +3134,7 @@ static void print_help(void)
         "  - Fail-fast: stops immediately on the first error found,\n"
         "    no uncontrolled continued writing on unstable RAM.\n"
         "  - Errors are additionally logged to a timestamped\n"
-        "    errorlog_*.log file in the current directory\n"
+        "    errorlog_*.log file in an \"Errorlogs\" subfolder\n"
         "    (flushed immediately, survives a system crash).\n"
         "  - Root/Administrator privileges are recommended (larger\n"
         "    usable test buffer), but not strictly required.\n"
@@ -3511,14 +3543,31 @@ int main(int argc, char **argv)
      * Format "errorlog_DDMMYY_HHMM.log" (Tag/Monat/Jahr, dann Stunde/Minute,
      * jeweils 2-stellig). Faellt auf den in g_logpath vorbelegten Default
      * zurueck, falls strftime() aus irgendeinem Grund 0 liefert (z.B. ein
-     * kaputtes Locale-Setup). */
+     * kaputtes Locale-Setup).
+     * v5.8: Datei liegt jetzt im ERRORLOG_DIR-Unterordner statt lose im
+     * Arbeitsverzeichnis (User-Wunsch). ram_ensure_dir() legt den Ordner
+     * an, falls er noch nicht existiert (EEXIST/ERROR_ALREADY_EXISTS ist
+     * dabei kein Fehler, siehe Kommentar dort). Schlaegt das Anlegen aus
+     * einem anderen Grund fehl (z.B. fehlende Schreibrechte), faellt das
+     * Programm bewusst auf das Arbeitsverzeichnis zurueck statt komplett
+     * ohne Log dazustehen - eine Warnung informiert in dem Fall darueber. */
+    int errorlog_dir_ok = ram_ensure_dir(ERRORLOG_DIR);
+    if (!errorlog_dir_ok) {
+        fprintf(stderr, COL_YELLOW
+                "[!] Could not create '%s' directory: %s -- logging to the "
+                "current directory instead\n" COL_RESET,
+                ERRORLOG_DIR, strerror(errno));
+    }
     {
         time_t    now = time(NULL);
         struct tm tm_info;
         ram_localtime(&now, &tm_info);
         char stamp[32];
         if (strftime(stamp, sizeof(stamp), "%d%m%y_%H%M", &tm_info) > 0) {
-            snprintf(g_logpath, sizeof(g_logpath), "errorlog_%s.log", stamp);
+            if (errorlog_dir_ok)
+                snprintf(g_logpath, sizeof(g_logpath), ERRORLOG_DIR "/errorlog_%s.log", stamp);
+            else
+                snprintf(g_logpath, sizeof(g_logpath), "errorlog_%s.log", stamp);
         }
     }
 
