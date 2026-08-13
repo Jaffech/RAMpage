@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.9"
+#define RAMPAGE_VERSION "5.10"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -781,6 +781,115 @@ static uint64_t xorshift64(uint64_t *state)
     x ^= x << 17;
     *state = x;
     return x;
+}
+
+/* -------------------------------------------------------------------------
+ * Feistel-basierte Bijektion mit Cycle-Walking (v5.10)
+ *
+ * Ersetzt das malloc'te Fisher-Yates-perm[]-Array aus DepChain/PtrChase
+ * (bis zu 256 MiB pro Thread, siehe v2.7-Kommentar bei MAX_WINDOW weiter
+ * unten). Root Cause fuer einen kompletten System-Freeze bei einem
+ * Overnight-Lauf (User-Report): DepChain/PtrChase sind die einzigen Tests,
+ * die zusaetzlich zum bereits ~90%-RAM-grossen Hauptpuffer einen separaten
+ * Heap-Block brauchen -- bei vielen Threads (z.B. 32 auf einem 9950X3D)
+ * committet der erste Schreibzugriff auf perm[] ploetzlich mehrere GiB
+ * frischer physischer Seiten gleichzeitig, waehrend praktisch der gesamte
+ * restliche RAM aus aktiv genutzten, dirty Anonymous-Pages besteht -- ein
+ * klassischer Trigger fuer ein Reclaim-Livelock (das System haengt sich
+ * beim Speicher-Reclaim auf, lange bevor der OOM-Killer je eingreift oder
+ * irgendwas geloggt wird). Ein staerkerer Deadline-Check (analog zum
+ * Hammer-Fix in v2.8) haette nur das Symptom gemildert, nicht die Ursache
+ * beseitigt -- haengt der Kernel selbst fest, wird auch kein
+ * Anwendungscode zum Pruefen der Deadline mehr geschedult.
+ *
+ * Fix: die Permutation wird nicht mehr in einem Array materialisiert,
+ * sondern bei Bedarf ueber eine geschluesselte, bijektive Funktion
+ * berechnet ("Format-Preserving Encryption"-Technik, Cycle-Walking nach
+ * Black/Rogaway) -- 0 Byte Zusatzspeicher, unabhaengig von Thread-Zahl
+ * oder Fenstergroesse.
+ *
+ * WICHTIG fuer die Testhaerte (siehe ausfuehrliche Diskussion mit dem
+ * User): dies aendert NUR, WIE die Permutationswerte erzeugt werden, NICHT
+ * die eigentliche Testlogik. Bei DepChain haengt die naechste besuchte
+ * Adresse (`pos = actual`) ausschliesslich vom AUS DEM SPEICHER GELESENEN
+ * Wert ab, nicht von dieser Funktion -- die Haerte des Tests (Adressfolge
+ * liegt im DRAM, ist ohne echten Lesezugriff nicht bekannt) ist davon
+ * komplett unberuehrt. Bei PtrChase war der Index ohnehin schon eine lokal
+ * berechenbare Groesse (perm[i], sequentiell durchlaufen) -- die Haerte kam
+ * immer schon rein aus der Streuung der Adressen, nicht aus einer
+ * Datenabhaengigkeit. Beweisbar erhalten bleibt in jedem Fall: die
+ * Bijektivitaet (jede Adresse wird pro Durchlauf exakt einmal besucht,
+ * keine Luecken/Duplikate) -- das ist die Eigenschaft, von der die
+ * Fehlererkennung tatsaechlich abhaengt.
+ *
+ * FEISTEL_ROUNDS=4 ist ein in der FPE-Literatur uebliches, konservatives
+ * Minimum fuer eine gut durchmischte Pseudozufallspermutation; fuer den
+ * hier verlangten Zweck (einfache Hardware-Prefetcher/Stride-Erkennung
+ * aushebeln) reicht schon deutlich weniger, 4 Runden lassen bewusst Puffer.
+ * Die Rundenfunktion nutzt dieselbe splitmix64-Finalizer-Mischung wie
+ * anderswo im Code (starke Avalanche-Eigenschaften, keine neue Abhaengigkeit
+ * noetig). ---------------------------------------------------------- */
+#define FEISTEL_ROUNDS 4
+
+static inline uint64_t feistel_round_func(uint64_t r, int round, uint64_t key,
+                                           int half_bits)
+{
+    uint64_t x = r ^ key ^ ((uint64_t)round * 0x9E3779B97F4A7C15ULL);
+    /* splitmix64-Finalizer -- exzellente Avalanche-Eigenschaften bei
+     * minimalem Aufwand (3x XOR-Shift, 2x Multiplikation). */
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x & (((uint64_t)1 << half_bits) - 1);
+}
+
+/* Balanciertes Feistel-Netzwerk ueber einen 2*half_bits breiten Bereich.
+ * Liefert fuer x < 2^(2*half_bits) einen bijektiven, keyed-pseudozufaelligen
+ * Wert im selben Bereich zurueck (reine Vorwaerts-Richtung, keine Inverse
+ * noetig -- siehe Kommentar oben, warum das hier ausreicht). */
+static inline uint64_t feistel_encrypt(uint64_t x, uint64_t key, int half_bits)
+{
+    uint64_t mask = ((uint64_t)1 << half_bits) - 1;
+    uint64_t L = (x >> half_bits) & mask;
+    uint64_t R = x & mask;
+    for (int round = 0; round < FEISTEL_ROUNDS; round++) {
+        uint64_t f    = feistel_round_func(R, round, key, half_bits);
+        uint64_t newR = (L ^ f) & mask;
+        L = R;
+        R = newR;
+    }
+    return (L << half_bits) | R;
+}
+
+/* Cycle-Walking (Black/Rogaway, "Ciphers with Arbitrary Finite Domains"):
+ * schraenkt die obige Bijektion auf [0, 2^(2*half_bits)) auf eine
+ * beliebige, kleinere Zieldomaene [0, domain) ein, bleibt dabei nachweislich
+ * bijektiv. Erwarteter Overhead: da domain typischerweise > die Haelfte des
+ * aufgerundeten 2^(2*half_bits)-Bereichs abdeckt, braucht es im Schnitt nur
+ * ~1-2 Feistel-Aufrufe pro Permutationswert -- reine ALU-Arbeit, kein
+ * einziger zusaetzlicher Speicherzugriff. */
+static inline uint64_t feistel_permute(uint64_t x, uint64_t key,
+                                        int half_bits, uint64_t domain)
+{
+    uint64_t y = x;
+    do {
+        y = feistel_encrypt(y, key, half_bits);
+    } while (y >= domain);
+    return y;
+}
+
+/* Kleinste gerade Bit-Breite (aufgeteilt in zwei gleich grosse Haelften),
+ * deren 2er-Potenz >= domain ist. Gerade Breite vermeidet ein
+ * unbalanciertes Feistel-Netzwerk (unterschiedlich breite linke/rechte
+ * Haelfte je nach Rundenzahl) und damit unnoetige Fallstricke bei der
+ * Maskierung. */
+static inline int feistel_half_bits_for(uint64_t domain)
+{
+    int bits = 0;
+    while (((uint64_t)1 << bits) < domain) bits++;
+    if (bits < 2) bits = 2;
+    if (bits & 1) bits++;
+    return bits / 2;
 }
 
 /* Berechnet ein fixes [offset, offset+size)-Unterfenster innerhalb von
@@ -1713,40 +1822,50 @@ static uint64_t test_depchain(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 32M entries (256 MiB per thread) so perm array stays
-     * bounded. Window slides each iteration to cover full buffer over time. */
+    /* Cap window to 32M entries. v5.10: kein malloc mehr noetig (siehe
+     * Feistel-Kommentar oben) - die Grenze bleibt trotzdem bestehen, sie
+     * steuert weiterhin nur, wie grosz das pro Iteration begangene Fenster
+     * ist (Coverage ueber den gesamten Puffer entsteht nach wie vor ueber
+     * das Sliding ueber mehrere Iterationen/Passes hinweg). */
     static const size_t MAX_WINDOW = 32UL * 1024 * 1024;
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
-    size_t *perm = malloc(wn * sizeof(size_t));
-    if (!perm) { ctx->errors += err; return err; }
+    /* v5.10: Bit-Breite haengt nur von wn ab, das sich fuer die gesamte
+     * Funktionslaufzeit nicht mehr aendert - einmalig ausserhalb der
+     * Iterationsschleife berechnen. */
+    int half_bits = feistel_half_bits_for(wn);
 
     do {
-        uint64_t seed = ctx->seed ^ (iter * 0xABCD1234EF005678ULL)
-                                  ^ ((uint64_t)ctx->thread_id << 32);
-        uint64_t key  = seed ^ 0xFEEDBEEF00000000ULL;
+        uint64_t seed    = ctx->seed ^ (iter * 0xABCD1234EF005678ULL)
+                                     ^ ((uint64_t)ctx->thread_id << 32);
+        uint64_t key     = seed ^ 0xFEEDBEEF00000000ULL;
+        uint64_t permkey = seed ^ 0x5A5A5A5A5A5A5A5AULL;
 
         /* Slide window each iteration */
         size_t window_start = (n > wn) ? ((iter * (wn / 2)) % (n - wn)) : 0;
         uint64_t *wp = p + window_start;
 
-        /* Build Fisher-Yates permutation in perm[] */
-        uint64_t rng = seed;
-        for (size_t i = 0; i < wn; i++) perm[i] = i;
-        for (size_t i = wn - 1; i > 0; i--) {
-            size_t j = (size_t)(xorshift64(&rng) % (i + 1));
-            size_t tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
-        }
+        /* v5.10: perm(k) wird jetzt bei Bedarf ueber die Feistel-Bijektion
+         * berechnet statt aus einem vorab per Fisher-Yates gemischten
+         * Array gelesen - 0 Byte Zusatzspeicher, unabhaengig von wn oder
+         * Thread-Zahl (Root Cause des Reclaim-Livelock-Freezes, siehe
+         * Kommentar oben). Funktional identisch: PERM(k) ist weiterhin
+         * eine echte, pro Iteration neu geseedete Bijektion auf [0, wn). */
+        #define DEPCHAIN_PERM(k) feistel_permute((uint64_t)(k), permkey, half_bits, wn)
 
-        /* Write linked list: wp[perm[k]] = perm[(k+1)%wn] ^ key */
+        /* Write linked list: wp[perm(k)] = perm((k+1)%wn) ^ key */
         for (size_t k = 0; k < wn; k++)
-            wp[perm[k]] = (uint64_t)perm[(k + 1) % wn] ^ key;
+            wp[DEPCHAIN_PERM(k)] = DEPCHAIN_PERM((k + 1) % wn) ^ key;
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
 
-        /* Walk the chain: start at perm[0], each read gives next index */
-        size_t pos = perm[0];
+        /* Walk the chain: start at perm(0), each read gives next index.
+         * Haerte-relevant und unveraendert: `pos = actual` haengt
+         * ausschliesslich vom AUS DEM SPEICHER GELESENEN Wert ab, nicht
+         * von DEPCHAIN_PERM() - die eigentliche Pointer-Chase-Kette bleibt
+         * exakt so datenabhaengig wie zuvor. */
+        size_t pos = (size_t)DEPCHAIN_PERM(0);
         for (size_t step = 0; step < wn && !g_stop; step++) {
-            size_t   expected = perm[(step + 1) % wn];
+            size_t   expected = (size_t)DEPCHAIN_PERM((step + 1) % wn);
             uint64_t raw      = *(volatile uint64_t *)(wp + pos);
             size_t   actual   = (size_t)(raw ^ key);
 
@@ -1759,6 +1878,7 @@ static uint64_t test_depchain(ThreadCtx *ctx)
             }
             pos = actual;
         }
+        #undef DEPCHAIN_PERM
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
@@ -1767,7 +1887,6 @@ static uint64_t test_depchain(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
-    free(perm);
     ctx->errors += err;
     return err;
 }
@@ -1780,41 +1899,43 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 32M entries = 256 MiB per thread.
-     * This bounds the perm array to 256 MB regardless of buffer size,
-     * while still covering a large enough region to stress the IMC.
-     * Each iteration slides the window to cover different buffer regions. */
+    /* Cap window to 32M entries. v5.10: kein malloc mehr noetig (siehe
+     * Feistel-Kommentar bei test_depchain oben) - Grenze steuert weiterhin
+     * nur die Fenstergroesse pro Iteration, Coverage entsteht ueber das
+     * Sliding ueber mehrere Iterationen/Passes hinweg. */
     static const size_t MAX_WINDOW = 32UL * 1024 * 1024; /* 32M uint64 = 256 MiB */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
-    size_t *perm = malloc(wn * sizeof(size_t));
-    if (!perm) { ctx->errors += err; return err; }
+    int half_bits = feistel_half_bits_for(wn);
 
     do {
-        uint64_t seed = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
-                                  ^ ((uint64_t)ctx->thread_id << 40);
-        uint64_t key  = seed ^ 0xC0FFEE0000000000ULL;
+        uint64_t seed    = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
+                                     ^ ((uint64_t)ctx->thread_id << 40);
+        uint64_t key     = seed ^ 0xC0FFEE0000000000ULL;
+        uint64_t permkey = seed ^ 0x3C3C3C3C3C3C3C3CULL;
 
         /* Slide window each iteration so full buffer is covered over time */
         size_t window_start = (iter * (wn / 2)) % (n - wn + 1);
         uint64_t *wp = p + window_start;
 
-        /* Fisher-Yates shuffle into perm[] */
-        uint64_t rng = seed;
-        for (size_t i = 0; i < wn; i++) perm[i] = i;
-        for (size_t i = wn - 1; i > 0; i--) {
-            size_t j = (size_t)(xorshift64(&rng) % (i + 1));
-            size_t tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
-        }
+        /* v5.10: perm(i) ueber Feistel-Bijektion statt Fisher-Yates-Array,
+         * 0 Byte Zusatzspeicher (siehe test_depchain-Kommentar). idx war
+         * hier schon vorher eine lokal berechenbare, sequentiell
+         * durchlaufene Groesse (kein Data-Dependency-Chain wie bei
+         * DepChain) - die Haerte kommt rein aus der Streuung der Adressen,
+         * die identisch erhalten bleibt. */
+        #define PTRCHASE_PERM(i) feistel_permute((uint64_t)(i), permkey, half_bits, wn)
 
-        /* Write: wp[perm[i]] = perm[i] ^ key */
-        for (size_t i = 0; i < wn; i++)
-            wp[perm[i]] = (uint64_t)perm[i] ^ key;
+        /* Write: wp[perm(i)] = perm(i) ^ key */
+        for (size_t i = 0; i < wn; i++) {
+            uint64_t idx = PTRCHASE_PERM(i);
+            wp[idx] = idx ^ key;
+        }
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
 
         /* Read back in permuted order — random jumps through the window */
         for (size_t i = 0; i < wn && !g_stop; i++) {
-            size_t   idx = perm[i];
+            size_t   idx = (size_t)PTRCHASE_PERM(i);
             uint64_t exp = (uint64_t)idx ^ key;
             uint64_t got = *(volatile uint64_t *)(wp + idx);
             if (got != exp) {
@@ -1823,13 +1944,13 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
                 err++;
             }
         }
+        #undef PTRCHASE_PERM
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
-    free(perm);
     ctx->errors += err;
     return err;
 }

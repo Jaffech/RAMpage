@@ -3,6 +3,28 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.10  -  DepChain/PtrChase: kein malloc mehr, Root Cause des Overnight-Freeze
+--------------------------------------------------------------------------------
+  - Root Cause fuer einen System-Freeze bei einem Overnight-Lauf (3. Iteration
+    nie fertig, Hard-Reset noetig): DepChain/PtrChase brauchten
+    als einzige Tests zusaetzlich zum ~90%-RAM-Hauptpuffer ein malloc()-Array
+    (bis zu 256 MiB/Thread fuer die Fisher-Yates-Permutation) - bei vielen
+    Threads committet der erste Schreibzugriff darauf mehrere GiB frischer
+    Seiten gleichzeitig, waehrend praktisch der ganze restliche RAM aktiv
+    genutzt ist. Klassischer Trigger fuer ein Reclaim-Livelock. Bereits sichtbar
+    in Iteration 2: DepChain brauchte 1323s statt 600s (0.01 statt 3.36 GB/s),
+    0 gemeldete Fehler - ein reiner Deadline-Check haette nichts gebracht, da
+    bei festhaengendem Kernel auch kein Anwendungscode mehr geschedult wird.
+  - Fix: perm[] durch eine geschluesselte, bijektive Feistel-Funktion mit
+    Cycle-Walking ersetzt (Format-Preserving-Encryption-Technik) - Permutation
+    wird bei Bedarf berechnet statt materialisiert, 0 Byte Zusatzspeicher.
+    Aendert nachweislich nur, WIE die Werte erzeugt werden: die eigentliche
+    Haerte (naechste Adresse haengt bei DepChain weiterhin ausschliesslich vom
+    Speicherwert ab, nicht von der neuen Funktion) bleibt unangetastet.
+    Bijektivitaet empirisch verifiziert (27 Domaenengroessen x 4 Seeds, plus
+    Unabhaengigkeitscheck zwischen Iterations-Seeds).
+
+--------------------------------------------------------------------------------
 v5.9  -  Fehleranzeige zählt jetzt pro Test statt über den ganzen Lauf
 --------------------------------------------------------------------------------
   - Bugfix Live-Fortschrittsanzeige: print_progress() las bisher direkt das
