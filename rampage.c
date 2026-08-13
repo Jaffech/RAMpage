@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.8"
+#define RAMPAGE_VERSION "5.9"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1052,9 +1052,18 @@ static void flush_buffer(const uint8_t *buf, size_t size)
  * Konsolenfenster, das Ergebnis war wirr verschraenkter Text (auf Windows
  * beobachtet, siehe User-Report). Mit gemeinsamem Mutex kann immer nur
  * einer der beiden Schreiber gleichzeitig aktiv sein. */
+/* v5.9: `test_errors` ist die Fehlerzahl NUR des gerade laufenden Tests
+ * (g_errors - errors_before_test im Aufrufer), nicht mehr das globale,
+ * ueber den gesamten Lauf aufsummierte g_errors. Vorher zeigte die Live-
+ * Anzeige nach dem ersten Fehler irgendeines Tests "Errors: 1" bei JEDEM
+ * nachfolgenden Test weiter an, obwohl dieser selbst noch fehlerfrei lief
+ * - verwirrend, weil es wie ein bereits laufender Fehler im aktuellen Test
+ * aussah statt eines vergangenen. Die Gesamtfehlerzahl ueber den ganzen
+ * Lauf steht weiterhin korrekt in der RESULTS-Box am Programmende (nutzt
+ * dort direkt g_errors, siehe main()). */
 static void print_progress(int pass, int total_passes, const char *test,
                             double elapsed, double total_secs, double gbps,
-                            int aborted)
+                            int aborted, uint64_t test_errors)
 {
     int pct = (total_secs > 0) ? (int)(elapsed / total_secs * 100.0) : 0;
     if (pct > 100) pct = 100;
@@ -1071,11 +1080,11 @@ static void print_progress(int pass, int total_passes, const char *test,
     if (aborted) {
         printf("] %s%3d%%%s  %-10s  %-8s  Errors: %s%"PRIu64"%s   %6.1f GB/s   \n",
                COL_RED, pct, COL_RESET, test, "ABORTED",
-               COL_RED, g_errors, COL_RESET, gbps);
+               COL_RED, test_errors, COL_RESET, gbps);
     } else {
         printf("] %3d%%  %-10s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
                pct, test, remaining,
-               g_errors ? COL_RED : COL_GREEN, g_errors, COL_RESET, gbps);
+               test_errors ? COL_RED : COL_GREEN, test_errors, COL_RESET, gbps);
     }
     fflush(stdout);
 
@@ -3718,7 +3727,8 @@ int main(int argc, char **argv)
             int    gbps_hist_n   = 0;
             int    gbps_hist_pos = 0;
 
-            print_progress(pass, passes, TESTS[ti].name, 0, test_secs, 0.0, 0);
+            print_progress(pass, passes, TESTS[ti].name, 0, test_secs, 0.0, 0,
+                           g_errors - errors_before_test);
 
             for (int t = 0; t < nthreads; t++)
                 pthread_create(&tids[t], NULL, thread_worker, &works[t]);
@@ -3744,7 +3754,8 @@ int main(int argc, char **argv)
                 double smoothed_gbps = (gbps_hist_n > 0) ? sum / gbps_hist_n : 0.0;
 
                 print_progress(pass, passes, TESTS[ti].name,
-                               elapsed, (double)test_secs, smoothed_gbps, 0);
+                               elapsed, (double)test_secs, smoothed_gbps, 0,
+                               g_errors - errors_before_test);
             }
 
             for (int t = 0; t < nthreads; t++)
@@ -3778,7 +3789,7 @@ int main(int argc, char **argv)
 
             print_progress(pass, passes, TESTS[ti].name,
                            total_elapsed_test, (double)test_secs, avg_gbps,
-                           stopped_early);
+                           stopped_early, g_errors - errors_before_test);
             /* v5.1: die frühere Extra-Zeile "Ø X.X GB/s ueber Ys" wurde auf
              * User-Wunsch entfernt (zweizeilige Optik pro Test, siehe
              * Screenshot) - reines \n schliesst die \r-basierte

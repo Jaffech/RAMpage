@@ -3,6 +3,22 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.9  -  Fehleranzeige zählt jetzt pro Test statt über den ganzen Lauf
+--------------------------------------------------------------------------------
+  - Bugfix Live-Fortschrittsanzeige: print_progress() las bisher direkt das
+    globale, über den GESAMTEN Lauf aufsummierte g_errors - nach dem ersten
+    Fehler irgendeines Tests stand "Errors: 1" dadurch bei JEDEM
+    nachfolgenden Test weiter in der Fortschrittszeile, obwohl dieser selbst
+    noch fehlerfrei lief - wirkte dadurch wie ein bereits laufender Fehler
+    im aktuellen Test statt eines vergangenen.
+  - Fix: neuer Parameter test_errors übergibt an allen drei Aufrufstellen in
+    main() das Delta g_errors - errors_before_test (die Variable gab es dort
+    ohnehin schon für die Pro-Test-Tabelle) statt g_errors direkt zu lesen.
+    Die Gesamtfehlerzahl am Programmende (RESULTS-Box) nutzt weiterhin
+    unverändert das globale g_errors. Bei zwei Tests mit Fehler im ersten
+    zeigt der zweite jetzt korrekt "Errors: 0" statt des übernommenen Werts.
+
+--------------------------------------------------------------------------------
 v5.8  -  Fehlendes Windows-Icon behoben, Error-Logs in eigenem Unterordner
 --------------------------------------------------------------------------------
   - Windows-Build-Fix: rampage.ico/rampage.rc fehlten in den zuvor

@@ -3,6 +3,23 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.9  -  Error count now per-test instead of running for the whole test run
+--------------------------------------------------------------------------------
+  - Bugfix live progress display: print_progress() used to read the global
+    g_errors counter directly, which is summed across the ENTIRE run - after
+    the first error in any test, "Errors: 1" kept showing on the progress
+    line for EVERY subsequent test, even though that test itself was still
+    error-free - making it look like an error was already happening in the
+    current test rather than a past one.
+  - Fix: new parameter test_errors, passed at all three call sites in
+    main() as the delta g_errors - errors_before_test (that variable already
+    existed there for the per-test table) instead of reading g_errors
+    directly. The total error count at program end (RESULTS box) still uses
+    the global g_errors unchanged. With two tests, error in the first, the
+    second now correctly shows "Errors: 0" instead of carrying the value
+    over.
+
+--------------------------------------------------------------------------------
 v5.8  -  Fixed missing Windows icon, error logs now in their own subfolder
 --------------------------------------------------------------------------------
   - Windows build fix: rampage.ico/rampage.rc were missing from the .exe

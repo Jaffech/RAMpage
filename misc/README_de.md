@@ -109,12 +109,13 @@ dahinter.
 ## Live-Anzeige
 
 Während ein Test läuft, zeigt die Fortschrittszeile neben Prozent, verbleibender
-Zeit und Fehlerzähler auch den aktuellen Durchsatz in GB/s an — berechnet aus
-den tatsächlich pro Test gelesenen/geschriebenen Bytes, nicht aus einer
-pauschalen Schätzung. Die Zahl variiert stark zwischen Tests: latenzgebundene
-Tests (DepChain, PtrChase) zeigen bewusst niedrige Werte, da sie auf
-Zufallszugriffe statt Durchsatz optimiert sind; reine Bandbreiten-Tests
-(Random, WriteStorm) zeigen Werte nahe der tatsächlichen Speicherbandbreite.
+Zeit und dem Fehlerzähler **des aktuellen Tests** auch den aktuellen Durchsatz
+in GB/s an — berechnet aus den tatsächlich pro Test gelesenen/geschriebenen
+Bytes, nicht aus einer pauschalen Schätzung. Die Zahl variiert stark zwischen
+Tests: latenzgebundene Tests (DepChain, PtrChase) zeigen bewusst niedrige
+Werte, da sie auf Zufallszugriffe statt Durchsatz optimiert sind; reine
+Bandbreiten-Tests (Random, WriteStorm) zeigen Werte nahe der tatsächlichen
+Speicherbandbreite.
 
 Damit die Anzeige während des Laufs nicht bei jedem Refresh springt, wird ein
 gleitender Mittelwert der letzten 10 Messungen (alle ~500ms eine) angezeigt.

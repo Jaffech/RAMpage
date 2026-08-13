@@ -107,12 +107,12 @@ sit behind it.
 ## Live Display
 
 While a test is running, the progress line shows — alongside percentage,
-remaining time, and error count — the current throughput in GB/s, computed
-from the bytes actually read/written per test, not a flat estimate. The
-number varies strongly between tests: latency-bound tests (DepChain,
-PtrChase) deliberately show low values, since they're optimized for random
-access rather than throughput; pure bandwidth tests (Random, WriteStorm)
-show values close to the actual memory bandwidth.
+remaining time, and **the current test's** error count — the current
+throughput in GB/s, computed from the bytes actually read/written per test,
+not a flat estimate. The number varies strongly between tests: latency-bound
+tests (DepChain, PtrChase) deliberately show low values, since they're
+optimized for random access rather than throughput; pure bandwidth tests
+(Random, WriteStorm) show values close to the actual memory bandwidth.
 
 To keep the display from jumping around on every refresh, a moving average
 of the last 10 samples (roughly one every 500ms) is shown. The final update
