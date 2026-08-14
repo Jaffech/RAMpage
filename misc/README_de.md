@@ -23,6 +23,11 @@ kopiert nach `/usr/local/bin/`.
 **Windows (Cross-Compile unter Linux mit MinGW-w64):**
 ```bash
 sudo apt install gcc-mingw-w64-x86-64
+make windows
+```
+Baut `rampage.exe` inklusive Icon-Ressource (`rampage.rc`/`rampage.ico`).
+Entspricht diesen manuellen Schritten, falls kein `make` zur Hand ist:
+```bash
 x86_64-w64-mingw32-windres rampage.rc -O coff -o rampage_res.o
 x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o rampage.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
 ```

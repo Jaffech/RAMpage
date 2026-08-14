@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.11  -  Bugfix: column alignment for 11-character test names
+--------------------------------------------------------------------------------
+  - The live progress line used %-10s for the test name; the two longest
+    names (BitReversal, HammerStorm, 11 chars each) overran that field by 1
+    character - for exactly those two tests, everything from "Errors:" onward
+    shifted one column to the right, while all other names (<=10 chars) were
+    padded cleanly to 10.
+  - Fix: widened the field to %-11s (matches the longest name exactly).
+    "Errors:" now lands at the identical column for all 23 tests (column 31,
+    regardless of 6- or 11-character name). The final results
+    table already used %-12s and was unaffected.
+
+--------------------------------------------------------------------------------
 v5.10  -  DepChain/PtrChase: no more malloc, root cause of overnight freeze
 --------------------------------------------------------------------------------
   - Root cause of a system freeze during an overnight run (3rd iteration

@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.10"
+#define RAMPAGE_VERSION "5.11"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1187,11 +1187,11 @@ static void print_progress(int pass, int total_passes, const char *test,
     printf("\r  Pass %d/%d  [", pass, total_passes);
     for (int i = 0; i < PROGRESS_BAR_WIDTH; i++) putchar(i < bar ? '#' : '.');
     if (aborted) {
-        printf("] %s%3d%%%s  %-10s  %-8s  Errors: %s%"PRIu64"%s   %6.1f GB/s   \n",
+        printf("] %s%3d%%%s  %-11s  %-8s  Errors: %s%"PRIu64"%s   %6.1f GB/s   \n",
                COL_RED, pct, COL_RESET, test, "ABORTED",
                COL_RED, test_errors, COL_RESET, gbps);
     } else {
-        printf("] %3d%%  %-10s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
+        printf("] %3d%%  %-11s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
                pct, test, remaining,
                test_errors ? COL_RED : COL_GREEN, test_errors, COL_RESET, gbps);
     }

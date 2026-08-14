@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.11  -  Bugfix: Spaltenausrichtung bei 11-Zeichen-Testnamen
+--------------------------------------------------------------------------------
+  - Live-Fortschrittszeile nutzte %-10s fuer den Testnamen, die beiden
+    laengsten Namen (BitReversal, HammerStorm, je 11 Zeichen) ueberschritten
+    dieses Feld um 1 Zeichen - bei genau diesen zwei Tests rutschte alles ab
+    "Errors:" um eine Spalte nach rechts, waehrend alle anderen (<=10 Zeichen)
+    sauber auf 10 aufgefuellt wurden.
+  - Fix: Feldbreite auf %-11s erweitert (passt exakt zum laengsten Namen).
+    "Errors:" steht jetzt bei allen 23 Tests an identischer Spalte (Spalte 31,
+    unabhaengig ob 6- oder 11-Zeichen-Name). Die Endergebnis-Tabelle
+    nutzte bereits %-12s und war nicht betroffen.
+
+--------------------------------------------------------------------------------
 v5.10  -  DepChain/PtrChase: kein malloc mehr, Root Cause des Overnight-Freeze
 --------------------------------------------------------------------------------
   - Root Cause fuer einen System-Freeze bei einem Overnight-Lauf (3. Iteration
