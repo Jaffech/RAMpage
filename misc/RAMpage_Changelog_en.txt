@@ -3,7 +3,37 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v5.13  -  Offset/Expected/Got hidden by default, Expert Mode
+v0.5.14  -  Bugfix: ProdCons and the HammerStorm aggressor confined to one CPU
+--------------------------------------------------------------------------------
+  - Bugfix ProdCons: the test only loaded a single logical CPU (6.25% total
+    CPU load on an 8C/16T part), coherency traffic stayed stuck in one
+    core's L1/L2 instead of travelling over the Fabric. Cause: thread_worker()
+    pins every framework thread to one CPU before the test function runs.
+    ProdCons creates its producer/consumer threads only afterward - on Linux
+    a thread created via pthread_create() inherits its creator's mask, so
+    all producers and consumers ended up on the same CPU. Fix: each worker
+    now sets its own affinity in pc_worker(), overriding the inherited mask.
+  - ProdCons additionally: roles now alternate instead of first-half/second-
+    half, so producer and consumer never share a physical core (otherwise
+    coherency traffic would still be resolved in shared L1/L2 alone). Which
+    logical processors are SMT siblings is not guessed for this (Linux and
+    Windows number differently, and the BIOS is free to choose its own
+    order besides), but queried from the OS at runtime via new function
+    ram_build_cpu_order() (Windows: GetLogicalProcessorInformationEx, Linux:
+    core_id/physical_package_id from sysfs). Falls back to identity order if
+    the topology can't be determined.
+  - Bugfix HammerStorm: the same inheritance mechanism left the aggressor
+    subthread running on the same CPU as its parent, time-sliced instead of
+    parallel - roughly halving the hammer rate. Fix: new function
+    ram_clear_thread_affinity() resets the aggressor's mask to all permitted
+    CPUs (not pinned to a fixed one, since with nthreads == ncpus every CPU
+    is already occupied anyway). Obtains the mask on Linux via
+    sched_getaffinity(getpid()) from the never-pinned main thread rather than
+    assembling it itself, since gaps in CPU numbering would otherwise cause
+    EINVAL.
+
+--------------------------------------------------------------------------------
+v0.5.13  -  Offset/Expected/Got hidden by default, Expert Mode
 --------------------------------------------------------------------------------
   - The raw hex values (Offset/Expected/Got) in the live [FAIL] output and
     the end-of-run error table are of no real use to the average user and
@@ -16,7 +46,7 @@ v5.13  -  Offset/Expected/Got hidden by default, Expert Mode
     because Expert Mode happened to be off during the run.
 
 --------------------------------------------------------------------------------
-v5.12  -  Bugfix: live progress line under sudo (CachyOS)
+v0.5.12  -  Bugfix: live progress line under sudo (CachyOS)
 --------------------------------------------------------------------------------
   - Bugfix: on CachyOS, launching via "sudo ./rampage" made the live progress
     line show several \r updates side by side instead of overwriting in
@@ -35,7 +65,7 @@ v5.12  -  Bugfix: live progress line under sudo (CachyOS)
     VirtualAlloc pages), sudo on Linux is no longer recommended.
 
 --------------------------------------------------------------------------------
-v5.11  -  Bugfix: column alignment for 11-character test names
+v0.5.11  -  Bugfix: column alignment for 11-character test names
 --------------------------------------------------------------------------------
   - The live progress line used %-10s for the test name; the two longest
     names (BitReversal, HammerStorm, 11 chars each) overran that field by 1
@@ -48,7 +78,7 @@ v5.11  -  Bugfix: column alignment for 11-character test names
     table already used %-12s and was unaffected.
 
 --------------------------------------------------------------------------------
-v5.10  -  DepChain/PtrChase: no more malloc, root cause of overnight freeze
+v0.5.10  -  DepChain/PtrChase: no more malloc, root cause of overnight freeze
 --------------------------------------------------------------------------------
   - Root cause of a system freeze during an overnight run (3rd iteration
     never finished, hard reset required): DepChain/PtrChase were
@@ -71,7 +101,7 @@ v5.10  -  DepChain/PtrChase: no more malloc, root cause of overnight freeze
     check between iteration seeds).
 
 --------------------------------------------------------------------------------
-v5.9  -  Error count now per-test instead of running for the whole test run
+v0.5.9  -  Error count now per-test instead of running for the whole test run
 --------------------------------------------------------------------------------
   - Bugfix live progress display: print_progress() used to read the global
     g_errors counter directly, which is summed across the ENTIRE run - after
@@ -88,7 +118,7 @@ v5.9  -  Error count now per-test instead of running for the whole test run
     over.
 
 --------------------------------------------------------------------------------
-v5.8  -  Fixed missing Windows icon, error logs now in their own subfolder
+v0.5.8  -  Fixed missing Windows icon, error logs now in their own subfolder
 --------------------------------------------------------------------------------
   - Windows build fix: rampage.ico/rampage.rc were missing from the .exe
     builds shipped so far (icon resource never linked in, resulting in a
@@ -106,7 +136,7 @@ v5.8  -  Fixed missing Windows icon, error logs now in their own subfolder
     correctly lands in Errorlogs/, and the [FAIL] block shows the new path.
 
 --------------------------------------------------------------------------------
-v5.7  -  Fixed wandering cursor, program output now fully English
+v0.5.7  -  Fixed wandering cursor, program output now fully English
 --------------------------------------------------------------------------------
   - Bugfix "wandering cursor": on Windows, a visibly "wandering" blinking
     cursor rode along the progress line. Root cause:
@@ -132,10 +162,10 @@ v5.7  -  Fixed wandering cursor, program output now fully English
     this.
 
 --------------------------------------------------------------------------------
-v5.6  -  Timing corrections, system info + timestamp in the error log
+v0.5.6  -  Timing corrections, system info + timestamp in the error log
 --------------------------------------------------------------------------------
   - tRRD_S/tRRD_L fix suggestions (BitReversal, HammerStorm, RowCross)
-    corrected from +1 to +2, mirroring the v3.5 correction. tFAW must always
+    corrected from +1 to +2, mirroring the v0.3.5 correction. tFAW must always
     move with it (tFAW >= 4x tRRD_S), so it was adjusted from +4 to +8 in
     each case.
   - tRDWR/tWRRD suggestion for BusTurn likewise corrected from +1 to +2.
@@ -154,7 +184,7 @@ v5.6  -  Timing corrections, system info + timestamp in the error log
     GetLogicalProcessorInformation() with RelationCache/Level==3.
 
 --------------------------------------------------------------------------------
-v5.5  -  Version number in the header, console race fix
+v0.5.5  -  Version number in the header, console race fix
 --------------------------------------------------------------------------------
   - New central RAMPAGE_VERSION macro, shown in the menu title line, startup
     banner, and help text. Both title lines now use strlen()-based runtime
@@ -171,12 +201,12 @@ v5.5  -  Version number in the header, console race fix
     print_progress(), shows a red "ABORTED" tag instead of the remaining-time
     countdown on early stop.
   - Compiler-warning fix: removed the unused variable "iter" in
-    test_fabricchain (mirrors the WalkBit fix in v2.13) - the FabChain chain
-    is fixed for the entire process lifetime by v5.0 design, so iter never had
+    test_fabricchain (mirrors the WalkBit fix in v0.2.13) - the FabChain chain
+    is fixed for the entire process lifetime by v0.5.0 design, so iter never had
     any effect.
 
 --------------------------------------------------------------------------------
-v5.4  -  Errors now stop only the current test, results table
+v0.5.4  -  Errors now stop only the current test, results table
 --------------------------------------------------------------------------------
   - Progress bar shortened from 20 to 12 characters - divides cleanly into
     common test durations (60/120/180/240/300s), a new # every 10s at 120s.
@@ -193,7 +223,7 @@ v5.4  -  Errors now stop only the current test, results table
     detailed error log.
 
 --------------------------------------------------------------------------------
-v5.3  -  DIAGNOSIS[] table decluttered
+v0.5.3  -  DIAGNOSIS[] table decluttered
 --------------------------------------------------------------------------------
   - The "Suspected Cause" column was redundant with the "Timings" column for
     several entries (e.g. RdRdStr named the exact same timing parameters as
@@ -207,9 +237,9 @@ v5.3  -  DIAGNOSIS[] table decluttered
     table in README.md updated in sync.
 
 --------------------------------------------------------------------------------
-v5.2  -  Preset highlight: green text instead of green background
+v0.5.2  -  Preset highlight: green text instead of green background
 --------------------------------------------------------------------------------
-  - The green background of the 5.1 preset highlight (COL_PRESET_HL, black
+  - The green background of the 0.5.1 preset highlight (COL_PRESET_HL, black
     text on a green background) causes eye strain.
   - Fix: changed COL_PRESET_HL from black-on-green to plain green text, no
     background - the same SGR code as the already-existing COL_GREEN. The
@@ -217,7 +247,7 @@ v5.2  -  Preset highlight: green text instead of green background
     was also removed.
 
 --------------------------------------------------------------------------------
-v5.1  -  Active preset highlighted, console output cleaned up
+v0.5.1  -  Active preset highlighted, console output cleaned up
 --------------------------------------------------------------------------------
   - Which preset is currently active used to only be shown as text in the
     "Preset:" field, not in the "Recommended Tests" list itself. Fix:
@@ -231,7 +261,7 @@ v5.1  -  Active preset highlighted, console output cleaned up
     the \r-based progress line.
 
 --------------------------------------------------------------------------------
-v5.0  -  Fixed stress windows instead of full sweep, FabChain bugfix
+v0.5.0  -  Fixed stress windows instead of full sweep, FabChain bugfix
 --------------------------------------------------------------------------------
   - Root cause: Hammer, HammerStorm, BankConfl, and RowCross used to sweep
     once completely through ctx->size. With a realistic multi-GB buffer, each
@@ -256,7 +286,7 @@ v5.0  -  Fixed stress windows instead of full sweep, FabChain bugfix
     afterward).
 
 --------------------------------------------------------------------------------
-v4.11  -  Menu separators extended to logo width
+v0.4.11  -  Menu separators extended to logo width
 --------------------------------------------------------------------------------
   - The title line and all separators in the interactive menu were, at 93
     characters, narrower than the logo (100 characters, LOGO_W/2). As a
@@ -264,7 +294,7 @@ v4.11  -  Menu separators extended to logo width
     separators widened to 100 characters, title line re-centered accordingly.
 
 --------------------------------------------------------------------------------
-v4.10  -  Logo asset without subtitle, 200x100 character resolution
+v0.4.10  -  Logo asset without subtitle, 200x100 character resolution
 --------------------------------------------------------------------------------
   - New logo asset without the "a RAM Test for both worlds" subtitle (which
     was illegible at this character resolution anyway). Cleanly readable at
@@ -279,7 +309,7 @@ v4.10  -  Logo asset without subtitle, 200x100 character resolution
     return in main() now waits for Enter. Linux unchanged.
 
 --------------------------------------------------------------------------------
-v4.9  -  Test list in [7], sharper logo, test order adjusted
+v0.4.9  -  Test list in [7], sharper logo, test order adjusted
 --------------------------------------------------------------------------------
   - [7] Edit Settings now shows the complete test list (index + name + short
     description) before asking for test indices - previously you had to call
@@ -299,7 +329,7 @@ v4.9  -  Test list in [7], sharper logo, test order adjusted
     table unaffected (name comparison, not index).
 
 --------------------------------------------------------------------------------
-v4.8  -  Bugfix: free RAM heavily underestimated on Linux
+v0.4.8  -  Bugfix: free RAM heavily underestimated on Linux
 --------------------------------------------------------------------------------
   - Bug: the menu showed 6.5 GB free RAM, even though fastfetch/`free -h`
     reported roughly 20 GB available. Root cause: sysinfo().freeram only
@@ -312,7 +342,7 @@ v4.8  -  Bugfix: free RAM heavily underestimated on Linux
     /proc/meminfo isn't readable.
 
 --------------------------------------------------------------------------------
-v4.7  -  Separators widened, preset renamed
+v0.4.7  -  Separators widened, preset renamed
 --------------------------------------------------------------------------------
   - The separator lines (--- under the menu section titles, plus the green ===
     title line above) were, at 57 and 55 characters, narrower than the widest
@@ -323,7 +353,7 @@ v4.7  -  Separators widened, preset renamed
     120s/test, 2 iterations, tests 0-11).
 
 --------------------------------------------------------------------------------
-v4.6  -  Logo rendering sped up, bandwidth now in the log
+v0.4.6  -  Logo rendering sped up, bandwidth now in the log
 --------------------------------------------------------------------------------
   - Logo rendering: previously one printf() per half-block character (120x60 =
     7200 calls), noticeably slow on the Windows console. Fix: the complete
@@ -336,7 +366,7 @@ v4.6  -  Logo rendering sped up, bandwidth now in the log
     processing.
 
 --------------------------------------------------------------------------------
-v4.5  -  Presets adjusted, CLI flags removed
+v0.4.5  -  Presets adjusted, CLI flags removed
 --------------------------------------------------------------------------------
   - Quick Test 300s/1 iteration -> 120s/2 iterations (briefly set to 180s
     first, adjusted to 120s the same day); FCLK Tests and Non-FCLK Tests
@@ -348,7 +378,7 @@ v4.5  -  Presets adjusted, CLI flags removed
     reachable via [8] Help). README cleaned up accordingly.
 
 --------------------------------------------------------------------------------
-v4.4  -  "Est. Time" per preset, [7] Edit Settings
+v0.4.4  -  "Est. Time" per preset, [7] Edit Settings
 --------------------------------------------------------------------------------
   - "Est. Time" per preset added (before the Tests column), computed from
     time/test x test count x iterations. Closed a previous gap: only the test
@@ -360,7 +390,7 @@ v4.4  -  "Est. Time" per preset, [7] Edit Settings
     afterward.
 
 --------------------------------------------------------------------------------
-v4.3  -  Preset lines formatted consistently
+v0.4.3  -  Preset lines formatted consistently
 --------------------------------------------------------------------------------
   - Name, test range, time/test, iterations always in the same order
     (previously free-form parenthetical text with no recognizable structure
@@ -369,7 +399,7 @@ v4.3  -  Preset lines formatted consistently
     [7] Custom Selection, [8] Help.
 
 --------------------------------------------------------------------------------
-v4.2  -  Bugfix: atoi() silent-zero on menu input
+v0.4.2  -  Bugfix: atoi() silent-zero on menu input
 --------------------------------------------------------------------------------
   - atoi() silently returned 0 on non-numeric menu input (e.g. accidentally
     typed CLI syntax "-T 1, 2, 3"), and 0 meant "Start Test" - a typo would
@@ -383,7 +413,7 @@ v4.2  -  Bugfix: atoi() silent-zero on menu input
     instead of clearing it if no valid value is given at all.
 
 --------------------------------------------------------------------------------
-v4.1  -  Logo 64x64 -> 120x120, menu semantics changed
+v0.4.1  -  Logo 64x64 -> 120x120, menu semantics changed
 --------------------------------------------------------------------------------
   - At 64x64, too few pixels for recognizable detail.
   - Menu semantics changed: presets now only set the configuration and return
@@ -394,7 +424,7 @@ v4.1  -  Logo 64x64 -> 120x120, menu semantics changed
     after every preset choice. Default on menu entry = "Standard Test" preset.
 
 --------------------------------------------------------------------------------
-v4.0  -  Interactive start menu
+v0.4.0  -  Interactive start menu
 --------------------------------------------------------------------------------
   - Linux & Windows on equal footing, replaces a colleague's .bat-wrapper
     approach (which showed a selection menu with system info + presets before
@@ -409,7 +439,7 @@ v4.0  -  Interactive start menu
     newly needs -ladvapi32 for this.
 
 --------------------------------------------------------------------------------
-v3.10  -  Existing suggestions sorted into categories
+v0.3.10  -  Existing suggestions sorted into categories
 --------------------------------------------------------------------------------
   - FCLK recommendations belong in Misc (not a timing parameter), voltage
     recommendations (VDD/VDDQ/VDDIO_MEM/VDDCR_SOC) in Voltages. 14 of 27
@@ -418,7 +448,7 @@ v3.10  -  Existing suggestions sorted into categories
     for all 23 tests, still waiting on the colleague's table.
 
 --------------------------------------------------------------------------------
-v3.9  -  Fix split into 4 sub-categories
+v0.3.9  -  Fix split into 4 sub-categories
 --------------------------------------------------------------------------------
   - Timings/Voltages/Misc/Resistance as a named DiagEntry typedef, because of
     a detailed cause table (RTT/ProcODT etc.) a colleague was working on.
@@ -427,7 +457,7 @@ v3.9  -  Fix split into 4 sub-categories
     (placeholders). Empty fields shown as "-" instead of a blank line.
 
 --------------------------------------------------------------------------------
-v3.7/3.8  -  GB/s live display
+v0.3.7/0.3.8  -  GB/s live display
 --------------------------------------------------------------------------------
   - Global byte counter (g_bytes_done), incremented by each test at the point
     where data is actually read/written - with the correct test-specific
@@ -445,7 +475,7 @@ v3.7/3.8  -  GB/s live display
     fixed before any build shipped.
 
 --------------------------------------------------------------------------------
-v3.6  -  Community logo embedded as Windows icon
+v0.3.6  -  Community logo embedded as Windows icon
 --------------------------------------------------------------------------------
   - Pixel-art ram butting a DDR5 stick: generated a multi-resolution .ico
     (16-256px) from the 512px PNG, linked into the .exe via windres + a .rc
@@ -453,9 +483,9 @@ v3.6  -  Community logo embedded as Windows icon
     README.
 
 --------------------------------------------------------------------------------
-v3.5  -  Manual correction of the fix suggestions
+v0.3.5  -  Manual correction of the fix suggestions
 --------------------------------------------------------------------------------
-  - Corrected several 3.4 suggestions that were technically wrong: on DDR5
+  - Corrected several 0.3.4 suggestions that were technically wrong: on DDR5
     tCL is only adjustable in steps of 2 (AM4 additionally only with GDM off),
     tWR on AM5 runs in steps of 6 (e.g. 48->54->60, not +1), tRRD_S/L
     adjustments were missing the note about the tFAW dependency (+4 must move
@@ -464,14 +494,14 @@ v3.5  -  Manual correction of the fix suggestions
     sum. All affected entries in DIAGNOSIS[] and the README corrected in sync.
 
 --------------------------------------------------------------------------------
-v3.4  -  Fix suggestion added alongside the cause
+v0.3.4  -  Fix suggestion added alongside the cause
 --------------------------------------------------------------------------------
   - DIAGNOSIS[] struct extended with a third field (fix), a "Fix:" line in the
     [FAIL] block and error log. Suggestions initially deliberately
     generic/conservative (timing +1, voltage "slightly" raised).
 
 --------------------------------------------------------------------------------
-v3.3  -  Renamed ramstress -> RAMpage
+v0.3.3  -  Renamed ramstress -> RAMpage
 --------------------------------------------------------------------------------
   - A pun fitting the aggressive character. Carried through the source file
     (ramstress.c -> rampage.c), the banner (box-drawing realigned, inner width
@@ -479,7 +509,7 @@ v3.3  -  Renamed ramstress -> RAMpage
     function/variable names deliberately left unchanged (not user-visible).
 
 --------------------------------------------------------------------------------
-v3.2  -  DIAGNOSIS[] table added
+v0.3.2  -  DIAGNOSIS[] table added
 --------------------------------------------------------------------------------
   - On a [FAIL], a suspected cause is now shown automatically (exact string
     comparison, no prefix heuristic, since e.g. "Hammer" would otherwise
@@ -488,7 +518,7 @@ v3.2  -  DIAGNOSIS[] table added
     in the terminal and in the error log.
 
 --------------------------------------------------------------------------------
-v3.1  -  Windows fix: box-drawing character mojibake
+v0.3.1  -  Windows fix: box-drawing character mojibake
 --------------------------------------------------------------------------------
   - The box-drawing header (╔═╗) appeared as mojibake, since the Windows
     console defaults to codepage 850/1252 instead of UTF-8.
@@ -497,7 +527,7 @@ v3.1  -  Windows fix: box-drawing character mojibake
     ram_enable_ansi_console().
 
 --------------------------------------------------------------------------------
-v3.0  -  Windows release (.exe)
+v0.3.0  -  Windows release (.exe)
 --------------------------------------------------------------------------------
   - Goal: make RAM testing available to Windows users too, as a one-time port
     rather than a separately maintained second codebase (Linux retains
@@ -517,7 +547,7 @@ v3.0  -  Windows release (.exe)
     complex thread coordination (ShareStorm, ProdCons) - all PASS.
 
 --------------------------------------------------------------------------------
-v2.18  -  ShareStorm fix 2: barrier participant count
+v0.2.18  -  ShareStorm fix 2: barrier participant count
 --------------------------------------------------------------------------------
   - The barrier participant count was based on get_nprocs() (the system's
     logical CPUs), which didn't necessarily match the actual number of worker
@@ -534,7 +564,7 @@ v2.18  -  ShareStorm fix 2: barrier participant count
     immediate false positive.
 
 --------------------------------------------------------------------------------
-v2.17  -  ShareStorm fix 1: SIGSEGV
+v0.2.17  -  ShareStorm fix 1: SIGSEGV
 --------------------------------------------------------------------------------
   - Race condition in both setup AND cleanup of the global shared-arena buffer
     - multiple threads could allocate in parallel (double allocation), and one
@@ -543,12 +573,12 @@ v2.17  -  ShareStorm fix 1: SIGSEGV
   - Interim fix: allocation under a mutex, buffer lives for the entire process
     runtime, pthread_barrier_t synchronizes threads at the start/end of each
     iteration - fixed the crash, but the barrier participant-count logic
-    remained broken (see 2.18).
+    remained broken (see 0.2.18).
 
 --------------------------------------------------------------------------------
-v2.16  -  3 more FCLK tests
+v0.2.16  -  3 more FCLK tests
 --------------------------------------------------------------------------------
-  - 2.12 didn't necessarily cover the hardest Fabric patterns.
+  - 0.2.12 didn't necessarily cover the hardest Fabric patterns.
   - FabChain: like DepChain, but all threads simultaneously run dependent
     chains through the same shared 128-MiB region instead of separate per-
     thread buffers - stress lands on the Fabric path (cross-thread contention
@@ -562,13 +592,13 @@ v2.16  -  3 more FCLK tests
   - Test count raised to 23.
 
 --------------------------------------------------------------------------------
-v2.15  -  Timestamp in the [FAIL] block
+v0.2.15  -  Timestamp in the [FAIL] block
 --------------------------------------------------------------------------------
   - localtime_r + strftime, both in the terminal and in the error log -
     enables correlation with temperature-logging software running in parallel.
 
 --------------------------------------------------------------------------------
-v2.14  -  4 more redundant tests removed
+v0.2.14  -  4 more redundant tests removed
 --------------------------------------------------------------------------------
   - After a critical review: WalkBit (also covered by Random/Invert), BitFade
     (fully covered by RefreshStr), Invert (a subset of Random+RMWStorm),
@@ -578,13 +608,13 @@ v2.14  -  4 more redundant tests removed
     tests.
 
 --------------------------------------------------------------------------------
-v2.13  -  Compiler-warning fix
+v0.2.13  -  Compiler-warning fix
 --------------------------------------------------------------------------------
   - Removed unused variable "iter" in WalkBit (was incremented but never
     read).
 
 --------------------------------------------------------------------------------
-v2.12  -  2 FCLK tests
+v0.2.12  -  2 FCLK tests
 --------------------------------------------------------------------------------
   - FabricFlood, ProducerConsumer. Rationale: classic stress tests (including
     TM5, y-cruncher) often miss FCLK instability, since the Infinity Fabric
@@ -603,7 +633,7 @@ v2.12  -  2 FCLK tests
     microarchitecture isn't publicly documented.
 
 --------------------------------------------------------------------------------
-v2.11  -  3 new tests, last CBS timing gap closed
+v0.2.11  -  3 new tests, last CBS timing gap closed
 --------------------------------------------------------------------------------
   - tWRPRE/tRDPRE excluded, not adjustable in BIOS.
   - BusTurn: fast write->read->write sequences in small (1 MiB) chunks, small
@@ -614,14 +644,14 @@ v2.11  -  3 new tests, last CBS timing gap closed
     read-read or write-write sequences across different regions.
 
 --------------------------------------------------------------------------------
-v2.10  -  3 redundant tests removed
+v0.2.10  -  3 redundant tests removed
 --------------------------------------------------------------------------------
   - Modulo, AddrXOR, Checker removed (sufficiently covered by Stride/RowCross
     and DepChain/BitReversal respectively). Kept the total count at 19 (3 out,
-    3 in from 2.9).
+    3 in from 0.2.9).
 
 --------------------------------------------------------------------------------
-v2.9  -  3 new tests from the AM5 CBS timing list
+v0.2.9  -  3 new tests from the AM5 CBS timing list
 --------------------------------------------------------------------------------
   - Covers tRTP, tWTRS/L, tRDWR, tWRRD, tRDRD_SC/SD/DD, tWRWR_SC/SD/DD.
   - BankConflict: targeted accesses to the same DRAM bank from different rows
@@ -634,7 +664,7 @@ v2.9  -  3 new tests from the AM5 CBS timing list
     stresses tWR/tWTR.
 
 --------------------------------------------------------------------------------
-v2.8  -  Bugfix Hammer: deadline-check hang at 99%
+v0.2.8  -  Bugfix Hammer: deadline-check hang at 99%
 --------------------------------------------------------------------------------
   - Until now, the deadline was only checked between complete test runs, not
     within the row-iteration loop. With a large buffer and full HAMMER_REPS
@@ -644,9 +674,9 @@ v2.8  -  Bugfix Hammer: deadline-check hang at 99%
     to 50,000 (spreads the same total load over more, shorter runs).
 
 --------------------------------------------------------------------------------
-v2.7  -  Bugfix DepChain/PtrChase: OOM from the permutation array
+v0.2.7  -  Bugfix DepChain/PtrChase: OOM from the permutation array
 --------------------------------------------------------------------------------
-  - After the 2.6 fix, each thread additionally allocated a permutation array
+  - After the 0.2.6 fix, each thread additionally allocated a permutation array
     the size of the buffer - e.g. with a 32 GiB test buffer and 16 threads,
     that's ~32 GiB of extra demand in total -> kernel OOM killer (SIGKILL)
     after about 20-25s.
@@ -655,7 +685,7 @@ v2.7  -  Bugfix DepChain/PtrChase: OOM from the permutation array
     coverage over the test runtime.
 
 --------------------------------------------------------------------------------
-v2.6  -  Bugfix DepChain: LCG instead of a real permutation
+v0.2.6  -  Bugfix DepChain: LCG instead of a real permutation
 --------------------------------------------------------------------------------
   - Root cause was a simple LCG (linear congruential generator) used to
     generate chain indices instead of a true permutation - LCGs over a bounded
@@ -666,13 +696,13 @@ v2.6  -  Bugfix DepChain: LCG instead of a real permutation
   - Fix: Fisher-Yates shuffle (guaranteed bijective).
 
 --------------------------------------------------------------------------------
-v2.5  -  New defaults
+v0.2.5  -  New defaults
 --------------------------------------------------------------------------------
   - 300s/test (instead of 600), 90% RAM (instead of 85) - reflect the defaults
     actually being used in practice.
 
 --------------------------------------------------------------------------------
-v2.4  -  Test table sorted by severity
+v0.2.4  -  Test table sorted by severity
 --------------------------------------------------------------------------------
   - Hardest first, index 0 - so multiple passes provide thermal coverage
     across the ENTIRE suite (pass 1 = cold DIMMs, pass 2 = warm), instead of
@@ -681,7 +711,7 @@ v2.4  -  Test table sorted by severity
     at moderate warm-up.
 
 --------------------------------------------------------------------------------
-v2.3  -  4 new tests: y-cruncher-level severity
+v0.2.3  -  4 new tests: y-cruncher-level severity
 --------------------------------------------------------------------------------
   - Goal: y-cruncher-level severity through dependent, non-prefetchable access
     patterns instead of independent reads/writes.
@@ -696,7 +726,7 @@ v2.3  -  4 new tests: y-cruncher-level severity
     buffer.
 
 --------------------------------------------------------------------------------
-v2.2  -  3 new tests
+v0.2.2  -  3 new tests
 --------------------------------------------------------------------------------
   - HammerStorm: combines Row-Hammer (subthread hammers aggressor rows) with
     simultaneous random write/verify in the main thread on the same buffer -
@@ -709,11 +739,11 @@ v2.2  -  3 new tests
     62.4us), to deliberately hit refresh-window boundaries.
 
 --------------------------------------------------------------------------------
-v2.1  -  Gallop removed, 4 new tests
+v0.2.1  -  Gallop removed, 4 new tests
 --------------------------------------------------------------------------------
   - Gallop (galloping-bit) removed: functionally covered by Checker/Modulo,
     and additionally affected by the same deadline-blocking bug that later
-    showed up in Hammer in 2.8.
+    showed up in Hammer in 0.2.8.
   - Stride: variable jump distances (64B-512B) forward/backward, stresses IMC
     prefetcher logic and tRCD/tRP under non-linear access.
   - RowCross: writes row A, immediately activates row B (forces precharge of
@@ -725,7 +755,7 @@ v2.1  -  Gallop removed, 4 new tests
     DIMM).
 
 --------------------------------------------------------------------------------
-v2.0  -  Test loops rebuilt around time-per-test
+v0.2.0  -  Test loops rebuilt around time-per-test
 --------------------------------------------------------------------------------
   - Every test now runs in a do-while loop with a deadline check
     (CLOCK_MONOTONIC) until the configured time has elapsed. Each iteration
@@ -734,7 +764,7 @@ v2.0  -  Test loops rebuilt around time-per-test
     usleep(500000) in the main thread in parallel with the workers.
 
 --------------------------------------------------------------------------------
-v1.1  -  Fail-fast instead of collecting errors
+v0.1.1  -  Fail-fast instead of collecting errors
 --------------------------------------------------------------------------------
   - g_stop flag, checked by all threads via !g_stop in the verify loop.
     Rationale: on unstable RAM, continuing after the first error yields no
@@ -743,7 +773,7 @@ v1.1  -  Fail-fast instead of collecting errors
     survives a system crash/reset too.
 
 --------------------------------------------------------------------------------
-v1.0  -  Initial version
+v0.1.0  -  Initial version
 --------------------------------------------------------------------------------
   - 9 tests: WalkBit, Random, Checker, AddrXOR, Invert, Modulo, Gallop,
     Hammer, BitFade. One run = one complete write+verify pass over the buffer,

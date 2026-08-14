@@ -51,7 +51,7 @@ actually discouraged: running the process through `sudo` (especially with
 the common sudoers default `use_pty`) attaches it to a sudo-provided
 pseudo-terminal relay instead of the real terminal directly — under the
 kind of extreme load this tool generates, that can produce visible
-artifacts in the `\r`-updating live progress line (see changelog v5.11).
+artifacts in the `\r`-updating live progress line (see changelog v0.5.11).
 
 The menu shows system info (CPU, cores, RAM) and the currently selected
 test settings, switchable via number keys to one of the predefined presets:
@@ -202,7 +202,7 @@ confusing than a clear "nothing here").
 - Close all other memory-intensive applications beforehand
 - **Program language:** The program's own visible output (menu, progress
   display, help, `[FAIL]` block including cause/fix suggestion) has been
-  fully English since v5.7, regardless of which README language you're
+  fully English since v0.5.7, regardless of which README language you're
   reading.
 - Order: each pass runs through tests 0–22 completely, then pass 2 begins —
   this ensures thermal coverage (later passes run on warmed-up DIMMs)
@@ -210,8 +210,8 @@ confusing than a clear "nothing here").
   the user's temperature tracking, the thermal peak occurs there, not in
   the middle of the suite as originally assumed; retention errors are
   temperature-dependent (corrected note — this entry was still stuck at
-  the old index 12/"middle" from before the 4.9 reordering until v5.0)
-- **Fixed stress windows (since v5.0):** Hammer, HammerStorm, BankConfl,
+  the old index 12/"middle" from before the 0.4.9 reordering until v0.5.0)
+- **Fixed stress windows (since v0.5.0):** Hammer, HammerStorm, BankConfl,
   and RowCross work in a fixed 64-MiB window (RefreshStr in 4 MiB),
   independent of the configured buffer size, that stays stable for the
   entire test duration, instead of sweeping once through the (often

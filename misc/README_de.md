@@ -52,7 +52,7 @@ sogar abgeraten: läuft der Prozess über `sudo` (v.a. mit dem verbreiteten
 Sudoers-Default `use_pty`), hängt er nicht mehr direkt am echten Terminal,
 sondern an einem von sudo bereitgestellten Pseudo-Terminal-Relay — unter der
 hier typischen Extremlast kann das zu sichtbaren Artefakten in der
-`\r`-aktualisierten Live-Fortschrittszeile führen (siehe Changelog v5.11).
+`\r`-aktualisierten Live-Fortschrittszeile führen (siehe Changelog v0.5.11).
 
 Das Menü zeigt System-Infos (CPU, Kerne, RAM) und die aktuell gewählten
 Testeinstellungen, per Zifferntaste umschaltbar auf einen der
@@ -204,7 +204,7 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 - Alle anderen speicherintensiven Anwendungen vorher schließen
 - **Programmsprache:** Die sichtbare Ausgabe des Programms selbst (Menü,
   Fortschrittsanzeige, Hilfe, `[FAIL]`-Block inkl. Ursache/Lösungsvorschlag)
-  ist seit v5.7 durchgehend auf Englisch, unabhängig davon, welche Sprache
+  ist seit v0.5.7 durchgehend auf Englisch, unabhängig davon, welche Sprache
   dieses README verwendet. Diese README bleibt bewusst auf Deutsch (Doku für
   deutschsprachige Leser), beschreibt aber ein englischsprachiges Programm.
 - Reihenfolge: jeder Pass läuft Test 0–22 komplett durch, dann beginnt Pass 2 —
@@ -212,9 +212,9 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 - RefreshStr (Test 2) läuft bewusst direkt nach DepChain/PtrChase — laut
   User-Temperatur-Tracking liegt das thermische Peak dort, nicht in der
   Suiten-Mitte wie ursprünglich angenommen; Retention-Fehler sind
-  temperaturabhängig (korrigierter Hinweis, war hier bis v5.0 noch mit dem
-  alten Index 12/"Mitte" aus der Zeit vor der 4.9-Umsortierung stehengeblieben)
-- **Fixe Stress-Fenster (seit v5.0):** Hammer, HammerStorm, BankConfl und
+  temperaturabhängig (korrigierter Hinweis, war hier bis v0.5.0 noch mit dem
+  alten Index 12/"Mitte" aus der Zeit vor der 0.4.9-Umsortierung stehengeblieben)
+- **Fixe Stress-Fenster (seit v0.5.0):** Hammer, HammerStorm, BankConfl und
   RowCross arbeiten unabhängig von der eingestellten Puffergröße in einem
   festen 64-MiB-Fenster (RefreshStr in 4 MiB), das für die komplette
   Testdauer stabil bleibt, statt einmal komplett durch den (bei großem RAM

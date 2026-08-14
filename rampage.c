@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.13"
+#define RAMPAGE_VERSION "0.5.14"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -52,6 +52,23 @@
  * aktivieren. Der Rest des Programms (Tests, CLI, Logging) bleibt unverändert
  * und plattformneutral.
  * ---------------------------------------------------------------------- */
+
+/* v5.14: CPU-Topologie (welche logischen Prozessoren teilen sich einen
+ * physischen Kern). Wird gebraucht, um Producer/Consumer in ProdCons
+ * garantiert auf VERSCHIEDENE physische Kerne zu legen -- siehe die
+ * ausfuehrliche Begruendung bei ram_build_cpu_order().
+ * Die Nummerierung der logischen Prozessoren darf NICHT geraten werden: das
+ * BIOS ist frei, sie in beliebiger Reihenfolge zu vergeben (NUMA zuerst,
+ * Core zuerst, SMT zuerst), und die beiden Betriebssysteme tun das in der
+ * Praxis unterschiedlich. Daher wird sie zur Laufzeit abgefragt. */
+#define RAM_MAX_CPUS 256
+#define RAM_MAX_SMT    8
+
+typedef struct {
+    int lp[RAM_MAX_CPUS][RAM_MAX_SMT]; /* logische Prozessoren je Kern       */
+    int n[RAM_MAX_CPUS];               /* Anzahl davon je Kern               */
+    int ncores;                        /* Anzahl erkannter physischer Kerne  */
+} RamCoreMap;
 
 #ifdef _WIN32
 
@@ -152,10 +169,77 @@ static size_t ram_get_l3_cache_bytes(void)
     return result;
 }
 
+/* v5.14: fragt ueber GetLogicalProcessorInformationEx(RelationProcessorCore)
+ * ab, welche logischen Prozessoren zu welchem physischen Kern gehoeren. Die
+ * API liefert pro aktivem Kern eine PROCESSOR_RELATIONSHIP; deren GroupMask
+ * traegt die Bitmaske der logischen Prozessoren dieses Kerns (GroupCount ist
+ * bei RelationProcessorCore laut Doku immer 1).
+ * Nur Gruppe 0 wird beruecksichtigt: SetThreadAffinityMask() wirkt ohnehin
+ * nur innerhalb der Prozessorgruppe des Threads, und >64 logische CPUs
+ * (= mehrere Gruppen) sind fuer die Zielhardware nicht relevant. Wird dort
+ * nichts gefunden, faellt ram_build_cpu_order() auf die Identitaets-
+ * Reihenfolge zurueck. */
+static int ram_detect_cores(RamCoreMap *m)
+{
+    DWORD len = 0;
+    m->ncores = 0;
+
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
+    if (len == 0) return 0;
+
+    BYTE *buf = (BYTE *)malloc(len);
+    if (!buf) return 0;
+
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
+            (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)buf, &len)) {
+        free(buf);
+        return 0;
+    }
+
+    DWORD off = 0;
+    while (off < len && m->ncores < RAM_MAX_CPUS) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e =
+            (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
+        if (e->Size == 0) break; /* Schutz gegen Endlosschleife */
+
+        if (e->Relationship == RelationProcessorCore
+            && e->Processor.GroupCount >= 1
+            && e->Processor.GroupMask[0].Group == 0) {
+            KAFFINITY mask = e->Processor.GroupMask[0].Mask;
+            int cnt = 0;
+            for (int b = 0; b < (int)(sizeof(KAFFINITY) * 8)
+                            && cnt < RAM_MAX_SMT; b++) {
+                if (mask & ((KAFFINITY)1 << b))
+                    m->lp[m->ncores][cnt++] = b;
+            }
+            if (cnt > 0) {
+                m->n[m->ncores] = cnt;
+                m->ncores++;
+            }
+        }
+        off += e->Size;
+    }
+
+    free(buf);
+    return m->ncores > 0;
+}
+
 static void ram_set_thread_affinity(int cpu_id)
 {
     DWORD_PTR mask = (DWORD_PTR)1 << (cpu_id % (sizeof(DWORD_PTR) * 8));
     SetThreadAffinityMask(GetCurrentThread(), mask);
+}
+
+/* v5.14: setzt die Affinitaetsmaske des aufrufenden Threads auf ALLE fuer den
+ * Prozess erlaubten CPUs zurueck. Noetig fuer Subthreads, die aus einem
+ * bereits gepinnten Framework-Thread heraus erzeugt werden -- siehe die
+ * ausfuehrliche Begruendung bei hammerstorm_aggressor(). */
+static void ram_clear_thread_affinity(void)
+{
+    DWORD_PTR procmask = 0, sysmask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &procmask, &sysmask)
+        && procmask != 0)
+        SetThreadAffinityMask(GetCurrentThread(), procmask);
 }
 
 static void *ram_aligned_alloc(size_t alignment, size_t size)
@@ -325,11 +409,97 @@ static size_t ram_get_l3_cache_bytes(void)
     return 0;
 }
 
+/* v5.14: Linux-Gegenstueck zur Windows-Topologieerkennung. Quelle ist sysfs:
+ * /sys/devices/system/cpu/cpuN/topology/core_id zusammen mit
+ * physical_package_id identifiziert den physischen Kern eindeutig (core_id
+ * allein reicht nicht, sie ist nur innerhalb eines Packages eindeutig und
+ * wiederholt sich auf Mehr-Sockel-Systemen). Logische Prozessoren mit
+ * demselben (package, core) sind SMT-Geschwister.
+ * Schlaegt das Lesen fehl (z.B. Container ohne vollstaendiges sysfs), faellt
+ * ram_build_cpu_order() auf die Identitaets-Reihenfolge zurueck. */
+static int ram_read_topology_id(int cpu, const char *what)
+{
+    char path[128];
+    snprintf(path, sizeof(path),
+             "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    int val = -1;
+    if (fscanf(f, "%d", &val) != 1) val = -1;
+    fclose(f);
+    return val;
+}
+
+static int ram_detect_cores(RamCoreMap *m)
+{
+    int ncpus = ram_get_ncpus();
+    int key_pkg[RAM_MAX_CPUS], key_core[RAM_MAX_CPUS];
+
+    m->ncores = 0;
+    if (ncpus <= 0) return 0;
+    if (ncpus > RAM_MAX_CPUS) ncpus = RAM_MAX_CPUS;
+
+    for (int cpu = 0; cpu < ncpus; cpu++) {
+        int core = ram_read_topology_id(cpu, "core_id");
+        int pkg  = ram_read_topology_id(cpu, "physical_package_id");
+        if (core < 0) return 0;   /* sysfs nicht lesbar -> Fallback */
+        if (pkg  < 0) pkg = 0;
+
+        int found = -1;
+        for (int c = 0; c < m->ncores; c++) {
+            if (key_core[c] == core && key_pkg[c] == pkg) { found = c; break; }
+        }
+        if (found < 0) {
+            if (m->ncores >= RAM_MAX_CPUS) break;
+            found           = m->ncores++;
+            key_core[found] = core;
+            key_pkg[found]  = pkg;
+            m->n[found]     = 0;
+        }
+        if (m->n[found] < RAM_MAX_SMT)
+            m->lp[found][m->n[found]++] = cpu;
+    }
+    return m->ncores > 0;
+}
+
 static void ram_set_thread_affinity(int cpu_id)
 {
     cpu_set_t cs;
     CPU_ZERO(&cs);
     CPU_SET(cpu_id, &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
+}
+
+/* v5.14: setzt die Affinitaetsmaske des aufrufenden Threads auf ALLE erlaubten
+ * CPUs zurueck. Noetig fuer Subthreads, die aus einem bereits gepinnten
+ * Framework-Thread heraus erzeugt werden -- unter Linux erbt ein per
+ * pthread_create() erzeugter Thread die Maske des erzeugenden Threads, ein
+ * solcher Subthread landet also sonst zwangsweise auf genau der einen CPU
+ * seines Parents (siehe Begruendung bei hammerstorm_aggressor()).
+ * Die Maske wird per sched_getaffinity(getpid()) vom Haupt-Thread geholt
+ * statt als Bits 0..ncpus-1 selbst zusammengebaut: der Haupt-Thread wird nie
+ * gepinnt (nur die Worker in thread_worker()), traegt also noch die
+ * urspruengliche Maske. Ein selbst gebauter 0..n-1-Bereich waere dagegen
+ * falsch, sobald die CPU-Nummerierung Luecken hat (offline CPUs, cgroup-
+ * oder taskset-Einschraenkung) -- er koennte eine nicht erlaubte CPU
+ * enthalten, womit der Aufruf mit EINVAL komplett fehlschlaegt und die
+ * geerbte Ein-CPU-Maske unbemerkt stehen bliebe. */
+static void ram_clear_thread_affinity(void)
+{
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(getpid(), sizeof(cpu_set_t), &cs) == 0
+        && CPU_COUNT(&cs) > 0) {
+        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
+        return;
+    }
+    /* Fallback, falls sched_getaffinity() fehlschlaegt: Bits 0..ncpus-1 */
+    int n = ram_get_ncpus();
+    if (n <= 0) n = 1;
+    if (n > CPU_SETSIZE) n = CPU_SETSIZE;
+    CPU_ZERO(&cs);
+    for (int i = 0; i < n; i++)
+        CPU_SET(i, &cs);
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
 }
 
@@ -363,6 +533,78 @@ static int ram_ensure_dir(const char *path)
 }
 
 #endif
+
+/* -------------------------------------------------------------------------
+ * v5.14: topologiebewusste CPU-Reihenfolge
+ *
+ * Liefert eine Reihenfolge logischer Prozessoren, in der aufeinanderfolgende
+ * Eintraege garantiert auf VERSCHIEDENEN physischen Kernen liegen: erst je
+ * ein logischer Prozessor pro Kern, dann der jeweils zweite, usw.
+ *
+ * Hintergrund: ProdCons muss Producer und Consumer auf verschiedene
+ * physische Kerne legen, damit der Coherency-Verkehr tatsaechlich ueber den
+ * Fabric laeuft statt im gemeinsamen L1/L2 eines SMT-Paares aufgeloest zu
+ * werden. Welche CPU-Nummern SMT-Geschwister sind, darf dafuer aber NICHT
+ * geraten werden:
+ *   - Linux nummeriert auf AMD ueblicherweise erst alle ersten Threads
+ *     (CPU 0..7 = Kerne 0..7), dann alle Geschwister (CPU 8..15).
+ *   - Windows vergibt die Nummern haeufig kernweise (LP 0,1 = Kern 0,
+ *     LP 2,3 = Kern 1, ...).
+ * Eine feste Regel wie "jeder zweite Index" waere damit auf genau einer der
+ * beiden Plattformen richtig und auf der anderen maximal falsch -- sie
+ * wuerde Producer und Consumer exakt auf dasselbe SMT-Paar setzen. Zudem ist
+ * das BIOS grundsaetzlich frei, in beliebiger Reihenfolge zu nummerieren;
+ * es gibt fuer keine der beiden Varianten eine Zusicherung. Die Zuordnung
+ * wird daher zur Laufzeit beim OS erfragt (ram_detect_cores()).
+ *
+ * Fallback bei nicht ermittelbarer Topologie: Identitaets-Reihenfolge
+ * (0,1,2,...). Das ist nicht schlechter als der Zustand vor v5.14 und
+ * fuehrt insbesondere nie zu einem Fehlverhalten ueber die
+ * Thread-Platzierung hinaus.
+ * ---------------------------------------------------------------------- */
+static int ram_build_cpu_order(int *order, int max)
+{
+    int count = 0;
+
+    if (!order || max <= 0) return 0;
+
+    RamCoreMap *m = (RamCoreMap *)malloc(sizeof(RamCoreMap));
+    if (m && ram_detect_cores(m) && m->ncores > 0) {
+        /* Kerne nach ihrem kleinsten logischen Prozessor sortieren: die
+         * Reihenfolge, in der das OS die Kerne meldet, ist ausdruecklich
+         * nicht zugesichert und darf sich zwischen Aufrufen aendern. Ohne
+         * Sortierung waere die Thread-Verteilung nicht reproduzierbar. */
+        for (int i = 1; i < m->ncores; i++) {
+            for (int j = i; j > 0 && m->lp[j-1][0] > m->lp[j][0]; j--) {
+                int tmp_lp[RAM_MAX_SMT];
+                memcpy(tmp_lp,     m->lp[j-1], sizeof(tmp_lp));
+                memcpy(m->lp[j-1], m->lp[j],   sizeof(tmp_lp));
+                memcpy(m->lp[j],   tmp_lp,     sizeof(tmp_lp));
+                int tmp_n = m->n[j-1];
+                m->n[j-1] = m->n[j];
+                m->n[j]   = tmp_n;
+            }
+        }
+
+        /* Round-Robin ueber die Kerne: erst der 0. logische Prozessor jedes
+         * Kerns, dann der 1., usw. */
+        for (int k = 0; k < RAM_MAX_SMT && count < max; k++) {
+            for (int c = 0; c < m->ncores && count < max; c++) {
+                if (k < m->n[c])
+                    order[count++] = m->lp[c][k];
+            }
+        }
+    }
+    free(m);
+
+    if (count == 0) {                      /* Fallback: Identitaet */
+        int ncpus = ram_get_ncpus();
+        if (ncpus <= 0) ncpus = 1;
+        for (int i = 0; i < ncpus && i < max; i++)
+            order[count++] = i;
+    }
+    return count;
+}
 
 /* -------------------------------------------------------------------------
  * Configuration / Defaults
@@ -1576,6 +1818,22 @@ static void *hammerstorm_aggressor(void *arg)
     size_t        rows = h->size / DRAM_ROW;
     uint64_t      iter = 0;
 
+    /* v5.14 (Bugfix): dieser Subthread wird aus einem Framework-Thread heraus
+     * erzeugt, der in thread_worker() bereits per ram_set_thread_affinity()
+     * auf GENAU EINE logische CPU gepinnt wurde. Unter Linux erbt ein per
+     * pthread_create() erzeugter Thread die Affinitaetsmaske des erzeugenden
+     * Threads -- der Aggressor landete dadurch zwangsweise auf derselben
+     * logischen CPU wie sein Parent. Beide liefen dann nicht parallel,
+     * sondern wurden vom Scheduler im Millisekundentakt gegeneinander
+     * getauscht, was die Hammer-Rate grob halbierte und den beabsichtigten
+     * "Hammering UND Victim-Writes gleichzeitig"-Charakter des Tests
+     * aufhob. Maske hier daher zurueck auf alle CPUs, damit der Scheduler
+     * Parent und Aggressor auf verschiedene logische CPUs legen kann.
+     * NICHT auf eine feste CPU pinnen: bei nthreads == ncpus sind bereits
+     * alle logischen CPUs von Framework-Threads belegt, eine feste Wahl
+     * wuerde nur eine andere Kollision erzwingen. */
+    ram_clear_thread_affinity();
+
     if (rows < 3) return NULL;
 
     while (!h->stop && !g_stop) {
@@ -2745,6 +3003,9 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
  * bevor die Fehlerkorrektur greift.
  * Implementierung: zwei Thread-Gruppen teilen einen Shared-Buffer.
  * Producer schreibt sequenziell, Consumer liest mit minimalem Delay.
+ * Die Rollen sind alternierend ueber die logischen CPUs verteilt und jeder
+ * Worker pinnt sich selbst -- beides ist fuer die Wirksamkeit des Tests
+ * zwingend, siehe die Begruendungen in pc_worker() und test_prodcons().
  * ---------------------------------------------------------------------- */
 
 /* Shared state zwischen Producer- und Consumer-Threads */
@@ -2762,6 +3023,7 @@ static volatile int  g_pc_running  = 0;
 typedef struct {
     int      is_producer;
     int      thread_id;
+    int      cpu_id;      /* v5.14: eigene logische CPU, siehe pc_worker() */
     uint64_t errors;
     uint64_t seed;
     struct timespec deadline;
@@ -2773,6 +3035,17 @@ static void *pc_worker(void *arg)
     uint64_t err   = 0;
     uint64_t key   = a->seed ^ 0xCAFEBABE00000000ULL;
     size_t   ns    = g_pc_nslots;
+
+    /* v5.14 (Bugfix): diese Threads werden aus dem Framework-Thread 0 heraus
+     * erzeugt, der in thread_worker() bereits auf CPU 0 gepinnt wurde. Unter
+     * Linux erben sie dessen Maske -- ALLE Producer und Consumer liefen
+     * dadurch auf der einen logischen CPU 0. Damit lief der gesamte
+     * Coherency-Verkehr innerhalb eines einzigen Kerns ueber dessen L1/L2 und
+     * beruehrte den Infinity Fabric nie, obwohl ProdCons genau als
+     * FCLK-/Fabric-Test deklariert ist. Jeder Worker setzt seine Maske daher
+     * explizit selbst -- das ueberschreibt die geerbte Maske. */
+    if (a->cpu_id >= 0)
+        ram_set_thread_affinity(a->cpu_id);
 
     if (a->is_producer) {
         uint64_t seq = 1;
@@ -2842,19 +3115,38 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     g_pc_nslots  = nslots;
     g_pc_running = 1;
 
-    /* Use half logical CPUs as producers, half as consumers */
+    /* Producer/Consumer alternierend ueber die topologiebewusste Reihenfolge */
     int ncpus    = ram_get_ncpus();
     int npc      = (ncpus < 2) ? 2 : ncpus;
-    int nproducers = npc / 2;
-    int nconsumers = npc - nproducers;
+    int nproducers = 0, nconsumers = 0;
 
-    PCThreadArg *args = calloc(npc, sizeof(PCThreadArg));
-    pthread_t   *tids = calloc(npc, sizeof(pthread_t));
-    if (!args || !tids) { ram_aligned_free(slots); free(args); free(tids); return err; }
+    int         *cpu_order = (int *)calloc((size_t)npc, sizeof(int));
+    PCThreadArg *args      = calloc(npc, sizeof(PCThreadArg));
+    pthread_t   *tids      = calloc(npc, sizeof(pthread_t));
+    if (!args || !tids || !cpu_order) {
+        ram_aligned_free(slots); free(args); free(tids); free(cpu_order);
+        return err;
+    }
+    int norder = ram_build_cpu_order(cpu_order, npc);
 
     for (int i = 0; i < npc; i++) {
-        args[i].is_producer = (i < nproducers) ? 1 : 0;
+        /* v5.14: Rollen ALTERNIEREND ueber cpu_order[] statt ueber die rohen
+         * CPU-Nummern. cpu_order[] ist so aufgebaut, dass aufeinander-
+         * folgende Eintraege auf verschiedenen physischen Kernen liegen
+         * (siehe ram_build_cpu_order()) -- damit sitzen Producer und
+         * Consumer garantiert nie auf demselben SMT-Paar, unabhaengig davon
+         * wie OS bzw. BIOS die logischen Prozessoren nummerieren.
+         * Ein Alternieren ueber die rohen Nummern waere dagegen nur unter
+         * Linux richtig und unter Windows (kernweise Nummerierung, LP 0/1 =
+         * Kern 0) genau verkehrt: dort laegen Producer und Consumer dann
+         * paarweise auf demselben Kern und der Coherency-Verkehr wuerde im
+         * gemeinsamen L1/L2 aufgeloest, statt ueber den Fabric zu laufen.
+         * Auf Mehr-CCD-CPUs verteilt die Reihenfolge zusaetzlich ueber die
+         * CCD-Grenze. */
+        args[i].is_producer = (i % 2 == 0) ? 1 : 0;
+        if (args[i].is_producer) nproducers++; else nconsumers++;
         args[i].thread_id   = i;
+        args[i].cpu_id      = (norder > 0) ? cpu_order[i % norder] : (i % ncpus);
         args[i].errors      = 0;
         args[i].seed        = ctx->seed ^ ((uint64_t)i << 32);
         args[i].deadline    = ctx->deadline;
@@ -2884,10 +3176,12 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     ram_aligned_free(slots);
     free(args);
     free(tids);
+    free(cpu_order);
     g_pc_slots  = NULL;
     g_pc_nslots = 0;
 
     ctx->errors += err;
+    (void)nproducers;
     (void)nconsumers;
     return err;
 }
@@ -3577,7 +3871,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = 2;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
-            active_preset = "Setting 69";
+            active_preset = "Preset69 Cfg";
             continue;
         case 1337: /* nicht im Menue gelistet: Expert Mode ein/aus, zeigt
                     * Offset/Expected/Got wieder an (siehe log_error()) */
