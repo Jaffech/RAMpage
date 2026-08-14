@@ -3,6 +3,24 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.12  -  Bugfix: Live-Fortschrittszeile unter sudo (CachyOS)
+--------------------------------------------------------------------------------
+  - Bugfix: Live-Fortschrittszeile zeigte unter CachyOS via "sudo ./rampage"
+    mehrere \r-Updates nebeneinander statt sich zu ueberschreiben.
+    print_progress() selbst war bereits korrekt per g_mutex
+    serialisiert, einziger Schreiber ist der Main-Thread - kein Race im Code.
+    Vermuteter Ausloeser: sudo (Sudoers-Default use_pty) haengt den Prozess an
+    ein eigenes Pseudo-Terminal-Relay statt direkt ans TTY; unter der hier
+    typischen Extremlast (32 Threads, ~90% RAM) kann dieses Relay kurzzeitig
+    ausgehungert werden, mehrere Updates stauen sich und werden verzoegert
+    ausgeliefert. Fix: \033[K (erase-to-end-of-line) nach jedem \r-Update statt
+    der bisherigen, rein auf Verdacht angehaengten drei Leerzeichen - loescht
+    zuverlaessig alles ab der Cursorposition bis Zeilenende, unabhaengig von
+    Laengenunterschieden zwischen zwei Updates. Zusaetzlich README/README_en
+    korrigiert: RAMpage braucht kein root/Administrator (nur normale
+    mmap/VirtualAlloc-Seiten), sudo auf Linux wird nicht mehr empfohlen.
+
+--------------------------------------------------------------------------------
 v5.11  -  Bugfix: Spaltenausrichtung bei 11-Zeichen-Testnamen
 --------------------------------------------------------------------------------
   - Live-Fortschrittszeile nutzte %-10s fuer den Testnamen, die beiden

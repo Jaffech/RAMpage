@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.11"
+#define RAMPAGE_VERSION "5.12"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -453,6 +453,25 @@ static int ram_ensure_dir(const char *path)
  * ram_enable_ansi_console()), so no extra platform code is needed. */
 #define COL_HIDE_CURSOR "\033[?25l"
 #define COL_SHOW_CURSOR "\033[?25h"
+/* v5.11: erase-to-end-of-line. User-Report (Kollege, CachyOS): beim Start
+ * per "sudo ./rampage" erschienen in der \r-aktualisierten Live-Fortschritts-
+ * zeile mehrere Snapshots nebeneinander statt sich sauber zu ueberschreiben.
+ * print_progress() selbst ist korrekt per g_mutex serialisiert (einziger
+ * Schreiber ist der Main-Thread) - kein Race im Code. Ursaechlich vermutet:
+ * sudo (CachyOS-Sudoers-Default "use_pty") haengt das Programm nicht direkt
+ * ans echte TTY, sondern relayt ueber ein eigenes Pseudo-Terminal; unter der
+ * hier typischen Extremlast (32 Threads, ~90% RAM) kann dieses Relay bzw.
+ * das Terminal-Fenster kurzzeitig vom Scheduler ausgehungert werden,
+ * mehrere \r-Updates stauen sich und werden verzoegert/gebuendelt
+ * ausgeliefert. \033[K nach jedem Update ist die dafuer korrekte, generelle
+ * Absicherung: loescht zuverlaessig alles ab der aktuellen Cursorposition
+ * bis Zeilenende, unabhaengig davon, ob und wie stark sich Zeilenlaengen
+ * zwischen zwei Updates unterscheiden - ersetzt die bisherige, rein auf
+ * Verdacht drei Leerzeichen anhaengende Notloesung in print_progress().
+ * RAMpage selbst braucht kein root (siehe ram_alloc_buffer()/ram_get_*()) -
+ * sudo war hier unnoetig und ist gleichzeitig der Automat, der den Bug erst
+ * ausloest; README/README_en korrigiert, sudo nicht mehr empfohlen. */
+#define COL_CLEAR_EOL   "\033[K"
 /* v5.1: markiert die aktuell aktive Preset-Zeile im "Recommended Tests"-
  * Menue gruen. Erst als schwarzer Text auf gruenem Hintergrund umgesetzt,
  * in v5.2 auf User-Feedback ("davon bekommt man Augenschmerzen") auf
@@ -1187,11 +1206,11 @@ static void print_progress(int pass, int total_passes, const char *test,
     printf("\r  Pass %d/%d  [", pass, total_passes);
     for (int i = 0; i < PROGRESS_BAR_WIDTH; i++) putchar(i < bar ? '#' : '.');
     if (aborted) {
-        printf("] %s%3d%%%s  %-11s  %-8s  Errors: %s%"PRIu64"%s   %6.1f GB/s   \n",
+        printf("] %s%3d%%%s  %-11s  %-8s  Errors: %s%"PRIu64"%s   %6.1f GB/s" COL_CLEAR_EOL "\n",
                COL_RED, pct, COL_RESET, test, "ABORTED",
                COL_RED, test_errors, COL_RESET, gbps);
     } else {
-        printf("] %3d%%  %-11s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s   ",
+        printf("] %3d%%  %-11s  %3ds left  Errors: %s%"PRIu64"%s   %6.1f GB/s" COL_CLEAR_EOL,
                pct, test, remaining,
                test_errors ? COL_RED : COL_GREEN, test_errors, COL_RESET, gbps);
     }

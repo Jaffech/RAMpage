@@ -41,9 +41,17 @@ builds directly on Windows, MSYS2/MinGW-w64 works with the same command.
 ## Usage
 
 ```bash
-sudo ./rampage          (Linux)
-rampage.exe              (Windows, running as Administrator recommended)
+./rampage                (Linux)
+rampage.exe               (Windows)
 ```
+
+No root/Administrator needed — RAMpage deliberately only uses normal
+`mmap`/`VirtualAlloc` pages without special privileges. `sudo` on Linux is
+actually discouraged: running the process through `sudo` (especially with
+the common sudoers default `use_pty`) attaches it to a sudo-provided
+pseudo-terminal relay instead of the real terminal directly — under the
+kind of extreme load this tool generates, that can produce visible
+artifacts in the `\r`-updating live progress line (see changelog v5.11).
 
 The menu shows system info (CPU, cores, RAM) and the currently selected
 test settings, switchable via number keys to one of the predefined presets:

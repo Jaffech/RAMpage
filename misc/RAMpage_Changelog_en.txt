@@ -3,6 +3,25 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.12  -  Bugfix: live progress line under sudo (CachyOS)
+--------------------------------------------------------------------------------
+  - Bugfix: on CachyOS, launching via "sudo ./rampage" made the live progress
+    line show several \r updates side by side instead of overwriting in
+    place. print_progress() itself was already correctly serialized via
+    g_mutex, with the main thread as the sole writer - no race in the code.
+    Suspected trigger: sudo (with the common sudoers default
+    use_pty) attaches the process to its own pseudo-terminal relay instead of
+    the real TTY directly; under the extreme load this tool generates (32
+    threads, ~90% RAM), that relay can be briefly starved of scheduling,
+    causing several updates to queue up and get delivered in a delayed batch.
+    Fix: \033[K (erase-to-end-of-line) after every \r update, replacing the
+    previous three trailing spaces that were only ever a guess - reliably
+    clears everything from the cursor position to end of line regardless of
+    length differences between two updates. Also corrected README/README_en:
+    RAMpage needs no root/Administrator privileges (only plain mmap/
+    VirtualAlloc pages), sudo on Linux is no longer recommended.
+
+--------------------------------------------------------------------------------
 v5.11  -  Bugfix: column alignment for 11-character test names
 --------------------------------------------------------------------------------
   - The live progress line used %-10s for the test name; the two longest

@@ -42,9 +42,17 @@ Befehl.
 ## Verwendung
 
 ```bash
-sudo ./rampage          (Linux)
-rampage.exe              (Windows, als Administrator empfohlen)
+./rampage                (Linux)
+rampage.exe               (Windows)
 ```
+
+Kein root/Administrator nötig — RAMpage nutzt bewusst nur normale
+`mmap`/`VirtualAlloc`-Seiten ohne Sonderrechte. Von `sudo` auf Linux wird
+sogar abgeraten: läuft der Prozess über `sudo` (v.a. mit dem verbreiteten
+Sudoers-Default `use_pty`), hängt er nicht mehr direkt am echten Terminal,
+sondern an einem von sudo bereitgestellten Pseudo-Terminal-Relay — unter der
+hier typischen Extremlast kann das zu sichtbaren Artefakten in der
+`\r`-aktualisierten Live-Fortschrittszeile führen (siehe Changelog v5.11).
 
 Das Menü zeigt System-Infos (CPU, Kerne, RAM) und die aktuell gewählten
 Testeinstellungen, per Zifferntaste umschaltbar auf einen der
