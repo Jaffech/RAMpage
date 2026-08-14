@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "5.12"
+#define RAMPAGE_VERSION "5.13"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -765,6 +765,18 @@ static volatile uint64_t g_iter_done  = 0;
 static volatile uint64_t g_bytes_done = 0; /* fuer GB/s-Anzeige - reale gelesene+geschriebene Bytes */
 static volatile uint64_t g_iter_total = 0;
 
+/* v5.13: Expert Mode - versteckter Menue-Code "1337" (analog zu den
+ * bestehenden Presets 42/69), schaltet die rohen Hex-Werte (Offset/
+ * Expected/Got) in der Live-[FAIL]-Ausgabe und der End-Fehlertabelle wieder
+ * ein. Default aus, da diese Rohdaten fuer den durchschnittlichen Nutzer
+ * ohne Nutzen sind (Cause/Fix-Diagnose bleibt davon unberuehrt immer
+ * sichtbar). Betrifft NICHT die Log-Datei - die bleibt unveraendert immer
+ * vollstaendig, da sie ohnehin nur bei Bedarf (z.B. zur Weitergabe an
+ * Kollegen) geoeffnet wird und als forensisches Artefakt keine
+ * Datenverluste haben sollte, nur weil Expert Mode beim Lauf selbst aus
+ * war. Laufzeit-only, kein Persistieren zwischen Programmstarts. */
+static int g_expert_mode = 0;
+
 /* -------------------------------------------------------------------------
  * Time helpers
  * ---------------------------------------------------------------------- */
@@ -1113,15 +1125,25 @@ static void log_error(int tid, const char *name, uint64_t off,
          * garantiert vollstaendig geschrieben ist, bevor der [FAIL]-Block
          * folgt. */
         fflush(stdout);
+        /* v5.13: Offset/Expect/Got sind Rohdaten fuer die Fehlersuche und
+         * standardmaessig ausgeblendet (siehe g_expert_mode oben) - Cause/
+         * Fix bleiben davon unberuehrt immer sichtbar, da das die eigentlich
+         * hilfreiche, direkt verwertbare Information ist. */
         fprintf(stderr,
                 "\n\033[1;31m"
                 "[FAIL] First error detected! Stopping all threads.\n"
                 "       Time    : %s\n"
                 "       Test    : %s\n"
-                "       Thread  : %d\n"
-                "       Offset  : 0x%016" PRIx64 "\n"
-                "       Expect  : 0x%016" PRIx64 "\n"
-                "       Got     : 0x%016" PRIx64 "\n"
+                "       Thread  : %d\n",
+                ts, name, tid);
+        if (g_expert_mode) {
+            fprintf(stderr,
+                    "       Offset  : 0x%016" PRIx64 "\n"
+                    "       Expect  : 0x%016" PRIx64 "\n"
+                    "       Got     : 0x%016" PRIx64 "\n",
+                    off, exp, got);
+        }
+        fprintf(stderr,
                 "       Cause   : %s\n"
                 "       Fix:\n"
                 "         Timings   : %s\n"
@@ -1130,8 +1152,7 @@ static void log_error(int tid, const char *name, uint64_t off,
                 "         Resistance: %s\n"
                 "       Log     : %s\n"
                 "\033[0m",
-                ts, name, tid, off, exp, got, cause,
-                timings, voltages, misc, resistance, g_logpath);
+                cause, timings, voltages, misc, resistance, g_logpath);
         fflush(stderr);
 
         if (g_logfile) {
@@ -3558,6 +3579,12 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
             active_preset = "Setting 69";
             continue;
+        case 1337: /* nicht im Menue gelistet: Expert Mode ein/aus, zeigt
+                    * Offset/Expected/Got wieder an (siehe log_error()) */
+            g_expert_mode = !g_expert_mode;
+            printf(COL_BOLD "\nExpert Mode: %s\n\n" COL_RESET,
+                   g_expert_mode ? "ON" : "OFF");
+            continue;
         case 6:
             printf("\n" COL_BOLD "Available tests:\n" COL_RESET);
             for (int i = 0; i < NUM_TESTS; i++)
@@ -4009,14 +4036,26 @@ int main(int argc, char **argv)
 
     if (g_errors > 0) {
         printf("\n  Error log (first %u):\n", g_errlog_idx);
-        printf("  %-4s  %-12s  %-18s  %-18s  %-18s\n",
-               "T#", "Test", "Offset", "Expected", "Got");
-        for (unsigned i = 0; i < g_errlog_idx; i++) {
-            printf("  %-4d  %-12s  0x%016" PRIx64 "  0x%016" PRIx64
-                   "  0x%016" PRIx64 "\n",
-                   g_errlog[i].thread_id, g_errlog[i].test_name,
-                   g_errlog[i].address_offset,
-                   g_errlog[i].expected, g_errlog[i].actual);
+        /* v5.13: Offset/Expected/Got standardmaessig ausgeblendet (fuer
+         * Otto Normalverbraucher unnoetige Rohdaten) - via versteckten
+         * Menue-Code "1337" (Expert Mode, siehe g_expert_mode) wieder
+         * einblendbar. Log-Datei bleibt davon unberuehrt immer vollstaendig. */
+        if (g_expert_mode) {
+            printf("  %-4s  %-12s  %-18s  %-18s  %-18s\n",
+                   "T#", "Test", "Offset", "Expected", "Got");
+            for (unsigned i = 0; i < g_errlog_idx; i++) {
+                printf("  %-4d  %-12s  0x%016" PRIx64 "  0x%016" PRIx64
+                       "  0x%016" PRIx64 "\n",
+                       g_errlog[i].thread_id, g_errlog[i].test_name,
+                       g_errlog[i].address_offset,
+                       g_errlog[i].expected, g_errlog[i].actual);
+            }
+        } else {
+            printf("  %-4s  %-12s\n", "T#", "Test");
+            for (unsigned i = 0; i < g_errlog_idx; i++) {
+                printf("  %-4d  %-12s\n",
+                       g_errlog[i].thread_id, g_errlog[i].test_name);
+            }
         }
     }
 

@@ -10,7 +10,8 @@ WINLDFLAGS = -lpthread -lm -ladvapi32
 TARGET     = rampage
 WIN_TARGET = rampage.exe
 SRC        = rampage.c
-RC         = rampage.rc
+RC         = assets/rampage.rc
+ICO        = assets/rampage.ico
 RES        = rampage_res.o
 
 .PHONY: all windows clean install
@@ -23,11 +24,12 @@ $(TARGET): $(SRC)
 
 windows: $(WIN_TARGET)
 
-$(RES): $(RC)
+$(RES): $(RC) $(ICO)
 	$(WINDRES) $(RC) -O coff -o $@
 
 $(WIN_TARGET): $(SRC) $(RES)
 	$(WINCC) $(WINCFLAGS) -o $@ $(SRC) $(RES) $(WINLDFLAGS)
+	@rm -f $(RES)
 	@echo "Windows build OK: ./$(WIN_TARGET)"
 
 clean:

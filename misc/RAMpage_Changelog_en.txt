@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.13  -  Offset/Expected/Got hidden by default, Expert Mode
+--------------------------------------------------------------------------------
+  - The raw hex values (Offset/Expected/Got) in the live [FAIL] output and
+    the end-of-run error table are of no real use to the average user and
+    distract from the actually actionable Cause/Fix block. Hidden by default
+    now, Cause/Fix remain unchanged and always visible.
+  - Entering the number combination "1337" in the menu toggles an Expert
+    Mode that brings the hex values back (runtime-only, not persisted
+    between program starts). The log file is unaffected and always stays
+    complete, since it shouldn't lose data as a forensic artifact just
+    because Expert Mode happened to be off during the run.
+
+--------------------------------------------------------------------------------
 v5.12  -  Bugfix: live progress line under sudo (CachyOS)
 --------------------------------------------------------------------------------
   - Bugfix: on CachyOS, launching via "sudo ./rampage" made the live progress

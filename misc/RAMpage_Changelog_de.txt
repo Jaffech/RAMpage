@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v5.13  -  Offset/Expected/Got standardmaessig ausgeblendet, Expert Mode
+--------------------------------------------------------------------------------
+  - Die rohen Hex-Werte (Offset/Expected/Got) in der Live-[FAIL]-Ausgabe und
+    der End-Fehlertabelle sind fuer den durchschnittlichen Nutzer ohne
+    direkten Nutzen und lenken vom eigentlich verwertbaren Cause/Fix-Block
+    ab. Standardmaessig jetzt ausgeblendet, Cause/Fix bleiben unveraendert
+    immer sichtbar.
+  - Ueber die Zahlenkombination "1337" im Menue laesst sich ein Expert Mode
+    ein-/ausschalten, der die Hex-Werte wieder einblendet (Laufzeit-only,
+    kein Persistieren zwischen Programmstarts). Die Log-Datei bleibt davon
+    unberuehrt immer vollstaendig, da sie als forensisches Artefakt keine
+    Daten verlieren soll, nur weil Expert Mode beim Lauf selbst aus war.
+
+--------------------------------------------------------------------------------
 v5.12  -  Bugfix: Live-Fortschrittszeile unter sudo (CachyOS)
 --------------------------------------------------------------------------------
   - Bugfix: Live-Fortschrittszeile zeigte unter CachyOS via "sudo ./rampage"
