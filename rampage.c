@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.5.14"
+#define RAMPAGE_VERSION "0.5.15"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1003,6 +1003,16 @@ static FILE           *g_logfile    = NULL;
  * ERRORLOG_DIR gleichzeitig fehlschlagen sollten. Puffer von 64 auf 128
  * vergroessert, damit der Ordnername mit Platz reicht. */
 static char             g_logpath[128] = "rampage_errors.log";
+/* Ergebnis-CSV neben dem .log: gleicher Zeitstempel/Ordner, nur .csv statt
+ * .log (siehe main()). Separator ';' statt ',', damit die Datei ohne
+ * manuelle Trennzeichen-Auswahl direkt in einem auf Deutsch lokalisierten
+ * Excel oeffnet (dort ist ',' bereits das Dezimaltrennzeichen). Aus
+ * demselben Grund wird der Speed-Wert mit ',' statt '.' als Dezimalzeichen
+ * geschrieben (siehe format_speed_de_csv()). Enthaelt nur die Pro-Test-
+ * Zusammenfassung (Test;Errors;Speed), nicht die einzelnen Fehlerzeilen -
+ * die bleiben wie bisher ausschliesslich im .log. */
+static char             g_csvpath[128] = "rampage_results.csv";
+static FILE            *g_csvfile      = NULL;
 static volatile uint64_t g_iter_done  = 0;
 static volatile uint64_t g_bytes_done = 0; /* fuer GB/s-Anzeige - reale gelesene+geschriebene Bytes */
 static volatile uint64_t g_iter_total = 0;
@@ -1322,6 +1332,17 @@ static const char *dash_if_empty(const char *s)
     return (s && s[0]) ? s : "-";
 }
 
+/* Formatiert einen GB/s-Wert mit ',' statt '.' als Dezimaltrennzeichen fuer
+ * die Ergebnis-CSV (deutsches Zahlenformat, passend zum ';'-Separator).
+ * snprintf() selbst bleibt locale-unabhaengig (verwendet immer '.'), daher
+ * hier ein simpler Nachbearbeitungsschritt statt setlocale(). */
+static void format_speed_de_csv(double gbps, char *out, size_t outsz)
+{
+    snprintf(out, outsz, "%.1f", gbps);
+    for (char *p = out; *p; p++)
+        if (*p == '.') *p = ',';
+}
+
 static void log_error(int tid, const char *name, uint64_t off,
                       uint64_t exp, uint64_t got)
 {
@@ -1534,8 +1555,18 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
         size_t start = (iter * 3) % (rows - 2);
         uint64_t bytes_iter = 0;
         for (size_t r = start; r + 2 < rows && !g_stop; r++) {
-            /* Check deadline between rows — avoids overshooting by minutes */
-            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) goto hammer_done;
+            /* Check deadline between rows — avoids overshooting by minutes.
+             * Bugfix: bytes_iter zaehlt bereits real gelesene/geschriebene
+             * Bytes dieses (unvollstaendigen) Sweeps - vor dem fruehen
+             * Ausstieg noch in g_bytes_done eintragen, sonst geht die
+             * geleistete Arbeit spurlos verloren. Bei kurzen Testzeiten
+             * (Zeit/Test reicht nicht fuer einen kompletten Sweep durchs
+             * Stress-Fenster) blieb g_bytes_done dadurch bei exakt 0 stehen
+             * -> Hammer zeigte 0.0 GB/s statt der real erreichten Bandbreite. */
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto hammer_done;
+            }
 
             volatile uint64_t *agg1 = (uint64_t *)(wbuf + r       * DRAM_ROW);
             volatile uint64_t *vict = (uint64_t *)(wbuf + (r+1)   * DRAM_ROW);
@@ -3599,7 +3630,9 @@ static void print_help(void)
         "    no uncontrolled continued writing on unstable RAM.\n"
         "  - Errors are additionally logged to a timestamped\n"
         "    errorlog_*.log file in an \"Errorlogs\" subfolder\n"
-        "    (flushed immediately, survives a system crash).\n"
+        "    (flushed immediately, survives a system crash). A matching\n"
+        "    errorlog_*.csv (';'-separated) holds the per-test results\n"
+        "    (Test/Errors/Speed) for import into a spreadsheet.\n"
         "  - Root/Administrator privileges are recommended (larger\n"
         "    usable test buffer), but not strictly required.\n"
         "  - Presets [1]-[5] are ready-made configurations; [7] Edit\n"
@@ -4034,11 +4067,31 @@ int main(int argc, char **argv)
         ram_localtime(&now, &tm_info);
         char stamp[32];
         if (strftime(stamp, sizeof(stamp), "%d%m%y_%H%M", &tm_info) > 0) {
-            if (errorlog_dir_ok)
+            if (errorlog_dir_ok) {
                 snprintf(g_logpath, sizeof(g_logpath), ERRORLOG_DIR "/errorlog_%s.log", stamp);
-            else
+                snprintf(g_csvpath, sizeof(g_csvpath), ERRORLOG_DIR "/errorlog_%s.csv", stamp);
+            } else {
                 snprintf(g_logpath, sizeof(g_logpath), "errorlog_%s.log", stamp);
+                snprintf(g_csvpath, sizeof(g_csvpath), "errorlog_%s.csv", stamp);
+            }
         }
+    }
+
+    /* Ergebnis-CSV: eigene Datei neben dem .log (gleicher Zeitstempel/Ordner,
+     * siehe g_csvpath oben). CRLF-Zeilenenden, da Excel das auf allen
+     * Plattformen zuverlaessig erkennt (reines '\n' fuehrt unter Windows-
+     * Excel gelegentlich zu einer einzigen Zeile ohne Umbrueche). "wb" statt
+     * "w": im Text-Modus uebersetzt die Windows-CRT zusaetzlich jedes '\n'
+     * in der Ausgabe zu '\r\n' - aus dem hier explizit geschriebenen "\r\n"
+     * wuerde dadurch "\r\r\n" (doppeltes CR, verifiziert unter Wine). Im
+     * Binaermodus bleibt die Ausgabe auf beiden Plattformen identisch. */
+    g_csvfile = fopen(g_csvpath, "wb");
+    if (!g_csvfile) {
+        fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
+                g_csvpath, strerror(errno));
+    } else {
+        fprintf(g_csvfile, "Test;Errors;Speed (GB/s)\r\n");
+        fflush(g_csvfile);
     }
 
     g_logfile = fopen(g_logpath, "w");
@@ -4326,6 +4379,18 @@ int main(int argc, char **argv)
                g_summary[i].errors ? COL_RED : COL_GREEN,
                g_summary[i].errors, COL_RESET,
                gbps);
+        if (g_csvfile) {
+            char speed_str[32];
+            format_speed_de_csv(gbps, speed_str, sizeof(speed_str));
+            fprintf(g_csvfile, "%s;%" PRIu64 ";%s\r\n",
+                    TESTS[i].name, g_summary[i].errors, speed_str);
+        }
+    }
+    if (g_csvfile) {
+        fflush(g_csvfile);
+        fclose(g_csvfile);
+        g_csvfile = NULL;
+        printf("  Results CSV : %s\n", g_csvpath);
     }
 
     if (g_errors > 0) {

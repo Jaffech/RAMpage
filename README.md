@@ -141,6 +141,7 @@ The program stops **immediately on the first error** — no uncontrolled
 continued writing on unstable RAM. On an error:
 - A red `[FAIL]` block in the terminal with timestamp, test, thread, offset, expected and actual value, suspected cause, and a fix suggestion broken down into 4 sub-categories (Timings/Voltages/Misc/Resistance)
 - A timestamped `errorlog_DDMMYY_HHMM.log` file in an `Errorlogs/` subfolder (created automatically at startup if it doesn't exist yet; flushed immediately, survives a system crash)
+- A matching `errorlog_DDMMYY_HHMM.csv` (`;`-separated, `,` as the decimal mark, CRLF line endings) next to it, holding the per-test summary (`Test;Errors;Speed`) for direct import into a spreadsheet — written once at the end of the run, independent of pass/fail
 
 The timestamp allows correlation with external logging software (e.g. a
 temperature logger).
@@ -156,7 +157,9 @@ Errors     : 0
 ==================================================
 ```
 This allows the complete test run (bandwidth per test, not just visible in
-the terminal) to be analyzed afterwards, e.g. in a spreadsheet.
+the terminal) to be analyzed afterwards, e.g. in a spreadsheet. The
+`errorlog_*.csv` file next to it (see above) covers the same per-test data
+in an actual `;`-separated CSV format, ready for direct import.
 
 ## What the Test Name Reveals on an Error
 

@@ -3,35 +3,51 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.5.15  -  Bugfix: Hammer-Bandbreite verworfen, Ergebnis-CSV
+--------------------------------------------------------------------------------
+  - Bugfix Hammer: der Deadline-Check sitzt als einziger Test mitten in der
+    Row-Schleife (statt wie bei allen anderen nur zwischen vollstaendigen
+    Iterationen), um bei grossen Fenstern nicht um Minuten ueber die Zeit zu
+    schiessen. Der fruehe Ausstieg per goto ueberspringt dabei aber die
+    Zeile, die bytes_iter in g_bytes_done eintraegt - bereits real
+    gelesene/geschriebene Bytes eines abgebrochenen Sweeps gingen komplett
+    verloren. Bei kurzer Testzeit (kein vollstaendiger Sweep durchs
+    Stress-Fenster moeglich) blieb g_bytes_done bei exakt 0 -> Hammer zeigte
+    0.0 GB/s statt der real erreichten Bandbreite. Fix: bytes_iter wird vor
+    dem goto noch in g_bytes_done addiert.
+  - Ergebnis-CSV: eigene Datei neben dem .log (gleicher Zeitstempel/Ordner,
+    Endung .csv statt .log), enthaelt die Pro-Test-Zusammenfassung
+    (Test;Errors;Speed). Separator ';', Dezimaltrennzeichen ',' statt '.',
+    CRLF-Zeilenenden - oeffnet damit direkt in einem deutsch lokalisierten
+    Excel ohne Import-Assistent. Datei wird im Binaermodus geschrieben, da
+    die Windows-CRT im Textmodus jedes '\n' zusaetzlich in '\r\n'
+    uebersetzt und aus dem explizit geschriebenen "\r\n" sonst "\r\r\n"
+    wuerde (unter Wine verifiziert).
+
+--------------------------------------------------------------------------------
 v0.5.14  -  Bugfix: ProdCons und HammerStorm-Aggressor auf eine CPU eingesperrt
 --------------------------------------------------------------------------------
-  - Bugfix ProdCons: der Test lastete nur eine einzige logische CPU aus (bei
-    8C/16T entsprechend 6,25% Gesamt-CPU-Last), der Coherency-Verkehr blieb
-    dadurch im L1/L2 eines Kerns haengen statt ueber den Fabric zu laufen.
-    Ursache: thread_worker() pinnt jeden Framework-Thread auf eine CPU,
-    bevor die Testfunktion laeuft. ProdCons erzeugt seine Producer/Consumer-
-    Threads aber erst danach - unter Linux erben per pthread_create()
-    erzeugte Threads die Maske ihres Erzeugers, alle landeten also auf
-    derselben CPU. Fix: jeder Worker setzt seine Affinitaet in pc_worker()
-    selbst und ueberschreibt damit die geerbte Maske.
-  - ProdCons zusaetzlich: Rollen alternierend statt Haelfte/Haelfte verteilt,
-    damit Producer und Consumer nie denselben physischen Kern teilen (sonst
-    laeuft der Coherency-Verkehr weiterhin nur im gemeinsamen L1/L2). Welche
-    logischen Prozessoren SMT-Geschwister sind, wird dafuer nicht geraten
-    (Linux und Windows nummerieren unterschiedlich, das BIOS ist zudem frei
-    in der Reihenfolge), sondern per neuer Funktion ram_build_cpu_order()
-    zur Laufzeit vom OS erfragt (Windows: GetLogicalProcessorInformationEx,
-    Linux: core_id/physical_package_id aus sysfs). Fallback bei nicht
-    ermittelbarer Topologie: Identitaets-Reihenfolge.
+  - Bugfix ProdCons: lastete nur eine einzige logische CPU aus (6,25%
+    Gesamtlast bei 8C/16T), Coherency-Verkehr blieb im L1/L2 statt ueber den
+    Fabric zu laufen. Ursache: thread_worker() pinnt jeden Framework-Thread
+    vor dem Testlauf auf eine CPU, ProdCons erzeugt seine Producer/Consumer-
+    Threads aber erst danach - die erben unter Linux per pthread_create()
+    die Ein-CPU-Maske ihres Erzeugers. Fix: jeder Worker setzt seine
+    Affinitaet in pc_worker() selbst.
+  - ProdCons zusaetzlich: Rollen alternieren jetzt ueber eine zur Laufzeit
+    vom OS ermittelte, topologiebewusste CPU-Reihenfolge
+    (ram_build_cpu_order(), Windows: GetLogicalProcessorInformationEx,
+    Linux: core_id/physical_package_id aus sysfs, sonst Identitaets-
+    Reihenfolge), damit Producer/Consumer nie denselben physischen Kern
+    teilen - SMT-Geschwister werden nicht geraten, da Linux, Windows und
+    BIOS unterschiedlich nummerieren.
   - Bugfix HammerStorm: derselbe Vererbungsmechanismus liess den Aggressor-
-    Subthread auf derselben CPU wie sein Parent laufen, beide zeitgeteilt
-    statt parallel - halbierte die Hammer-Rate. Fix: neue Funktion
-    ram_clear_thread_affinity() setzt die Maske im Aggressor auf alle
-    erlaubten CPUs zurueck (kein festes Pinnen, da bei nthreads == ncpus
-    ohnehin alle CPUs belegt sind). Holt die Maske unter Linux per
-    sched_getaffinity(getpid()) vom nie gepinnten Haupt-Thread statt sie
-    selbst zusammenzubauen, da Luecken in der CPU-Nummerierung sonst zu
-    EINVAL fuehren wuerden.
+    Subthread zeitgeteilt statt parallel zum Parent laufen, halbierte die
+    Hammer-Rate. Fix: neue Funktion ram_clear_thread_affinity() setzt die
+    Maske auf alle erlaubten CPUs zurueck, geholt per
+    sched_getaffinity(getpid()) vom nie gepinnten Haupt-Thread statt manuell
+    zusammengebaut (Luecken in der CPU-Nummerierung fuehrten sonst zu
+    EINVAL).
 
 --------------------------------------------------------------------------------
 v0.5.13  -  Offset/Expected/Got standardmaessig ausgeblendet, Expert Mode

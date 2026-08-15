@@ -3,34 +3,50 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.5.15  -  Bugfix: Hammer bandwidth discarded, results CSV
+--------------------------------------------------------------------------------
+  - Bugfix Hammer: this is the only test with a deadline check in the middle
+    of the row loop (instead of only between complete iterations like every
+    other test), to avoid overshooting by minutes on large windows. The
+    early exit via goto skipped the line that adds bytes_iter to
+    g_bytes_done - bytes already genuinely read/written during an aborted
+    sweep were silently discarded. With a short test duration (not enough
+    time for one full sweep through the stress window), g_bytes_done stayed
+    at exactly 0 -> Hammer showed 0.0 GB/s instead of the real bandwidth
+    achieved. Fix: bytes_iter is now added to g_bytes_done before the goto.
+  - Results CSV: separate file next to the .log (same timestamp/folder,
+    .csv instead of .log extension), holds the per-test summary
+    (Test;Errors;Speed). Separator ';', ',' instead of '.' as the decimal
+    mark, CRLF line endings - opens directly in a German-localized Excel
+    without an import wizard. File is written in binary mode, since the
+    Windows CRT in text mode additionally translates every '\n' into
+    '\r\n', which would turn the explicitly written "\r\n" into "\r\r\n"
+    (verified under Wine).
+
+--------------------------------------------------------------------------------
 v0.5.14  -  Bugfix: ProdCons and the HammerStorm aggressor confined to one CPU
 --------------------------------------------------------------------------------
   - Bugfix ProdCons: the test only loaded a single logical CPU (6.25% total
-    CPU load on an 8C/16T part), coherency traffic stayed stuck in one
-    core's L1/L2 instead of travelling over the Fabric. Cause: thread_worker()
-    pins every framework thread to one CPU before the test function runs.
-    ProdCons creates its producer/consumer threads only afterward - on Linux
-    a thread created via pthread_create() inherits its creator's mask, so
-    all producers and consumers ended up on the same CPU. Fix: each worker
-    now sets its own affinity in pc_worker(), overriding the inherited mask.
-  - ProdCons additionally: roles now alternate instead of first-half/second-
-    half, so producer and consumer never share a physical core (otherwise
-    coherency traffic would still be resolved in shared L1/L2 alone). Which
-    logical processors are SMT siblings is not guessed for this (Linux and
-    Windows number differently, and the BIOS is free to choose its own
-    order besides), but queried from the OS at runtime via new function
-    ram_build_cpu_order() (Windows: GetLogicalProcessorInformationEx, Linux:
-    core_id/physical_package_id from sysfs). Falls back to identity order if
-    the topology can't be determined.
+    load on an 8C/16T part), coherency traffic stayed stuck in one core's
+    L1/L2 instead of travelling over the Fabric. Cause: thread_worker()
+    pins every framework thread to one CPU before the test function runs,
+    but ProdCons creates its producer/consumer threads only afterward - on
+    Linux they inherit their creator's single-CPU mask via
+    pthread_create(). Fix: each worker sets its own affinity in
+    pc_worker().
+  - ProdCons additionally: roles now alternate over a topology-aware CPU
+    order queried from the OS at runtime (ram_build_cpu_order(), Windows:
+    GetLogicalProcessorInformationEx, Linux: core_id/physical_package_id
+    from sysfs, else identity order), so producer and consumer never share
+    a physical core - SMT siblings aren't guessed, since Linux, Windows,
+    and the BIOS number differently.
   - Bugfix HammerStorm: the same inheritance mechanism left the aggressor
-    subthread running on the same CPU as its parent, time-sliced instead of
-    parallel - roughly halving the hammer rate. Fix: new function
-    ram_clear_thread_affinity() resets the aggressor's mask to all permitted
-    CPUs (not pinned to a fixed one, since with nthreads == ncpus every CPU
-    is already occupied anyway). Obtains the mask on Linux via
-    sched_getaffinity(getpid()) from the never-pinned main thread rather than
-    assembling it itself, since gaps in CPU numbering would otherwise cause
-    EINVAL.
+    subthread time-sliced instead of parallel with its parent, roughly
+    halving the hammer rate. Fix: new function ram_clear_thread_affinity()
+    resets the mask to all permitted CPUs, obtained via
+    sched_getaffinity(getpid()) from the never-pinned main thread rather
+    than assembled manually (gaps in CPU numbering would otherwise cause
+    EINVAL).
 
 --------------------------------------------------------------------------------
 v0.5.13  -  Offset/Expected/Got hidden by default, Expert Mode

@@ -144,6 +144,7 @@ Das Programm bricht beim **ersten Fehler sofort ab** — kein unkontrolliertes
 Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 - Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem und tatsächlichem Wert, vermuteter Ursache und einem in 4 Unterkategorien (Timings/Voltages/Misc/Resistance) aufgeschlüsselten Lösungsvorschlag
 - Eine zeitgestempelte `errorlog_DDMMYY_HHMM.log`-Datei im Unterordner `Errorlogs/` (wird beim Start automatisch angelegt, falls noch nicht vorhanden; sofort geflusht, überlebt Systemabsturz)
+- Eine dazu passende `errorlog_DDMMYY_HHMM.csv` (`;`-getrennt, `,` als Dezimaltrennzeichen, CRLF-Zeilenenden) daneben mit der Pro-Test-Zusammenfassung (`Test;Errors;Speed`) für den direkten Import in eine Tabellenkalkulation — wird einmal am Laufende geschrieben, unabhängig von PASS/FAIL
 
 Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 
@@ -159,6 +160,8 @@ Errors     : 0
 ```
 Damit lässt sich der komplette Testlauf (Bandbreite pro Test, nicht nur im
 Terminal sichtbar) im Nachhinein auswerten, z.B. in einer Tabellenkalkulation.
+Die danebenliegende `errorlog_*.csv` (siehe oben) deckt dieselben Pro-Test-
+Daten in einem echten, `;`-getrennten CSV-Format ab, direkt importierbar.
 
 ## Was der Test-Name bei einem Fehler verrät
 
