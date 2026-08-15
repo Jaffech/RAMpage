@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.5.15"
+#define RAMPAGE_VERSION "0.6.0"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1575,6 +1575,14 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
 
             for (size_t i = 0; i < words; i++) vict[i] = 0xFFFFFFFFFFFFFFFFULL;
             _mm_mfence();
+            /* Victim-Row aus dem Cache raeumen, bevor gehammert wird.
+             * Ohne diesen Flush bleiben die 4 KiB als dirty lines im L1/L2
+             * liegen (das Hammering beruehrt nur 2 Lines und verdraengt sie
+             * nicht), und die Verifikation weiter unten liest die
+             * Cache-Kopie zurueck statt der DRAM-Zelle. Ein Bitflip in der
+             * Zelle waere damit unsichtbar. Gemessen: ungeflusht 2,65 ns/Line
+             * nach 50000 Hammer-Reps, DRAM-Referenz 7,37 ns/Line. */
+            flush_buffer((const uint8_t *)vict, DRAM_ROW);
             for (int h = 0; h < HAMMER_REPS / 10; h++) {
                 _mm_clflush((void*)agg1);
                 _mm_clflush((void*)agg2);
@@ -1634,7 +1642,8 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0xFEDCBA9876543210ULL);
         uint64_t bytes_iter = 0;
 
-        /* Phase 1: Write even rows, immediately read odd rows
+        /* Phase 1: Write every second row, immediately read the row at
+         * distance `gap` (1/2/4/8, rotierend pro Iteration)
          * → zwingt den IMC zu häufigen Row-Precharge/Activate-Zyklen */
         for (size_t r = 0; r + gap < rows && !g_stop; r += 2) {
             uint64_t *wr = p + r       * words_per_row;
@@ -1645,6 +1654,10 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
             for (size_t i = 0; i < words_per_row; i++)
                 wr[i] = pat ^ (uint64_t)i;
             _mm_mfence();
+            /* Write-Row ebenfalls raeumen: ohne das bleiben die 4 KiB im
+             * Cache, die Row wird real gar nicht geschlossen und der
+             * folgende Zugriff auf rd erzeugt keinen Precharge-Zyklus. */
+            flush_buffer((const uint8_t *)wr, DRAM_ROW);
 
             /* Immediately activate different row (forces precharge of r) */
             _mm_clflush((void*)rd);
@@ -2089,6 +2102,11 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         /* Invert in-place (forces charge pump activity during refresh window) */
         for (size_t i = 0; i < n; i++) p[i] = ~p[i];
         _mm_mfence();
+        /* Ohne Flush liest die Verifikation weiter unten aus dem Cache:
+         * REFRESH_WINDOW_BYTES ist 4 MiB pro Thread, das Gesamtarbeitsset
+         * passt auf X3D-CPUs komplett in den LLC. mfence verdraengt nichts.
+         * Phase 2 (unten, nach dem zweiten Wait) macht das bereits richtig. */
+        flush_buffer(wbuf, win_size);
 
         /* Wait again at boundary */
         nanosleep(&ts, NULL);
@@ -2492,13 +2510,17 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
             /* Write rowA */
             for (size_t i = 0; i < wpr; i++)
                 rowA[i] = (uint64_t)(r * wpr + i) ^ key;
-            _mm_clflush(rowA);
+            /* flush_buffer statt _mm_clflush: letzteres leert nur die eine
+             * Cacheline am Zeiger, nicht die komplette 4-KiB-Row. Von 64
+             * geschriebenen Cachelines blieb dadurch bis auf eine alles
+             * dirty im Cache, der beabsichtigte Bankkonflikt entstand nie. */
+            flush_buffer((const uint8_t *)rowA, DRAM_ROW);
             _mm_mfence();
 
             /* Immediately activate rowB (forces precharge+activate of same bank) */
             for (size_t i = 0; i < wpr; i++)
                 rowB[i] = (uint64_t)((r + stride_rows) * wpr + i) ^ key;
-            _mm_clflush(rowB);
+            flush_buffer((const uint8_t *)rowB, DRAM_ROW);
             _mm_mfence();
 
             /* Re-activate rowA — this is the bank conflict */

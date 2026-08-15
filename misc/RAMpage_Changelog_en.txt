@@ -3,6 +3,34 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.6.0  -  Bugfix: four tests verified from cache instead of DRAM
+--------------------------------------------------------------------------------
+  - Bugfix Hammer: the victim row was only ordered via mfence after being
+    written, never flushed. mfence doesn't evict anything from the cache -
+    the 4 KiB stayed as dirty lines in L1/L2 for the entire hammering pass,
+    since the hammering itself only touches the two aggressor lines and
+    doesn't evict them. Verification read the cache copy back instead of
+    the DRAM cell - a real Rowhammer bitflip would have gone undetected.
+    Fix: flush_buffer() on the victim row before hammering.
+  - Bugfix BankConfl: _mm_clflush(rowA)/_mm_clflush(rowB) only cleared the
+    one cacheline at the pointer, not the full 4 KiB row (63 of 64
+    cachelines stayed dirty in cache). The intended precharge/activate
+    alternation between rows happened at most once per 8 KiB of data
+    written, not per access. Fix: flush_buffer() on both rows.
+  - Bugfix RowCross: the write row was never flushed after being written,
+    only the row read immediately afterward. Row switching therefore only
+    occurred once per 4 KiB instead of in tight succession. Fix:
+    flush_buffer() on the write row before reading the neighboring row.
+    Corrected the comment on the gap rotation (only held for gap=1, not
+    for 2/4/8).
+  - Bugfix RefreshStr phase 1: the inverted data was only ordered via
+    mfence before verification, never flushed. REFRESH_WINDOW_BYTES is
+    4 MiB per thread - the combined working set of several threads fits
+    entirely in cache on systems with a large L3. A retention error would
+    have gone undetected there. Phase 2 was already correct. Fix:
+    flush_buffer() before the phase 1 verify.
+
+--------------------------------------------------------------------------------
 v0.5.15  -  Bugfix: Hammer bandwidth discarded, results CSV
 --------------------------------------------------------------------------------
   - Bugfix Hammer: this is the only test with a deadline check in the middle
