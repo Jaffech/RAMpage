@@ -54,9 +54,18 @@ sondern an einem von sudo bereitgestellten Pseudo-Terminal-Relay — unter der
 hier typischen Extremlast kann das zu sichtbaren Artefakten in der
 `\r`-aktualisierten Live-Fortschrittszeile führen (siehe Changelog v0.5.11).
 
-Das Menü zeigt System-Infos (CPU, Kerne, RAM) und die aktuell gewählten
-Testeinstellungen, per Zifferntaste umschaltbar auf einen der
-vordefinierten Presets:
+Eine Ausnahme: die automatische Erkennung der RAM-Frequenz (genutzt für
+RefreshStr's tREFI-Sondierung, siehe unten) liest unter Linux
+`/sys/firmware/dmi/tables/DMI`, was die meisten Distributionen auf root
+beschränken. Ohne root schlägt das still fehl, RAMpage fällt dann auf einen
+Hedge über drei gängige Geschwindigkeiten zurück — keine Funktionseinbuße,
+nur weniger Präzision. Unter Windows funktioniert dieselbe Erkennung ohne
+erhöhte Rechte. So oder so lässt sich der Wert über `[7] Edit RAM Frequency`
+manuell eingeben oder korrigieren.
+
+Das Menü zeigt System-Infos (CPU, Kerne, RAM, erkannte RAM-Frequenz) und die
+aktuell gewählten Testeinstellungen, per Zifferntaste umschaltbar auf einen
+der vordefinierten Presets:
 
 ```
 Actual Testsettings
@@ -73,8 +82,8 @@ Actual Testsettings
 [4] FCLK Tests         Est. Time: 50m    Tests 8-10,12-13    Time/Test: 300s  Iterations: 2
 [5] Non-FCLK Tests     Est. Time: 3.0h   Tests 0-7,11,14-22  Time/Test: 300s  Iterations: 2
 [6] List available tests
-[7] Edit settings (RAM%/Time per Test/Iterations/Tests)
-[8] Help
+[7] Edit RAM frequency (used by RefreshStr's tREFI probing)
+[8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [0] Start Test
 [9] Exit
 ```

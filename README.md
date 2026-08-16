@@ -53,8 +53,17 @@ pseudo-terminal relay instead of the real terminal directly — under the
 kind of extreme load this tool generates, that can produce visible
 artifacts in the `\r`-updating live progress line (see changelog v0.5.11).
 
-The menu shows system info (CPU, cores, RAM) and the currently selected
-test settings, switchable via number keys to one of the predefined presets:
+One exception: automatic memory frequency detection (used by RefreshStr's
+tREFI probing, see below) reads `/sys/firmware/dmi/tables/DMI` on Linux,
+which most distributions restrict to root. Without root this fails
+silently and RAMpage falls back to a hedge across three common speeds — no
+functionality is lost, just precision. On Windows the same detection works
+without elevated privileges. Either way, `[7] Edit RAM Frequency` lets you
+enter or correct the value manually.
+
+The menu shows system info (CPU, cores, RAM, detected memory frequency) and
+the currently selected test settings, switchable via number keys to one of
+the predefined presets:
 
 ```
 Actual Testsettings
@@ -71,8 +80,8 @@ Actual Testsettings
 [4] FCLK Tests         Est. Time: 50m    Tests 8-10,12-13    Time/Test: 300s  Iterations: 2
 [5] Non-FCLK Tests     Est. Time: 3.0h   Tests 0-7,11,14-22  Time/Test: 300s  Iterations: 2
 [6] List available tests
-[7] Edit settings (RAM%/Time per Test/Iterations/Tests)
-[8] Help
+[7] Edit RAM frequency (used by RefreshStr's tREFI probing)
+[8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [0] Start Test
 [9] Exit
 ```

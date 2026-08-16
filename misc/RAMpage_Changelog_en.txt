@@ -3,6 +3,32 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.6.2  -  RefreshStr: real tREFI values instead of guessed time constants
+--------------------------------------------------------------------------------
+  - RefreshStr used to test four fixed time values (7.8-62.4us) with no
+    connection to the real tREFI time axis - tREFI is programmed in
+    hardware as nCK (memory clock cycles), so the real duration depends on
+    the actually running memory frequency (tCK = 2000/MT/s). The upper
+    test value was outside what the tREFI register can even represent on
+    AM5 (max. 65535), the lower one undershot the actual danger zone.
+  - Fix: memory frequency is detected via SMBIOS at program start
+    (Windows: GetSystemFirmwareTable, no elevated privileges needed;
+    Linux: /sys/firmware/dmi/tables/DMI, usually root-only there - fails
+    as expected without root, not treated as an error). With a known
+    frequency, RefreshStr probes five real nCK thresholds
+    (30000/40000/50000/55000/65535); if detection fails, nine (three
+    speeds x three tREFI values as a hedge).
+  - New menu item [7] Edit RAM Frequency (always available, also to
+    override an incorrectly detected value) - the previous [7] Edit
+    Settings is now [8]. [8] Help has been removed entirely (content
+    duplicated the README).
+  - Replaced nanosleep() with a busy-wait on
+    clock_gettime(CLOCK_MONOTONIC): all probe values are now consistently
+    under 1ms, where nanosleep() is a pure no-op on Windows (winpthreads
+    rounds to whole milliseconds) and off by a factor of 2-9 on Linux due
+    to the default timer slack (~50us).
+
+--------------------------------------------------------------------------------
 v0.6.1  -  Removing four CPU-side caps on the memory request rate
 --------------------------------------------------------------------------------
   - SeqStorm: the verify loop in the normal pass flushed via _mm_clflush()

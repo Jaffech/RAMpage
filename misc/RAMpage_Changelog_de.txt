@@ -3,6 +3,33 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.6.2  -  RefreshStr: reale tREFI-Werte statt geratener Zeitkonstanten
+--------------------------------------------------------------------------------
+  - RefreshStr testete bisher vier feste Zeitwerte (7.8-62.4us) ohne Bezug
+    zur realen tREFI-Zeitachse - tREFI wird in der Hardware als nCK
+    (Memory-Takt-Zyklen) programmiert, die reale Dauer haengt also von der
+    tatsaechlich laufenden Speicherfrequenz ab (tCK = 2000/MT/s). Der obere
+    Testwert lag ausserhalb dessen, was das tREFI-Register auf AM5 (max.
+    65535) ueberhaupt abbilden kann, der untere unterschritt die
+    tatsaechliche Gefahrenzone.
+  - Fix: Speicherfrequenz wird beim Programmstart per SMBIOS erkannt
+    (Windows: GetSystemFirmwareTable, keine erhoehten Rechte noetig; Linux:
+    /sys/firmware/dmi/tables/DMI, dort meist nur mit Root lesbar - schlaegt
+    ohne Root erwartungsgemaess fehl, kein Fehlerfall). Bei bekannter
+    Frequenz sondiert RefreshStr fuenf reale nCK-Schwellwerte
+    (30000/40000/50000/55000/65535), bei fehlgeschlagener Erkennung neun
+    (drei Geschwindigkeiten x drei tREFI-Werte als Hedge).
+  - Neuer Menuepunkt [7] Edit RAM Frequency (immer verfuegbar, auch um
+    einen falsch erkannten Wert zu ueberschreiben) - vorheriges [7] Edit
+    Settings ist jetzt [8]. [8] Help ist komplett entfallen (Inhalt deckte
+    sich mit README).
+  - nanosleep() durch Busy-Wait auf clock_gettime(CLOCK_MONOTONIC) ersetzt:
+    alle Sondierungswerte liegen jetzt durchgehend unter 1ms, dort ist
+    nanosleep() unter Windows ein reines No-Op (winpthreads rundet auf
+    ganze Millisekunden) und unter Linux durch den Default-Timer-Slack
+    (~50us) um Faktor 2-9 daneben.
+
+--------------------------------------------------------------------------------
 v0.6.1  -  Entbremsung: vier CPU-seitige Deckel auf die Speicher-Requestrate
 --------------------------------------------------------------------------------
   - SeqStorm: die Verify-Schleife im normalen Durchgang flushte per

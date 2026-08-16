@@ -34,12 +34,13 @@
 /* -------------------------------------------------------------------------
  * Programmversion
  *
- * Wird in der Kopfzeile des interaktiven Menues, im Start-Banner und im
- * Help-Text ([8] Help) angezeigt. Versionsnummern werden vom User manuell
- * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
- * anpassen, der Rest des Programms zieht sie ueberall von hier.
+ * Wird in der Kopfzeile des interaktiven Menues und im Start-Banner
+ * angezeigt (der separate Help-Text/[8] Help ist mit v0.6.2 entfallen,
+ * siehe Kommentar bei print_help()-Entfernung). Versionsnummern werden vom
+ * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
+ * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.6.1"
+#define RAMPAGE_VERSION "0.6.2"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -282,6 +283,75 @@ static int ram_ensure_dir(const char *path)
 {
     if (CreateDirectoryA(path, NULL)) return 1;
     return (GetLastError() == ERROR_ALREADY_EXISTS);
+}
+
+/* v0.6.2: Speicher-Geschwindigkeit (MT/s) fuer RefreshStr's tREFI-Sondierung
+ * (siehe compute_refresh_intervals() weiter unten). GetSystemFirmwareTable()
+ * mit Signatur 'RSMB' (als DWORD 0x52534D42, siehe RSMB_SIGNATURE unten -
+ * eine Multi-Char-Konstante 'RSMB' waere byte-order-abhaengig und wirft unter
+ * MinGW -Wmultichar) liefert die rohe SMBIOS-Tabelle direkt aus der
+ * Firmware -- reine WinAPI, KEINE erhoehten Rechte noetig (im Gegensatz zum
+ * Linux-Pendant, siehe dort). Type 17 (Memory Device) traegt das Speed-Feld
+ * bei Offset 0x15 (2 Byte, MT/s); ab SMBIOS 3.7 kann das 16-Bit-Feld bei sehr
+ * hohen DDR5-Geschwindigkeiten nicht mehr ausreichen, dann greift das breitere
+ * ExtendedSpeed-Feld bei Offset 0x5C (4 Byte). Liefert 0 wenn nicht ermittelbar
+ * (z.B. sehr altes Windows, virtualisierte Firmware ohne Type 17) -- der
+ * Aufrufer faellt dann auf den 3-Speed-Hedge zurueck (siehe main()).
+ * Gibt bei mehreren bestueckten Slots die Geschwindigkeit des ERSTEN
+ * gefundenen Eintrags mit Speed > 0 zurueck -- alle bestueckten Slots laufen
+ * ohnehin synchron auf derselben effektiven Frequenz. */
+static int ram_get_mem_speed_mts(void)
+{
+    #define RSMB_SIGNATURE 0x52534D42UL /* 'RSMB' als DWORD, siehe Kommentar oben */
+    UINT len = GetSystemFirmwareTable(RSMB_SIGNATURE, 0, NULL, 0);
+    if (len == 0) return 0;
+
+    BYTE *buf = (BYTE *)malloc(len);
+    if (!buf) return 0;
+
+    if (GetSystemFirmwareTable(RSMB_SIGNATURE, 0, buf, len) != len) {
+        free(buf);
+        return 0;
+    }
+
+    /* RawSMBIOSData-Header: BYTE Used20CallingMethod; BYTE SMBIOSMajorVersion;
+     * BYTE SMBIOSMinorVersion; BYTE DmiRevision; DWORD Length; BYTE
+     * SMBIOSTableData[]; -- die eigentlichen Structures beginnen bei Offset 8. */
+    if (len < 8) { free(buf); return 0; }
+    DWORD table_len;
+    memcpy(&table_len, buf + 4, sizeof(table_len));
+    BYTE *p = buf + 8;
+    BYTE *end = buf + 8 + table_len;
+    if (end > buf + len) end = buf + len;
+
+    int result = 0;
+    while (p + 4 <= end) {
+        BYTE type = p[0];
+        BYTE fmt_len = p[1];
+        if (fmt_len < 4 || p + fmt_len > end) break; /* korrupt -> abbrechen */
+
+        if (type == 17 && fmt_len >= 0x17) {
+            uint16_t speed;
+            memcpy(&speed, p + 0x15, sizeof(speed));
+            if (speed > 0 && speed != 0xFFFF) result = speed;
+            if (fmt_len >= 0x60) {
+                uint32_t ext;
+                memcpy(&ext, p + 0x5C, sizeof(ext));
+                if (ext > 0) result = (int)ext; /* ExtendedSpeed hat Vorrang */
+            }
+            if (result > 0) break;
+        }
+
+        /* Nach der formatierten Struktur folgt der String-Bereich, terminiert
+         * durch zwei aufeinanderfolgende Null-Bytes. */
+        BYTE *s = p + fmt_len;
+        while (s + 1 < end && !(s[0] == 0 && s[1] == 0)) s++;
+        p = s + 2;
+        if (type == 127) break; /* End-of-Table Marker */
+    }
+
+    free(buf);
+    return result;
 }
 
 #else /* Linux / POSIX */
@@ -532,6 +602,65 @@ static int ram_ensure_dir(const char *path)
     return (errno == EEXIST);
 }
 
+/* v0.6.2: Speicher-Geschwindigkeit (MT/s), analog zur Windows-Variante oben
+ * (dort ausfuehrliche Begruendung zu SMBIOS Type 17 / Speed / ExtendedSpeed).
+ * Unterschied zu Windows: /sys/firmware/dmi/tables/DMI ist auf den meisten
+ * Distributionen root:root 0400 -- aus Sicherheitsgruenden, manche (schlecht
+ * designte) Boards legen sensible Daten wie BIOS-Passwoerter in die
+ * DMI-Tabelle. Ohne root schlaegt fopen() hier also erwartungsgemaess fehl.
+ * Das ist bewusst KEIN Fehlerfall, der eskaliert wird (kein erzwungenes sudo,
+ * passt zum Grundsatz "RAMpage laeuft ohne Sonderrechte") -- der Aufrufer
+ * faellt still auf den 3-Speed-Hedge zurueck, siehe main(). Die Datei enthaelt
+ * die rohe Structure-Tabelle ohne Laengen-Header (anders als Windows'
+ * RawSMBIOSData) -- Dateigroesse per fseek/ftell, dann strukturweise bis
+ * Type 127 (End-of-Table) oder Dateiende parsen. */
+static int ram_get_mem_speed_mts(void)
+{
+    FILE *f = fopen("/sys/firmware/dmi/tables/DMI", "rb");
+    if (!f) return 0; /* erwartungsgemaess ohne root, kein Fehler */
+
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long flen = ftell(f);
+    if (flen <= 8 || flen > 4 * 1024 * 1024) { fclose(f); return 0; }
+    rewind(f);
+
+    unsigned char *buf = (unsigned char *)malloc((size_t)flen);
+    if (!buf) { fclose(f); return 0; }
+    size_t rd = fread(buf, 1, (size_t)flen, f);
+    fclose(f);
+    if (rd != (size_t)flen) { free(buf); return 0; }
+
+    unsigned char *p   = buf;
+    unsigned char *end = buf + flen;
+    int result = 0;
+
+    while (p + 4 <= end) {
+        unsigned char type    = p[0];
+        unsigned char fmt_len = p[1];
+        if (fmt_len < 4 || p + fmt_len > end) break; /* korrupt -> abbrechen */
+
+        if (type == 17 && fmt_len >= 0x17) {
+            uint16_t speed;
+            memcpy(&speed, p + 0x15, sizeof(speed));
+            if (speed > 0 && speed != 0xFFFF) result = speed;
+            if (fmt_len >= 0x60) {
+                uint32_t ext;
+                memcpy(&ext, p + 0x5C, sizeof(ext));
+                if (ext > 0) result = (int)ext; /* ExtendedSpeed hat Vorrang */
+            }
+            if (result > 0) break;
+        }
+
+        unsigned char *s = p + fmt_len;
+        while (s + 1 < end && !(s[0] == 0 && s[1] == 0)) s++;
+        p = s + 2;
+        if (type == 127) break; /* End-of-Table Marker */
+    }
+
+    free(buf);
+    return result;
+}
+
 #endif
 
 /* -------------------------------------------------------------------------
@@ -666,13 +795,13 @@ static int ram_build_cpu_order(int *order, int max)
 #define STRESS_WINDOW_BYTES     (64UL * 1024 * 1024)
 
 /* RefreshStr braucht ein deutlich kleineres Fenster als die anderen: die
- * gezielten tREFI-Boundary-Sleeps (7.8-62.4 us) sind bei einem
- * Multi-GB-Sweep (memset/invert dauert dort zig-hunderte ms) numerisch
- * bedeutungslos - erst wenn die Buffer-Operation selbst im aehnlichen
- * Groessenbereich wie der Sleep liegt, ist das Grenzwert-Polling ueberhaupt
- * aussagekraeftig. TM5s RefreshStable-Test hat keine explizite
- * Blockgroesse (Test Block Size=0), laeuft also nicht ueber einen extra
- * grossen Bereich. */
+ * gezielten tREFI-Boundary-Waits (v0.6.2: ca. 15-27 us, siehe
+ * compute_refresh_intervals()) sind bei einem Multi-GB-Sweep (memset/invert
+ * dauert dort zig-hunderte ms) numerisch bedeutungslos - erst wenn die
+ * Buffer-Operation selbst im aehnlichen Groessenbereich wie der Wait liegt,
+ * ist das Grenzwert-Polling ueberhaupt aussagekraeftig. TM5s
+ * RefreshStable-Test hat keine explizite Blockgroesse (Test Block Size=0),
+ * laeuft also nicht ueber einen extra grossen Bereich. */
 #define REFRESH_WINDOW_BYTES    (4UL * 1024 * 1024)
 
 /* -------------------------------------------------------------------------
@@ -1030,6 +1159,76 @@ static volatile uint64_t g_iter_total = 0;
 static int g_expert_mode = 0;
 
 /* -------------------------------------------------------------------------
+ * RAM-Frequenz-Erkennung fuer RefreshStr (v0.6.2)
+ *
+ * tREFI wird in der Hardware als nCK (Memory-Takt-Zyklen) programmiert, nicht
+ * als Zeit -- die reale Dauer eines Refresh-Intervalls haengt also von der
+ * tatsaechlich laufenden Speicherfrequenz ab:
+ *   tCK (ns) = 2000 / Datenrate(MT/s)      (MEMCLK = Datenrate/2, DDR ist
+ *                                            doppelt gepumpt)
+ *   Zeit(ns) = nCK * tCK
+ * Frueher (bis v0.6.1) testete RefreshStr vier feste Zeitwerte (7.8-62.4us),
+ * die an keine reale nCK-Zeitachse gekoppelt waren -- der obere Wert lag
+ * damit ausserhalb dessen, was das tREFI-Register auf AM5 (max. 65535)
+ * ueberhaupt abbilden kann, der untere unterschritt die tatsaechliche
+ * Gefahrenzone. Ab v0.6.2 werden stattdessen reale nCK-Schwellwerte
+ * getestet (Werte nach Ruecksprache mit RAM-OC-Fachwissen: <30000 idR keine
+ * Fehler, 45000 erste Fehler bei Waermestau, 50000 meist gefahrlos
+ * empfohlen, 65535 = Register-Maximum auf AM5 = Zielwert bei akzeptabler
+ * Kuehlung), umgerechnet ueber die tatsaechliche (erkannte oder manuell
+ * eingegebene) Speicherfrequenz.
+ *
+ * Zwei unterschiedliche Saetze, je nachdem ob die Frequenz bekannt ist:
+ * - Bekannt (erkannt oder editiert): 5 Punkte 30000/40000/50000/55000/65535 -
+ *   feiner aufgeloest, da nur eine einzige, tatsaechlich zutreffende
+ *   Frequenz zugrunde liegt.
+ * - Unbekannt (Fallback): 3 Punkte 40000/50000/65535 (kein 30000 - im
+ *   Fallback lohnt sich der "meist fehlerfrei"-Punkt nicht, da ohnehin schon
+ *   drei Geschwindigkeiten gehedged werden) je Geschwindigkeit aus
+ *   REFRESH_FALLBACK_MTS -> 9 rotierende Sondierungspunkte. */
+static const int REFRESH_TREFI_KNOWN[]   = { 30000, 40000, 50000, 55000, 65535 };
+#define REFRESH_N_TREFI_KNOWN 5
+static const int REFRESH_TREFI_FALLBACK[] = { 40000, 50000, 65535 };
+#define REFRESH_N_TREFI_FALLBACK 3
+#define REFRESH_MAX_INTERVALS 9
+
+/* Fallback-Geschwindigkeiten, falls weder SMBIOS-Erkennung noch manuelle
+ * Eingabe einen Wert liefern (siehe [7] Edit RAM Frequency): deckt den
+ * ueblichen AM5-DDR5-Bereich mit drei Kandidaten ab. Rein geraten (kein
+ * System-Wert dahinter), daher bewusst mehrere Punkte, um trotzdem nah an
+ * der echten Frequenz zu liegen. */
+static const int REFRESH_FALLBACK_MTS[] = { 5600, 6000, 6400 };
+#define REFRESH_N_FALLBACK_MTS 3
+
+static long g_refresh_intervals_ns[REFRESH_MAX_INTERVALS];
+static int  g_refresh_n_intervals = 0;
+
+/* Befuellt g_refresh_intervals_ns[]/g_refresh_n_intervals einmalig, bevor
+ * die Testthreads starten (siehe main()). mts > 0: Frequenz bekannt
+ * (erkannt oder manuell editiert) -> 5 Punkte. mts == 0: unbekannt -> 9
+ * Punkte (3 Fallback-Speeds x 3 tREFI-Werte). */
+static void compute_refresh_intervals(int mts)
+{
+    g_refresh_n_intervals = 0;
+
+    if (mts > 0) {
+        for (int i = 0; i < REFRESH_N_TREFI_KNOWN; i++) {
+            double ns = (double)REFRESH_TREFI_KNOWN[i] * 2000.0 / (double)mts;
+            g_refresh_intervals_ns[g_refresh_n_intervals++] = (long)(ns + 0.5);
+        }
+    } else {
+        for (int s = 0; s < REFRESH_N_FALLBACK_MTS; s++) {
+            for (int i = 0; i < REFRESH_N_TREFI_FALLBACK; i++) {
+                double ns = (double)REFRESH_TREFI_FALLBACK[i] * 2000.0
+                          / (double)REFRESH_FALLBACK_MTS[s];
+                g_refresh_intervals_ns[g_refresh_n_intervals++] =
+                    (long)(ns + 0.5);
+            }
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------
  * Time helpers
  * ---------------------------------------------------------------------- */
 static double now_secs(void)
@@ -1045,6 +1244,29 @@ static int deadline_passed(const struct timespec *dl)
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (now.tv_sec > dl->tv_sec) ||
            (now.tv_sec == dl->tv_sec && now.tv_nsec >= dl->tv_nsec);
+}
+
+/* v0.6.2: Busy-Wait statt nanosleep() fuer die tREFI-Sondierung in
+ * RefreshStr. nanosleep() ist fuer diese Groessenordnung (durchgehend
+ * < 30us, siehe compute_refresh_intervals()) auf beiden Plattformen
+ * unbrauchbar: unter Windows schneidet winpthreads auf ganze Millisekunden
+ * ab (gemessen: Ziel < 1ms kehrt nach ~100ns zurueck, also faktisch ein
+ * No-Op), unter Linux dominiert der Default-Timer-Slack (~50us) bei so
+ * kurzen Intervallen komplett (gemessen Faktor 2-9 ueber dem Zielwert).
+ * clock_gettime(CLOCK_MONOTONIC) (siehe now_secs() oben) laeuft dagegen auf
+ * beiden Plattformen bereits zuverlaessig praezise mit - ein Busy-Wait
+ * darauf ist die einzige Methode, die in dieser Groessenordnung tatsaechlich
+ * trifft. Kostet waehrend des Wartens eine volle CPU pro Thread statt eines
+ * Kontextwechsels wie bei nanosleep() -- bei nthreads==ncpus warten dann
+ * alle Threads gleichzeitig aktiv. Das ist hier bewusst so: praezises
+ * Timing ist wichtiger als CPU-Schonung waehrend eines ohnehin nur wenige
+ * Mikrosekunden kurzen Wartefensters. */
+static void ram_busy_wait_ns(long ns)
+{
+    double target = now_secs() + (double)ns / 1e9;
+    while (now_secs() < target) {
+        _mm_pause();
+    }
 }
 
 static void make_deadline(struct timespec *dl, int seconds)
@@ -2053,8 +2275,11 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
 
 /* --- 14. RefreshStress -----------------------------------------------------
  * Stresst den DRAM-Refresh-Mechanismus gezielt.
- * Strategie: Buffer vollschreiben, dann busy-wait in Vielfachen der
- * typischen tREFI-Periode (7.8 µs für DDR4/5 Standard, ~3.9 µs bei 2x).
+ * Strategie: Buffer vollschreiben, dann busy-wait an drei realen
+ * tREFI-Schwellwerten (30000/50000/65535 nCK, umgerechnet ueber die
+ * erkannte oder eingegebene Speicherfrequenz -- siehe
+ * compute_refresh_intervals() und ram_busy_wait_ns() weiter oben; v0.6.2,
+ * vorher feste 7.8-62.4 us ohne Bezug zur realen nCK-Zeitachse).
  * Dann sofort lesen. Wenn tREFI zu aggressiv eingestellt ist oder der
  * IMC Refresh-Zyklen unter Last überspringt, korrumpieren Zellen die
  * nahe an ihrer Retentionsgrenze sind.
@@ -2066,8 +2291,8 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
 {
     /* v5.0: REFRESH_WINDOW_BYTES statt ctx->size - siehe Kommentar bei der
      * Konstante. Ohne Cap dauert memset()/Invertierung bei grossem Puffer
-     * selbst schon zig-hunderte ms, die 7.8-62.4us tREFI-Sleeps gehen
-     * dagegen im Rauschen unter. */
+     * selbst schon zig-hunderte ms, die wenige-Mikrosekunden-Wartefenster
+     * gehen dagegen im Rauschen unter. */
     size_t win_off, win_size;
     compute_stress_window(ctx, REFRESH_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
@@ -2075,22 +2300,15 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
     size_t    n    = win_size / sizeof(uint64_t);
     uint64_t  err  = 0, iter = 0;
 
-    /* tREFI intervals to probe: standard (7800ns), 2x (3900ns), 4x (1950ns)
-     * We sleep for multiples of these to probe the edge of refresh windows */
-    static const long refresh_ns[] = {
-        7800,       /* 1× tREFI — standard DDR4/5                         */
-        15600,      /* 2× tREFI — one missed refresh                      */
-        31200,      /* 4× tREFI — aggressive tREFI2x OC setting stress    */
-        62400,      /* 8× tREFI — very aggressive, catches weak cells fast */
-    };
-    const int n_intervals = 4;
+    /* v0.6.2: reale nCK-basierte tREFI-Schwellwerte statt fixer Zeitwerte,
+     * siehe compute_refresh_intervals() weiter oben (dort auch die
+     * ausfuehrliche Begruendung fuer 30000/50000/65535 nCK). Wird einmalig
+     * in main() befuellt, bevor die Testthreads starten. */
+    const long *refresh_ns  = g_refresh_intervals_ns;
+    const int   n_intervals = g_refresh_n_intervals;
 
     do {
         long wait_ns = refresh_ns[iter % n_intervals];
-        struct timespec ts = {
-            .tv_sec  = 0,
-            .tv_nsec = wait_ns,
-        };
 
         uint64_t seed = ctx->seed ^ (iter * 0xC0DE0000CAFE0000ULL);
         uint64_t s;
@@ -2100,7 +2318,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         flush_buffer(wbuf, win_size);
 
         /* Wait exactly at a refresh boundary */
-        nanosleep(&ts, NULL);
+        ram_busy_wait_ns(wait_ns);
 
         /* Invert in-place (forces charge pump activity during refresh window) */
         for (size_t i = 0; i < n; i++) p[i] = ~p[i];
@@ -2112,7 +2330,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         flush_buffer(wbuf, win_size);
 
         /* Wait again at boundary */
-        nanosleep(&ts, NULL);
+        ram_busy_wait_ns(wait_ns);
 
         /* Verify: should be all-zeros after double inversion... wait, we
          * inverted once so it should be all-zeros now. Verify. */
@@ -2131,8 +2349,8 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
             flush_buffer(wbuf, win_size);
 
             /* Wait across a refresh boundary */
-            nanosleep(&ts, NULL);
-            nanosleep(&ts, NULL);
+            ram_busy_wait_ns(wait_ns);
+            ram_busy_wait_ns(wait_ns);
 
             s = seed;
             for (size_t i = 0; i < n && !g_stop; i++) {
@@ -2148,7 +2366,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         /* memset(1x) + invert(read+write=2x) + verify1(1x) + random-write(1x)
-         * + verify2(1x) = 6x win_size. Test ist bewusst durch nanosleep()
+         * + verify2(1x) = 6x win_size. Test ist bewusst durch den Busy-Wait
          * ausgebremst - niedrige GB/s hier sind erwartet, kein Bug. */
         __atomic_fetch_add(&g_bytes_done, 6ULL * win_size, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
@@ -3667,32 +3885,10 @@ static void sig_handler(int sig)
  * Hilfe / main
  * ========================================================================= */
 /* CLI-Flags (-m/-t/-p/-d/-T/-l/-h) sind mit 4.5 entfallen -- alles laeuft
- * jetzt ueber das interaktive Menue (siehe run_interactive_menu()). Diese
- * Funktion ersetzt die alte usage() und erklaert stattdessen kurz das
- * Verhalten des Programms selbst, aufgerufen ueber Menuepunkt [8] Help. */
-static void print_help(void)
-{
-    printf(
-        COL_BOLD "RAMpage - RAM Stability Tester v" RAMPAGE_VERSION "\n" COL_RESET "\n"
-        "Tests RAM and FCLK stability with 23 increasingly aggressive\n"
-        "test patterns (see [6] List available tests).\n\n"
-        "  - Fail-fast: stops immediately on the first error found,\n"
-        "    no uncontrolled continued writing on unstable RAM.\n"
-        "  - Errors are additionally logged to a timestamped\n"
-        "    errorlog_*.log file in an \"Errorlogs\" subfolder\n"
-        "    (flushed immediately, survives a system crash). A matching\n"
-        "    errorlog_*.csv (';'-separated) holds the per-test results\n"
-        "    (Test/Errors/Speed) for import into a spreadsheet.\n"
-        "  - Root/Administrator privileges are recommended (larger\n"
-        "    usable test buffer), but not strictly required.\n"
-        "  - Presets [1]-[5] are ready-made configurations; [7] Edit\n"
-        "    Settings allows custom RAM usage, test duration,\n"
-        "    iterations, and test selection.\n\n"
-        COL_YELLOW
-        "Warning: reserves most of the free RAM. Close other\n"
-        "memory-intensive applications beforehand.\n"
-        COL_RESET);
-}
+ * jetzt ueber das interaktive Menue (siehe run_interactive_menu()).
+ * print_help() (ehemals Menuepunkt [8] Help) ist mit v0.6.2 komplett
+ * entfallen -- Inhalt deckt sich mit README, Menuepunkt war redundant und
+ * mit dem neuen [7] Edit RAM Frequency wurde ohnehin eine Nummer frei. */
 
 /* v5.5: die beiden folgenden Helper zentrieren einen Titel-Text dynamisch
  * (per strlen()) statt mit von Hand ausgezaehlten Leerzeichen/"═"-Laeufen.
@@ -3826,7 +4022,8 @@ static int parse_menu_choice(const char *line, int *out)
  * man startet) — [0] startet den Testlauf mit der zuletzt gewählten
  * Konfiguration, [9] beendet das Programm ohne zu testen. */
 static int run_interactive_menu(int *mem_pct, int *passes,
-                                 int *test_secs, int *test_mask)
+                                 int *test_secs, int *test_mask,
+                                 int *ram_speed_mts_out)
 {
     char cpu_model[256];
     ram_get_cpu_model(cpu_model, sizeof(cpu_model));
@@ -3834,6 +4031,15 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     size_t total  = ram_get_total_bytes();
     size_t freeb  = ram_get_free_bytes();
     char   line[256];
+
+    /* v0.6.2: RAM-Geschwindigkeit fuer RefreshStr's tREFI-Sondierung (siehe
+     * compute_refresh_intervals()). ram_speed_detected unterscheidet
+     * "per SMBIOS erkannt" von "manuell ueber [7] eingegeben" nur fuer die
+     * Anzeige im System-Block -- fuer die eigentliche Berechnung zaehlt
+     * ausschliesslich, ob ram_speed_mts > 0 ist, die Quelle ist danach
+     * irrelevant. */
+    int ram_speed_mts      = ram_get_mem_speed_mts();
+    int ram_speed_detected = (ram_speed_mts > 0);
 
     /* Startkonfiguration = "Standard Test"-Preset (Default-Verhalten,
      * identisch zum bisherigen Programmstart ohne Menü). */
@@ -3871,6 +4077,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                    (double)freeb / (1000.0 * 1000 * 1000));
         else
             printf("  Free RAM       : unknown\n");
+        if (ram_speed_mts > 0)
+            printf("  Memory Speed   : %d MT/s (%s)\n", ram_speed_mts,
+                   ram_speed_detected ? "detected" : "manual");
+        else
+            printf(COL_RED "  Memory Frequency not detected, use [7]\n" COL_RESET);
         printf("\n");
 
         printf(COL_BOLD "Actual Testsettings\n" COL_RESET
@@ -3894,8 +4105,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf(COL_BOLD "Tools\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
-        printf("  [7] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
-        printf("  [8] Help\n\n");
+        printf("  [7] Edit RAM frequency (used by RefreshStr's tREFI probing)\n");
+        printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n\n");
         printf("  [0] Start Test\n");
         printf("  [9] Exit\n\n");
         printf("────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
@@ -3970,7 +4181,35 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
             continue;
-        case 7: { /* Edit Settings: RAM%, Time/Test, Iterations, Tests --
+        case 7: { /* v0.6.2: manuelle RAM-Frequenz-Eingabe/-Korrektur -- immer
+                   * verfuegbar (nicht nur bei fehlgeschlagener Erkennung),
+                   * damit ein falsch erkannter Wert (z.B. bei rohen
+                   * Strap-Anpassungen jenseits der SPD-Profile) ebenfalls
+                   * ueberschrieben werden kann. Siehe compute_refresh_
+                   * intervals() fuer die Verwendung. */
+            printf("\n" COL_BOLD "Edit RAM Frequency" COL_RESET
+                   " (Enter = keep current value)\n\n");
+            if (ram_speed_mts > 0)
+                printf("  Memory Speed (MT/s) [%d, %s]: ", ram_speed_mts,
+                       ram_speed_detected ? "detected" : "manual");
+            else
+                printf("  Memory Speed (MT/s) [not detected]: ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            {
+                int v;
+                if (parse_menu_choice(line, &v) && v > 0) {
+                    ram_speed_mts      = v;
+                    ram_speed_detected = 0; /* ab jetzt manuell, auch wenn
+                                                vorher per SMBIOS erkannt */
+                }
+            }
+            printf("\nPress Enter to return to menu...");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            continue;
+        }
+        case 8: { /* Edit Settings: RAM%, Time/Test, Iterations, Tests --
                    * Enter behaelt jeweils den aktuellen Wert. Ersetzt die
                    * vorherige reine "Custom test selection", da bisher nur
                    * die Testauswahl anpassbar war, RAM%/Time/Test/
@@ -4046,14 +4285,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             if (!fgets(line, sizeof(line), stdin)) return 0;
             continue;
         }
-        case 8:
-            printf("\n");
-            print_help();
-            printf("\nPress Enter to return to menu...");
-            fflush(stdout);
-            if (!fgets(line, sizeof(line), stdin)) return 0;
-            continue;
         case 0:
+            *ram_speed_mts_out = ram_speed_mts;
             return 1;
         case 9:
             return 0;
@@ -4070,10 +4303,12 @@ int main(int argc, char **argv)
     (void)argv;
     ram_enable_ansi_console();
 
-    int mem_pct   = DEFAULT_MEM_PERCENT;
-    int nthreads  = DEFAULT_THREADS;
-    int passes    = DEFAULT_PASSES;
-    int test_secs = DEFAULT_TEST_SECS;
+    int mem_pct       = DEFAULT_MEM_PERCENT;
+    int nthreads      = DEFAULT_THREADS;
+    int passes        = DEFAULT_PASSES;
+    int test_secs     = DEFAULT_TEST_SECS;
+    int ram_speed_mts = 0; /* 0 = unbekannt, per SMBIOS erkannt oder in
+                               run_interactive_menu() manuell editiert */
     int test_mask[NUM_TESTS];
 
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
@@ -4082,9 +4317,16 @@ int main(int argc, char **argv)
      * ausschliesslich ueber das interaktive Menue, auch bei Aufruf ohne
      * Terminal-Interaktion (z.B. aus einer Verknuepfung/einem Doppelklick
      * gestartet) landet man hier. */
-    if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask)) {
+    if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
+                               &ram_speed_mts)) {
         return 0;
     }
+
+    /* v0.6.2: RefreshStr's tREFI-Sondierungspunkte einmalig berechnen, bevor
+     * die Testthreads starten -- ram_speed_mts kann 0 sein (weder erkannt
+     * noch editiert), compute_refresh_intervals() faellt dann auf den
+     * 3-Speed-Hedge zurueck (siehe dort). */
+    compute_refresh_intervals(ram_speed_mts);
 
     g_passes    = passes;
     g_test_secs = test_secs;
