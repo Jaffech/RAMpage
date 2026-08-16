@@ -3,6 +3,38 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.0  -  Vier Tests strukturell nachgebessert (C-13/C-15/C-17/C-05)
+--------------------------------------------------------------------------------
+  - BusTurn erreichte den Speicherbus nicht: der 1-MiB-Chunk (Write-Burst,
+    dann Read-Burst) passt vollstaendig in die L3 jeder realistischen
+    AM5-CPU, der Read traf nachweislich den Cache statt DRAM (gemessen
+    4,74 ns/Line, exakt auf L3-Referenzniveau 4,96, gegen 11,24 ns/Line
+    DRAM-Referenz). Fix: Cacheline-granulare Alternation - NT-Store auf
+    Line l, sfence, dann clflush + Read der direkt zuvor beschriebenen
+    Nachbar-Line, in enger Schleife. Chunk-Groesse damit zweitrangig.
+  - TLBStress stresste den TLB kaum: Phase 2 las nach jedem Seitenwechsel
+    alle 512 Woerter der Page sequentiell, der TLB-Miss amortisierte sich
+    dadurch ueber 512 Zugriffe (gemessen 1,21 ns/Zugriff). Zusaetzlich liess
+    die LCG-Ziehung mit Zuruecklegen rund 37% der Pages pro Durchlauf aus.
+    Fix: Feistel-Bijektion ueber alle Pages (wie bei DepChain/PtrChase,
+    garantiert vollstaendige, gestreute Abdeckung) plus nur noch ein Wort
+    pro besuchter Page (gemessen 79,51 ns/Zugriff, Faktor 66). Wortposition
+    rotiert pro Iteration, damit die Page ueber mehrere Durchlaeufe dennoch
+    komplett abgedeckt wird.
+  - RdRdStr/WrWrStr: der Index innerhalb der 4 Regionen lief streng
+    sequentiell, der Hardware-Prefetcher bediente das Muster (gemessen
+    0,57 ns/Zugriff, L1-Niveau, gegen 5,84 ns bei gestreutem Zugriff auf
+    dieselben Adressen, Faktor 10,3). Fix: Index je Region per
+    Feistel-Bijektion statt sequentiell, Aufteilung in 4 Regionen und
+    Zugriffsmuster (ein Wort je Region pro Schritt) unveraendert.
+  - BitReversal: n_pow2 ist die groesste Zweierpotenz <= n, bei n knapp
+    oberhalb einer Potenz blieb bis zu fast die Haelfte des Thread-Chunks
+    dauerhaft unberuehrt. Fix: Fenster gleitet pro Iteration durch den
+    gesamten Chunk (gleiches Muster wie DepChain/PtrChase). Phase 1/3
+    flushen jetzt beide konsistent nur noch das n_pow2-Fenster (vorher
+    flushte Phase 1 den kompletten Chunk, Phase 3 nur das Fenster).
+
+--------------------------------------------------------------------------------
 v0.6.2  -  RefreshStr: reale tREFI-Werte statt geratener Zeitkonstanten
 --------------------------------------------------------------------------------
   - RefreshStr testete bisher vier feste Zeitwerte (7.8-62.4us) ohne Bezug

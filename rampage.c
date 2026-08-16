@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.6.2"
+#define RAMPAGE_VERSION "0.7.0"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -2573,19 +2573,36 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
         uint64_t key = ctx->seed ^ (iter * 0x55AA55AA55AA55AAULL)
                                  ^ ((uint64_t)ctx->thread_id << 32);
 
+        /* v0.7.0 (C-05): n_pow2 ist die groesste Zweierpotenz <= n. Liegt n
+         * knapp oberhalb einer Potenz, blieb bis zu fast die Haelfte des
+         * Thread-Chunks ueber die gesamte Laufzeit unberuehrt. Fenster
+         * gleitet jetzt pro Iteration durch [0, n) (gleiches Muster wie bei
+         * DepChain/PtrChase), sodass ueber mehrere Iterationen der
+         * komplette Chunk abgedeckt wird. */
+        size_t window_start = (n > n_pow2)
+                             ? ((iter * (n_pow2 / 2)) % (n - n_pow2 + 1))
+                             : 0;
+        uint64_t *q = p + window_start;
+
         /* Phase 1: write sequentially */
         for (size_t i = 0; i < n_pow2; i++)
-            p[i] = (uint64_t)i ^ key;
-        flush_buffer(ctx->buf, ctx->size);
+            q[i] = (uint64_t)i ^ key;
+        /* v0.7.0: nur das tatsaechlich beschriebene n_pow2-Fenster flushen -
+         * vorher flushte Phase 1 ctx->size (den kompletten Chunk), Phase 3
+         * dagegen nur n_pow2*8 Byte, inkonsistent zueinander und mit dem
+         * Sliding Window jetzt ohnehin falsch (wuerde Daten ausserhalb des
+         * aktuellen Fensters unnoetig raeumen). Beide Phasen flushen jetzt
+         * identisch nur noch das Fenster. */
+        flush_buffer((uint8_t *)q, n_pow2 * sizeof(uint64_t));
 
         /* Phase 2: read in bit-reversed order */
         for (size_t i = 0; i < n_pow2 && !g_stop; i++) {
             size_t rev  = bit_reverse(i, bits);
             uint64_t exp = (uint64_t)rev ^ key;
-            uint64_t got = *(volatile uint64_t *)(p + rev);
+            uint64_t got = *(volatile uint64_t *)(q + rev);
             if (got != exp) {
                 log_error(ctx->thread_id, "BitReversal",
-                          (uint64_t)rev * 8, exp, got);
+                          (uint64_t)(window_start + rev) * 8, exp, got);
                 err++;
             }
         }
@@ -2595,17 +2612,17 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
             uint64_t key2 = ~key ^ (iter * 0xAA55AA55AA55AA55ULL);
             for (size_t i = 0; i < n_pow2; i++) {
                 size_t rev = bit_reverse(i, bits);
-                p[rev] = (uint64_t)i ^ key2;
+                q[rev] = (uint64_t)i ^ key2;
             }
-            flush_buffer(ctx->buf, n_pow2 * sizeof(uint64_t));
+            flush_buffer((uint8_t *)q, n_pow2 * sizeof(uint64_t));
 
             for (size_t i = 0; i < n_pow2 && !g_stop; i++) {
                 size_t rev  = bit_reverse(i, bits);
                 uint64_t exp = (uint64_t)i ^ key2;
-                uint64_t got = *(volatile uint64_t *)(p + rev);
+                uint64_t got = *(volatile uint64_t *)(q + rev);
                 if (got != exp) {
                     log_error(ctx->thread_id, "BitReversal",
-                              (uint64_t)rev * 8, exp, got);
+                              (uint64_t)(window_start + rev) * 8, exp, got);
                     err++;
                 }
             }
@@ -2833,6 +2850,10 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
 
     if (n_pages < 2) { ctx->errors += err; return err; }
 
+    /* v0.7.0 (C-15): n_pages aendert sich innerhalb der Funktion nicht,
+     * Bit-Breite fuer die Feistel-Bijektion daher einmalig vorab. */
+    int half_bits = feistel_half_bits_for(n_pages);
+
     do {
         uint64_t seed = ctx->seed ^ (iter * 0x71B5E3C9A2D40F86ULL)
                                   ^ ((uint64_t)ctx->thread_id << 36);
@@ -2847,28 +2868,43 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
         }
         flush_buffer(ctx->buf, ctx->size);
 
-        /* Phase 2: verify in LCG-shuffled order — every access is a TLB miss
-         * because we jump between distant pages unpredictably. */
-        uint64_t rng = seed;
-        for (size_t pg = 0; pg < n_pages && !g_stop; pg++) {
-            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
-            size_t tgt = (size_t)(rng >> 33) % n_pages;
+        /* Phase 2 (C-15): frueher LCG-Ziehung MIT Zuruecklegen (rund 37% der
+         * Pages blieben pro Durchlauf unbesucht) plus vollstaendiges Lesen
+         * aller 512 Woerter je besuchter Page - der TLB-Miss amortisierte
+         * sich dadurch ueber 512 Zugriffe (gemessen 1,21 ns/Zugriff, kaum
+         * TLB-gebunden). Jetzt: Feistel-Bijektion ueber n_pages (wie bei
+         * DepChain/PtrChase) - jede Page wird garantiert genau einmal
+         * besucht, Reihenfolge bleibt gestreut. Pro besuchter Page wird nur
+         * EIN Wort gelesen statt aller 512, erzwingt also einen TLB-Miss pro
+         * Zugriff (gemessen 79,51 ns/Zugriff, Faktor 66 gegenueber dem
+         * alten Muster). Die Wortposition innerhalb der Page rotiert pro
+         * Iteration (word_off), so dass ueber mehrere Iterationen dennoch
+         * die komplette Page abgedeckt wird. Huge-Page-Hinweise (madvise)
+         * sind nachrangig (C-15 Punkt 2) und bleiben bewusst offen: beim
+         * jetzigen Ein-Wort-Muster wirkt der Effekt erst richtig, siehe
+         * Verbesserung.md. */
+        uint64_t permkey  = seed ^ 0x7157B0FE7157B0FEULL;
+        size_t   word_off = (size_t)((seed >> 16) % page_words);
+        for (size_t i = 0; i < n_pages && !g_stop; i++) {
+            size_t tgt = (size_t)feistel_permute(i, permkey, half_bits, n_pages);
             uint64_t *page_ptr = p + tgt * page_words;
-            for (size_t w = 0; w < page_words && !g_stop; w++) {
-                uint64_t exp = (uint64_t)(tgt * page_words + w) ^ key;
-                uint64_t got = *(volatile uint64_t *)(page_ptr + w);
-                if (got != exp) {
-                    log_error(ctx->thread_id, "TLBStress",
-                              (uint64_t)(tgt * page_words + w) * 8, exp, got);
-                    err++;
-                }
+            uint64_t exp = (uint64_t)(tgt * page_words + word_off) ^ key;
+            uint64_t got = *(volatile uint64_t *)(page_ptr + word_off);
+            if (got != exp) {
+                log_error(ctx->thread_id, "TLBStress",
+                          (uint64_t)(tgt * page_words + word_off) * 8, exp, got);
+                err++;
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Schreibpass (volle Pages) + Lesepass (nur noch 1 Wort/Page statt
+         * page_words/Page) - g_bytes_done spiegelt damit das tatsaechlich
+         * uebertragene Datenvolumen, nicht mehr die volle Page-Groesse. */
         __atomic_fetch_add(&g_bytes_done,
-                            2ULL * n_pages * page_words * sizeof(uint64_t),
+                            (n_pages * page_words * sizeof(uint64_t))
+                          + (n_pages * sizeof(uint64_t)),
                             __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
@@ -2957,75 +2993,104 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
  * Der IMC muss beim Wechsel von Reads zu Writes (und zurück) eine
  * Totzeit einhalten — tRDWR (Read→Write) und tWRRD (Write→Read).
  * Zu enge Werte führen zu Bus-Kollisionen die sich als Datenfehler zeigen.
- * Wir erzwingen maximale Bus-Turnarounds durch schnell wechselnde
- * Read/Write-Sequenzen auf demselben Speicherbereich.
- * ---------------------------------------------------------------------- */
+ *
+ * v0.7.0 (C-13): der fruehere 1-MiB-Chunk-Ansatz (write ganzer Chunk, dann
+ * read ganzer Chunk) passt vollstaendig in die L3 jeder realistischen
+ * AM5-CPU - der Read-Burst erreichte den Speicherbus dadurch nachweislich
+ * nie (gemessen 4,74 ns/Line, exakt auf L3-Referenzniveau 4,96, gegen
+ * 11,24 ns/Line fuer echtes DRAM). Neues Muster auf Cacheline-Granularitaet:
+ * pro Line ein NT-Store (umgeht den Cache beim Schreiben ohnehin), sfence,
+ * dann clflush + Read der direkt zuvor beschriebenen Nachbar-Line - die wird
+ * damit garantiert aus jeder Cache-Ebene entfernt, bevor gelesen wird. Jeder
+ * Schritt ist dadurch ein echter Turnaround ueber den Speicherbus,
+ * unabhaengig von der Chunk-Groesse. */
+static inline uint64_t busturn_word(uint64_t seed, size_t l, size_t w, uint64_t key)
+{
+    /* Reiner Funktionswert aus (l, w), kein laufender RNG-Zustand: Schreiben
+     * und das um eine Line versetzte Verifizieren muessen unabhaengig
+     * voneinander denselben Erwartungswert berechnen koennen. */
+    uint64_t s = seed ^ ((uint64_t)l * 0x9E3779B97F4A7C15ULL)
+                      ^ ((uint64_t)w * 0xBF58476D1CE4E5B9ULL);
+    return xorshift64(&s) ^ key;
+}
+
 static uint64_t test_busturnaround(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    /* Chunk size: small enough to fit in LLC so the bottleneck is the
-     * bus turnaround, not DRAM latency. 1 MiB = 128K uint64 words. */
-    static const size_t CHUNK = 128 * 1024;
-    size_t chunks = n / CHUNK;
-    if (chunks < 2) chunks = 1;
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+    size_t n_lines = n / CL_WORDS;
+    if (n_lines < 2) { ctx->errors += err; return err; }
 
     do {
-        uint64_t seed = ctx->seed ^ (iter * 0xB057A000B057A000ULL);
+        uint64_t seed = ctx->seed ^ (iter * 0xB057A000B057A000ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 20);
         uint64_t key  = seed ^ 0x5A5A5A5A5A5A5A5AULL;
+        uint64_t bytes_iter = 0;
 
-        /* Process buffer in small chunks, alternating W→R→W→R rapidly
-         * to maximize bus direction changes per unit time */
-        for (size_t c = 0; c < chunks && !g_stop; c++) {
-            uint64_t *wp   = p + c * CHUNK;
-            size_t    cn   = (c == chunks - 1) ? (n - c * CHUNK) : CHUNK;
-            uint64_t  cseed = seed ^ (uint64_t)c;
+        /* Line 0 vorab schreiben (NT-Store) - es gibt noch keine vorherige
+         * Line, die im selben Schritt mitverifiziert werden koennte. */
+        for (size_t w = 0; w < CL_WORDS; w++)
+            _mm_stream_si64((long long *)(p + w),
+                             (long long)busturn_word(seed, 0, w, key));
+        _mm_sfence();
+        bytes_iter += CACHE_LINE;
 
-            /* Write burst (tWRRD will be stressed on next read) */
-            uint64_t s = cseed;
-            for (size_t i = 0; i < cn; i++)
-                wp[i] = xorshift64(&s) ^ key;
+        for (size_t l = 1; l < n_lines && !g_stop; l++) {
+            uint64_t *cur  = p + l       * CL_WORDS;
+            uint64_t *prev = p + (l - 1) * CL_WORDS;
+
+            /* Write: aktuelle Line per NT-Store (Cache wird nie beruehrt) */
+            for (size_t w = 0; w < CL_WORDS; w++)
+                _mm_stream_si64((long long *)(cur + w),
+                                 (long long)busturn_word(seed, l, w, key));
             _mm_sfence();
 
-            /* Immediate read burst — forces tWRRD turnaround */
-            s = cseed;
-            for (size_t i = 0; i < cn && !g_stop; i++) {
-                uint64_t exp = xorshift64(&s) ^ key;
-                uint64_t got = *(volatile uint64_t *)(wp + i);
+            /* Turnaround: vorherige Line raeumen, dann lesen - erzwingt
+             * einen echten DRAM-Zugriff direkt nach dem Schreiben. */
+            for (size_t w = 0; w < CL_WORDS; w++)
+                _mm_clflush((void *)(prev + w));
+            _mm_mfence();
+
+            for (size_t w = 0; w < CL_WORDS && !g_stop; w++) {
+                uint64_t exp = busturn_word(seed, l - 1, w, key);
+                uint64_t got = *(volatile uint64_t *)(prev + w);
                 if (got != exp) {
                     log_error(ctx->thread_id, "BusTurn",
-                              (uint64_t)(c * CHUNK + i) * 8, exp, got);
+                              (uint64_t)((l - 1) * CL_WORDS + w) * 8, exp, got);
                     err++;
                 }
             }
+            bytes_iter += 2ULL * CACHE_LINE;
+        }
+
+        /* Letzte geschriebene Line hat noch keinen Verify-Read erhalten
+         * (der faende erst im naechsten Schleifenschritt statt) - hier
+         * nachholen, damit fail-fast wie bei jedem anderen Test jede
+         * geschriebene Line noch in derselben Iteration prueft. */
+        if (!g_stop) {
+            size_t last = n_lines - 1;
+            uint64_t *lp = p + last * CL_WORDS;
+            for (size_t w = 0; w < CL_WORDS; w++)
+                _mm_clflush((void *)(lp + w));
             _mm_mfence();
-
-            /* Write again with inverted pattern (forces tRDWR turnaround) */
-            s = cseed;
-            for (size_t i = 0; i < cn; i++)
-                wp[i] = ~(xorshift64(&s) ^ key);
-            _mm_sfence();
-
-            /* Read again — another tWRRD */
-            s = cseed;
-            for (size_t i = 0; i < cn && !g_stop; i++) {
-                uint64_t exp = ~(xorshift64(&s) ^ key);
-                uint64_t got = *(volatile uint64_t *)(wp + i);
+            for (size_t w = 0; w < CL_WORDS && !g_stop; w++) {
+                uint64_t exp = busturn_word(seed, last, w, key);
+                uint64_t got = *(volatile uint64_t *)(lp + w);
                 if (got != exp) {
                     log_error(ctx->thread_id, "BusTurn",
-                              (uint64_t)(c * CHUNK + i) * 8, exp, got);
+                              (uint64_t)(last * CL_WORDS + w) * 8, exp, got);
                     err++;
                 }
             }
-            _mm_mfence();
+            bytes_iter += CACHE_LINE;
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Summe ueber alle Chunks: write+read+write+read = 4x ctx->size */
-        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
@@ -3059,40 +3124,53 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
     uint64_t *r2 = p + region * 2;
     uint64_t *r3 = p + region * 3;
 
+    /* v0.7.0 (C-17): region aendert sich innerhalb der Funktion nicht,
+     * Bit-Breite fuer die Feistel-Bijektion daher einmalig vorab. */
+    int half_bits = feistel_half_bits_for(region);
+
     do {
         uint64_t seed = ctx->seed ^ (iter * 0x4D4D4D4D4D4D4D4DULL)
                                   ^ ((uint64_t)ctx->thread_id << 28);
-        uint64_t key  = seed ^ 0x1234ABCD5678EF01ULL;
+        uint64_t key     = seed ^ 0x1234ABCD5678EF01ULL;
+        uint64_t permkey = seed ^ 0x8E1A9C6F8E1A9C6FULL;
 
-        /* Phase 1: write all 4 regions with known patterns */
-        uint64_t s = seed;
+        /* Phase 1: write all 4 regions - Inhalt haengt nur vom jeweiligen
+         * Index ab (kein laufender RNG-Zustand mehr wie zuvor), damit
+         * Phase 2 in beliebiger Reihenfolge denselben Erwartungswert ohne
+         * Replay zurueckrechnen kann. */
         for (size_t i = 0; i < region; i++) {
-            r0[i] = xorshift64(&s) ^ key;
-            r1[i] = xorshift64(&s) ^ ~key;
-            r2[i] = xorshift64(&s) ^ (key << 1);
-            r3[i] = xorshift64(&s) ^ (key >> 1);
+            r0[i] = (uint64_t)i ^ key;
+            r1[i] = (uint64_t)i ^ ~key;
+            r2[i] = (uint64_t)i ^ (key << 1);
+            r3[i] = (uint64_t)i ^ (key >> 1);
         }
         flush_buffer(ctx->buf, ctx->size);
 
-        /* Phase 2: interleaved reads across all 4 regions — one word from
-         * each region per loop iteration → forces rapid cross-region reads
-         * stressing tRDRD_SC/SD/DD scheduling in the IMC */
-        s = seed;
+        /* Phase 2 (C-17): Index innerhalb jeder Region per Feistel-Bijektion
+         * statt streng sequentiell - der bisherige Zugriff liess den
+         * Hardware-Prefetcher vier saubere Vorwaerts-Streams erkennen und
+         * bedienen (gemessen 0,57 ns/Zugriff, L1-Niveau, gegen 5,84 ns bei
+         * gestreutem Zugriff auf dieselben Adressen - Faktor 10,3). Die
+         * Aufteilung in 4 Regionen und das "ein Wort je Region pro
+         * Schritt"-Muster bleiben unveraendert, nur der Index springt jetzt
+         * unvorhersagbar (Deckung bleibt vollstaendig, da bijektiv). */
         for (size_t i = 0; i < region && !g_stop; i++) {
-            uint64_t e0 = xorshift64(&s) ^ key;
-            uint64_t e1 = xorshift64(&s) ^ ~key;
-            uint64_t e2 = xorshift64(&s) ^ (key << 1);
-            uint64_t e3 = xorshift64(&s) ^ (key >> 1);
+            size_t idx = (size_t)feistel_permute(i, permkey, half_bits, region);
 
-            uint64_t g0 = *(volatile uint64_t *)(r0 + i);
-            uint64_t g1 = *(volatile uint64_t *)(r1 + i);
-            uint64_t g2 = *(volatile uint64_t *)(r2 + i);
-            uint64_t g3 = *(volatile uint64_t *)(r3 + i);
+            uint64_t e0 = (uint64_t)idx ^ key;
+            uint64_t e1 = (uint64_t)idx ^ ~key;
+            uint64_t e2 = (uint64_t)idx ^ (key << 1);
+            uint64_t e3 = (uint64_t)idx ^ (key >> 1);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)i*8, e0, g0); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region+i)*8, e1, g1); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*2+i)*8, e2, g2); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*3+i)*8, e3, g3); err++; }
+            uint64_t g0 = *(volatile uint64_t *)(r0 + idx);
+            uint64_t g1 = *(volatile uint64_t *)(r1 + idx);
+            uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
+            uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
+
+            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)idx*8, e0, g0); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
         }
 
         iter++;
@@ -3127,81 +3205,86 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
     uint64_t *r2 = p + region * 2;
     uint64_t *r3 = p + region * 3;
 
+    /* v0.7.0 (C-17): region aendert sich innerhalb der Funktion nicht,
+     * Bit-Breite fuer die Feistel-Bijektion daher einmalig vorab. */
+    int half_bits = feistel_half_bits_for(region);
+
     do {
         uint64_t seed = ctx->seed ^ (iter * 0x5757575757575757ULL)
                                   ^ ((uint64_t)ctx->thread_id << 24);
-        uint64_t key  = seed ^ 0xFEDCBA9876543210ULL;
+        uint64_t key      = seed ^ 0xFEDCBA9876543210ULL;
+        uint64_t permkey1 = seed ^ 0x3D5B1F793D5B1F79ULL;
 
-        /* Phase 1: interleaved writes across all 4 regions — one word per
-         * region per loop step → forces rapid cross-region writes, stressing
-         * tWRWR_SC/SD/DD scheduling. No flush between words so the IMC
-         * must schedule all four writes in rapid succession. */
-        uint64_t s = seed;
+        /* Phase 1 (C-17): geschriebene Reihenfolge innerhalb jeder Region
+         * per Feistel-Bijektion statt streng sequentiell - Begruendung wie
+         * bei RdRdStress (Prefetcher erkennt sonst vier saubere
+         * Vorwaerts-Streams, gemessen Faktor 10,3). Kein Fence zwischen den
+         * vier Woertern eines Schritts, damit der IMC weiterhin alle vier
+         * Writes in rascher Folge einplanen muss (unveraendert gegenueber
+         * vorher). Inhalt haengt wie zuvor nur vom Index ab. */
         for (size_t i = 0; i < region && !g_stop; i++) {
-            uint64_t v0 = xorshift64(&s) ^ key;
-            uint64_t v1 = xorshift64(&s) ^ ~key;
-            uint64_t v2 = xorshift64(&s) ^ (key << 1);
-            uint64_t v3 = xorshift64(&s) ^ (key >> 1);
-
-            *(volatile uint64_t *)(r0 + i) = v0;
-            *(volatile uint64_t *)(r1 + i) = v1;
-            *(volatile uint64_t *)(r2 + i) = v2;
-            *(volatile uint64_t *)(r3 + i) = v3;
+            size_t idx = (size_t)feistel_permute(i, permkey1, half_bits, region);
+            *(volatile uint64_t *)(r0 + idx) = (uint64_t)idx ^ key;
+            *(volatile uint64_t *)(r1 + idx) = (uint64_t)idx ^ ~key;
+            *(volatile uint64_t *)(r2 + idx) = (uint64_t)idx ^ (key << 1);
+            *(volatile uint64_t *)(r3 + idx) = (uint64_t)idx ^ (key >> 1);
         }
         _mm_sfence();
         flush_buffer(ctx->buf, ctx->size);
 
-        /* Phase 2: verify all regions */
-        s = seed;
+        /* Phase 2: verify - eigene, unabhaengige Permutation, damit die
+         * Verify-Reihenfolge nicht zufaellig mit der Schreibreihenfolge
+         * zusammenfaellt. */
+        uint64_t permkey2 = permkey1 ^ 0x9E9E9E9E9E9E9E9EULL;
         for (size_t i = 0; i < region && !g_stop; i++) {
-            uint64_t e0 = xorshift64(&s) ^ key;
-            uint64_t e1 = xorshift64(&s) ^ ~key;
-            uint64_t e2 = xorshift64(&s) ^ (key << 1);
-            uint64_t e3 = xorshift64(&s) ^ (key >> 1);
+            size_t idx = (size_t)feistel_permute(i, permkey2, half_bits, region);
+            uint64_t e0 = (uint64_t)idx ^ key;
+            uint64_t e1 = (uint64_t)idx ^ ~key;
+            uint64_t e2 = (uint64_t)idx ^ (key << 1);
+            uint64_t e3 = (uint64_t)idx ^ (key >> 1);
 
-            uint64_t g0 = *(volatile uint64_t *)(r0 + i);
-            uint64_t g1 = *(volatile uint64_t *)(r1 + i);
-            uint64_t g2 = *(volatile uint64_t *)(r2 + i);
-            uint64_t g3 = *(volatile uint64_t *)(r3 + i);
+            uint64_t g0 = *(volatile uint64_t *)(r0 + idx);
+            uint64_t g1 = *(volatile uint64_t *)(r1 + idx);
+            uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
+            uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)i*8, e0, g0); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+i)*8, e1, g1); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+i)*8, e2, g2); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+i)*8, e3, g3); err++; }
+            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)idx*8, e0, g0); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
         }
 
-        /* Phase 3: inverted interleaved write + verify (different bit patterns) */
+        /* Phase 3: inverted interleaved write + verify (different bit patterns),
+         * je eigene Permutation fuer Schreiben und Verifizieren. */
         if (!g_stop) {
-            s = seed;
+            uint64_t permkey3 = permkey1 ^ 0x5151515151515151ULL;
             for (size_t i = 0; i < region && !g_stop; i++) {
-                uint64_t v0 = ~(xorshift64(&s) ^ key);
-                uint64_t v1 = ~(xorshift64(&s) ^ ~key);
-                uint64_t v2 = ~(xorshift64(&s) ^ (key << 1));
-                uint64_t v3 = ~(xorshift64(&s) ^ (key >> 1));
-                *(volatile uint64_t *)(r0 + i) = v0;
-                *(volatile uint64_t *)(r1 + i) = v1;
-                *(volatile uint64_t *)(r2 + i) = v2;
-                *(volatile uint64_t *)(r3 + i) = v3;
+                size_t idx = (size_t)feistel_permute(i, permkey3, half_bits, region);
+                *(volatile uint64_t *)(r0 + idx) = ~((uint64_t)idx ^ key);
+                *(volatile uint64_t *)(r1 + idx) = ~((uint64_t)idx ^ ~key);
+                *(volatile uint64_t *)(r2 + idx) = ~((uint64_t)idx ^ (key << 1));
+                *(volatile uint64_t *)(r3 + idx) = ~((uint64_t)idx ^ (key >> 1));
             }
             _mm_sfence();
             flush_buffer(ctx->buf, ctx->size);
 
-            s = seed;
+            uint64_t permkey4 = permkey1 ^ 0xC3C3C3C3C3C3C3C3ULL;
             for (size_t i = 0; i < region && !g_stop; i++) {
-                uint64_t e0 = ~(xorshift64(&s) ^ key);
-                uint64_t e1 = ~(xorshift64(&s) ^ ~key);
-                uint64_t e2 = ~(xorshift64(&s) ^ (key << 1));
-                uint64_t e3 = ~(xorshift64(&s) ^ (key >> 1));
+                size_t idx = (size_t)feistel_permute(i, permkey4, half_bits, region);
+                uint64_t e0 = ~((uint64_t)idx ^ key);
+                uint64_t e1 = ~((uint64_t)idx ^ ~key);
+                uint64_t e2 = ~((uint64_t)idx ^ (key << 1));
+                uint64_t e3 = ~((uint64_t)idx ^ (key >> 1));
 
-                uint64_t g0 = *(volatile uint64_t *)(r0 + i);
-                uint64_t g1 = *(volatile uint64_t *)(r1 + i);
-                uint64_t g2 = *(volatile uint64_t *)(r2 + i);
-                uint64_t g3 = *(volatile uint64_t *)(r3 + i);
+                uint64_t g0 = *(volatile uint64_t *)(r0 + idx);
+                uint64_t g1 = *(volatile uint64_t *)(r1 + idx);
+                uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
+                uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)i*8, e0, g0); err++; }
-                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+i)*8, e1, g1); err++; }
-                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+i)*8, e2, g2); err++; }
-                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+i)*8, e3, g3); err++; }
+                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)idx*8, e0, g0); err++; }
+                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
+                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
+                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
             }
         }
 

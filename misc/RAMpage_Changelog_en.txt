@@ -3,6 +3,37 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.0  -  Four tests structurally corrected (C-13/C-15/C-17/C-05)
+--------------------------------------------------------------------------------
+  - BusTurn never reached the memory bus: the 1 MiB chunk (write burst,
+    then read burst) fits entirely inside the L3 of any realistic AM5 CPU,
+    so the read demonstrably hit cache instead of DRAM (measured
+    4.74 ns/line, exactly at L3 reference level 4.96, vs. 11.24 ns/line for
+    real DRAM). Fix: cacheline-granular alternation - NT-store on line l,
+    sfence, then clflush + read of the line written immediately before it,
+    in a tight loop. Chunk size becomes secondary.
+  - TLBStress barely stressed the TLB: phase 2 read all 512 words of a page
+    sequentially after each page switch, so the TLB miss amortized over
+    512 accesses (measured 1.21 ns/access). LCG sampling with replacement
+    also left roughly 37% of pages unvisited per pass. Fix: Feistel
+    bijection over all pages (as in DepChain/PtrChase, guarantees full,
+    scattered coverage) plus only one word read per visited page (measured
+    79.51 ns/access, factor 66). Word position rotates per iteration so
+    the page is still fully covered over several passes.
+  - RdRdStr/WrWrStr: the index within the 4 regions ran strictly
+    sequentially, letting the hardware prefetcher serve the pattern
+    (measured 0.57 ns/access, L1 level, vs. 5.84 ns for scattered access
+    to the same addresses, factor 10.3). Fix: index per region via Feistel
+    bijection instead of sequential, region split and access pattern (one
+    word per region per step) unchanged.
+  - BitReversal: n_pow2 is the largest power of two <= n; when n sits just
+    above a power of two, up to nearly half the thread chunk stayed
+    permanently untouched. Fix: window slides across the full chunk each
+    iteration (same pattern as DepChain/PtrChase). Phases 1 and 3 now both
+    consistently flush only the n_pow2 window (phase 1 previously flushed
+    the entire chunk, phase 3 only the window).
+
+--------------------------------------------------------------------------------
 v0.6.2  -  RefreshStr: real tREFI values instead of guessed time constants
 --------------------------------------------------------------------------------
   - RefreshStr used to test four fixed time values (7.8-62.4us) with no
