@@ -3,6 +3,36 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.6.1  -  Removing four CPU-side caps on the memory request rate
+--------------------------------------------------------------------------------
+  - SeqStorm: the verify loop in the normal pass flushed via _mm_clflush()
+    in 8-byte instead of cacheline steps - 8x as many instructions as
+    needed, 7 out of 8 on an already-flushed line (measured 3274 vs 415 ms
+    over 256 MiB, factor 7.9). The data was written via NT-store and had
+    already bypassed the cache anyway; the inverted second pass
+    consequently worked fine without the loop. Fix: loop removed outright.
+  - bit_reverse(): loop implementation (bits iterations, 11-16 ns per call)
+    replaced with mask+bswap (constant 2.0 ns, factor 6-8). Bit-exact
+    equivalence to the old implementation verified (exhaustive for
+    bits<=22, 96M samples for bits up to 48).
+  - DepChain/PtrChase: MAX_WINDOW raised from 32M to 48M. The Feistel
+    domain is rounded up to an even bit width by feistel_half_bits_for():
+    at 32M (=2^25) this hit the domain at exactly double the value range,
+    i.e. 50% cycle-walking discard rate - and at exactly 50% the discard
+    branch is unpredictable (pipeline flush on every other call, measured
+    54.6 ns/call). At 48M (=3*2^24) the domain stays 2^26 but the discard
+    rate drops to 25% (25.3 ns/call). Feistel architecture unchanged (no
+    reversion to a malloc'd permutation). Bijectivity verified across the
+    full 32M and 48M domains.
+  - RMWStorm: comment and menu description corrected. The test does not
+    modify overlapping memory regions and does not stress the cache
+    coherency protocol - each thread works on its own disjoint chunk (see
+    main(): ctxs[t].buf = buf + t*chunk). The test is an RMW throughput
+    test: 8 locked operations per cacheline cap the throughput on the CPU
+    side (measured 2.72 GB/s vs 19.48 GB/s for identical, non-atomic
+    operations).
+
+--------------------------------------------------------------------------------
 v0.6.0  -  Bugfix: four tests verified from cache instead of DRAM
 --------------------------------------------------------------------------------
   - Bugfix Hammer: the victim row was only ordered via mfence after being

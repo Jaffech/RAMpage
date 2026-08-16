@@ -3,6 +3,37 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.6.1  -  Entbremsung: vier CPU-seitige Deckel auf die Speicher-Requestrate
+--------------------------------------------------------------------------------
+  - SeqStorm: die Verify-Schleife im normalen Durchgang flushte per
+    _mm_clflush() in 8-Byte- statt Cacheline-Schritten - 8x so viele
+    Instruktionen wie noetig, 7 von 8 auf eine bereits geflushte Line
+    (gemessen 3274 statt 415 ms ueber 256 MiB, Faktor 7,9). Die Daten wurden
+    per NT-Store geschrieben und haben den Cache ohnehin schon umgangen; der
+    invertierte zweite Durchgang kam konsequenterweise ohne die Schleife
+    aus. Fix: Schleife ersatzlos gestrichen.
+  - bit_reverse(): Schleifenimplementierung (bits Iterationen, 11-16 ns pro
+    Aufruf) durch Masken+bswap ersetzt (konstant 2,0 ns, Faktor 6-8).
+    Bitgenaue Aequivalenz zur alten Implementierung verifiziert (erschoepfend
+    fuer bits<=22, 96 Mio. Stichproben fuer bits bis 48).
+  - DepChain/PtrChase: MAX_WINDOW von 32M auf 48M erhoeht. Die
+    Feistel-Domaene wird von feistel_half_bits_for() auf gerade Bitbreiten
+    aufgerundet: bei 32M (=2^25) traf das die Domaene exakt auf das Doppelte
+    des Wertebereichs, also 50% Cycle-Walking-Verwurf - bei genau 50% ist
+    der Verwerfungs-Branch nicht vorhersagbar (Pipeline-Flush bei jedem
+    zweiten Aufruf, gemessen 54,6 ns/Aufruf). Bei 48M (=3*2^24) bleibt die
+    Domaene 2^26, der Verwurf sinkt aber auf 25% (25,3 ns/Aufruf). Feistel-
+    Architektur unveraendert (keine Rueckkehr zu malloc'ter Permutation).
+    Bijektivitaet ueber die vollstaendigen 32M- und 48M-Domaenen verifiziert.
+  - RMWStorm: Kommentar und Menuebeschreibung korrigiert. Der Test
+    modifiziert keine ueberlappenden Speicherbereiche und stresst kein
+    Cache-Coherency-Protokoll - jeder Thread arbeitet auf einem eigenen,
+    disjunkten Chunk (siehe main(): ctxs[t].buf = buf + t*chunk). Der Test
+    ist ein RMW-Durchsatztest: 8 locked Operationen pro Cacheline deckeln
+    den Durchsatz CPU-seitig (gemessen 2,72 GB/s gegen 19,48 GB/s bei
+    identischen, nicht-atomaren Operationen).
+
+--------------------------------------------------------------------------------
 v0.6.0  -  Bugfix: vier Tests verifizierten aus dem Cache statt aus dem DRAM
 --------------------------------------------------------------------------------
   - Bugfix Hammer: die Victim-Row wurde nach dem Schreiben nur per mfence

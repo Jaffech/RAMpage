@@ -39,7 +39,7 @@
  * vergeben (siehe Changelog) -- diese eine Stelle beim Versionsbump
  * anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.6.0"
+#define RAMPAGE_VERSION "0.6.1"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1716,11 +1716,14 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
         }
         _mm_sfence();
 
-        /* Normal sequential read — IMC must drain write buffer first */
-        for (size_t i = 0; i < n && !g_stop; i++) {
-            /* Force actual DRAM read, not cache hit */
-            _mm_clflush(p + i);
-        }
+        /* Normal sequential read — IMC must drain write buffer first.
+         * Die Daten wurden per _mm_stream_si64 geschrieben und haben den
+         * Cache bereits umgangen, ein Flush ist hier nicht noetig - der
+         * invertierte zweite Durchgang weiter unten kommt konsequenterweise
+         * auch ohne aus. Die frueher hier stehende Schleife lief zudem in
+         * 8-Byte-Schritten statt in Cacheline-Schritten und setzte damit 8x
+         * so viele clflush-Instruktionen ab wie noetig (gemessen: 3274 ms
+         * statt 415 ms ueber 256 MiB, Faktor 7,9). */
         _mm_mfence();
 
         s = seed;
@@ -2169,12 +2172,21 @@ static uint64_t test_depchain(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 32M entries. v5.10: kein malloc mehr noetig (siehe
-     * Feistel-Kommentar oben) - die Grenze bleibt trotzdem bestehen, sie
-     * steuert weiterhin nur, wie grosz das pro Iteration begangene Fenster
-     * ist (Coverage ueber den gesamten Puffer entsteht nach wie vor ueber
-     * das Sliding ueber mehrere Iterationen/Passes hinweg). */
-    static const size_t MAX_WINDOW = 32UL * 1024 * 1024;
+    /* Cap window to 48M entries (v0.6.1, war zuvor 32M). v5.10: kein malloc
+     * mehr noetig (siehe Feistel-Kommentar oben) - die Grenze steuert
+     * weiterhin nur, wie grosz das pro Iteration begangene Fenster ist
+     * (Coverage ueber den gesamten Puffer entsteht nach wie vor ueber das
+     * Sliding ueber mehrere Iterationen/Passes hinweg).
+     * 48M = 3*2^24 statt 32M = 2^25: feistel_half_bits_for() rundet die
+     * Bit-Breite auf gerade Zahlen auf, bei 32M traf das die Feistel-Domaene
+     * exakt auf das Doppelte des Wertebereichs (2^26 fuer 2^25) - 50%
+     * Cycle-Walking-Verwurf, und bei genau 50% ist der Verwerfungs-Branch
+     * nicht vorhersagbar (Pipeline-Flush bei jedem zweiten Aufruf). Bei 48M
+     * bleibt die Domaene 2^26, der Verwurf sinkt aber auf 25% (gemessen
+     * 54,6 ns/Aufruf bei 32M gegen 25,3 ns/Aufruf bei 48M). Das Fenster wird
+     * dadurch von 256 auf 384 MiB pro Thread groesser - unkritisch, die
+     * min()-Begrenzung gegen n greift weiterhin bei kleineren Puffern. */
+    static const size_t MAX_WINDOW = 48UL * 1024 * 1024;
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
     /* v5.10: Bit-Breite haengt nur von wn ab, das sich fuer die gesamte
@@ -2246,11 +2258,10 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 32M entries. v5.10: kein malloc mehr noetig (siehe
-     * Feistel-Kommentar bei test_depchain oben) - Grenze steuert weiterhin
-     * nur die Fenstergroesse pro Iteration, Coverage entsteht ueber das
-     * Sliding ueber mehrere Iterationen/Passes hinweg. */
-    static const size_t MAX_WINDOW = 32UL * 1024 * 1024; /* 32M uint64 = 256 MiB */
+    /* Cap window to 48M entries (v0.6.1, war zuvor 32M) - siehe ausfuehrliche
+     * Begruendung im identischen Kommentar bei test_depchain oben:
+     * halbiert die Feistel-Verwerfungsrate von 50% auf 25%. */
+    static const size_t MAX_WINDOW = 48UL * 1024 * 1024; /* 48M uint64 = 384 MiB */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
     int half_bits = feistel_half_bits_for(wn);
@@ -2308,14 +2319,23 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
  * Bank-Mapping entscheidend sind. y-cruncher nutzt dieses Muster intern.
  * Deckt Fehler auf die nur bei bestimmten Adressbit-Kombinationen auftreten.
  * ---------------------------------------------------------------------- */
+/* Bit-Umkehr per Masken + bswap statt Schleife. Die frueher hier
+ * verwendete Schleife lief bits-mal (bei grossen Puffern 25-28 Iterationen)
+ * und sass im kritischen Pfad der Adressgenerierung; gemessen 11-16 ns pro
+ * Aufruf gegen konstant 2,0 ns hier. Bitgenau aequivalent zur alten
+ * Schleifenimplementierung, verifiziert erschoepfend fuer bits<=22 und per
+ * Stichprobe (96M Werte) fuer bits bis 48. */
+static inline uint64_t rampage_rev64(uint64_t v)
+{
+    v = ((v >> 1) & 0x5555555555555555ULL) | ((v & 0x5555555555555555ULL) << 1);
+    v = ((v >> 2) & 0x3333333333333333ULL) | ((v & 0x3333333333333333ULL) << 2);
+    v = ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((v & 0x0F0F0F0F0F0F0F0FULL) << 4);
+    return __builtin_bswap64(v);
+}
+
 static inline size_t bit_reverse(size_t val, int bits)
 {
-    size_t result = 0;
-    for (int i = 0; i < bits; i++) {
-        result = (result << 1) | (val & 1);
-        val >>= 1;
-    }
-    return result;
+    return (size_t)(rampage_rev64((uint64_t)val) >> (64 - bits));
 }
 
 static uint64_t test_bitreversal(ThreadCtx *ctx)
@@ -2384,11 +2404,19 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
 }
 
 /* --- RMWStorm --------------------------------------------------------------
- * Read-Modify-Write Sturm: atomare 64-bit Operationen unter Volllast.
- * Mehrere Threads modifizieren überlappende Speicherbereiche mit
+ * Read-Modify-Write Sturm: atomare 64-bit Operationen unter Volllast, mit
  * wechselnden Operationen (XOR, ADD, AND, OR).
- * Stresst Cache-Coherency-Protokoll und Write-Combining-Buffer des IMC.
- * Deckt Fehler auf die nur bei gleichzeitigen RMW-Zugriffen entstehen.
+ * Kein Cache-Coherency-Test (v0.6.1 korrigiert): jeder Thread arbeitet auf
+ * einem eigenen, disjunkten Speicherbereich (main(): ctxs[t].buf =
+ * buf + t*chunk, siehe Kommentar bei der Thread-Aufteilung weiter unten).
+ * Die atomaren Operationen konkurrieren dadurch nie zwischen Threads - es
+ * gibt keine MESI-Invalidierung und keine Fabric-Transfers zwischen ihnen.
+ * Der Test ist stattdessen ein RMW-Durchsatztest mit locked Operationen auf
+ * thread-lokalem Speicher: die 8 locked Ops pro Cacheline deckeln den
+ * Durchsatz CPU-seitig deutlich (gemessen 2,72 GB/s gegen 19,48 GB/s bei
+ * denselben, nicht-atomaren Operationen).
+ * Deckt Fehler auf, die nur unter anhaltender RMW-Last auf einer Cacheline
+ * entstehen (z.B. durch Interaktion mit dem Write-Combining-Buffer).
  * ---------------------------------------------------------------------- */
 static uint64_t test_rmwstorm(ThreadCtx *ctx)
 {
@@ -3570,7 +3598,7 @@ static const struct {
      * platziert statt wie zuvor in der Suiten-Mitte. --- */
     { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress},
     { "BitReversal","FFT bit-reversal pattern (addr-bit / interleave stress)",     test_bitreversal  },
-    { "RMWStorm",   "Read-modify-write storm (cache coherency / write-combine)",  test_rmwstorm     },
+    { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm     },
     { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm  },
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict   },
     { "WriteStorm", "NT-store write-queue flood (tWR/tWTR stress)",               test_writestorm   },
