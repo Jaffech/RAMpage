@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.7.0"
+#define RAMPAGE_VERSION "0.7.1"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -79,7 +79,10 @@ static void *ram_alloc_buffer(size_t size)
      * (mehrere GiB) sind das Äquivalent zu mmap(MAP_ANONYMOUS). Large Pages
      * würden SeLockMemoryPrivilege erfordern (i.d.R. nicht ohne Admin-Setup
      * vorhanden) — daher hier bewusst normale Pages, funktioniert ohne
-     * Sonderrechte. */
+     * Sonderrechte. Konsequenz (D-07, siehe Kommentar bei DRAM_ROW): ohne
+     * Huge Pages ist virtuelle Adjazenz nicht gleich physische Adjazenz —
+     * betrifft die Row-/Bank-Annahme von Hammer/HammerStorm/BankConfl/
+     * RowCross. */
     void *p = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE,
                             PAGE_READWRITE);
     return p; /* NULL bei Fehler, analog zu mmap MAP_FAILED-Handling im Aufrufer */
@@ -747,6 +750,15 @@ static int ram_build_cpu_order(int *order, int max)
 #define MODULO_X                20
 #define CACHE_LINE              64
 #define DRAM_ROW                4096    /* assumed DRAM row size in bytes   */
+/* D-07: DRAM_ROW-basierte Row-/Bank-Adjazenz (Hammer, HammerStorm,
+ * BankConfl, RowCross) setzt voraus, dass benachbarte virtuelle Adressen
+ * auch physisch benachbarte Zellen sind. Gilt nur mit Huge Pages -- unter
+ * Linux per madvise(MADV_HUGEPAGE) angefragt (siehe ram_alloc_buffer()),
+ * unter Windows bewusst NICHT gesetzt (siehe Kommentar dort,
+ * SeLockMemoryPrivilege). Auf Windows kann daher jede normale 4-KiB-Page
+ * an einer beliebigen physischen Adresse liegen -- die vier genannten
+ * Tests treffen dort nicht zuverlaessig dieselben physischen Row-/
+ * Bank-Grenzen wie unter Linux. Siehe auch README ("Windows"-Abschnitt). */
 /* v5.8: alle errorlog_*.log-Dateien landen ab jetzt in diesem Unterordner
  * statt lose im Arbeitsverzeichnis zu liegen (User-Wunsch: mehrere Laeufe
  * sollen nicht das Hauptverzeichnis zumuellen). Wird beim Programmstart
@@ -1465,7 +1477,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "tWTR_S +2 / tWTR_L +2",
                        "", "", "" },
     { "WriteStorm",   "IMC write-queue overflow under sustained write pressure",
-                       "tWR +6 / tWTR_S +2 / tWTR_L +2",
+                       "tWR +6",
                        "", "", "" },
     { "FabricFld",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
@@ -1821,10 +1833,13 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
                 }
             }
             /* Victim-Write + Victim-Verify-Read (voller Row-Scan) plus die
-             * eigentlichen Hammer-Pulse (je 8 Byte auf agg1/agg2, durch
-             * clflush erzwungenermassen echte DRAM-Zugriffe). */
+             * eigentlichen Hammer-Pulse. D-19: jeder Puls (clflush + Read auf
+             * agg1/agg2) holt eine volle 64-Byte-Cacheline vom DRAM, nicht
+             * nur die gelesenen 8 Byte - vorher mit 8 Byte/Puls angesetzt,
+             * Faktor 8 zu niedrig. Rein kosmetisch (Anzeige/CSV), keine
+             * Aenderung an Testlogik oder Fehlererkennung. */
             bytes_iter += 2ULL * DRAM_ROW
-                        + 2ULL * 8 * (HAMMER_REPS / 10);
+                        + 2ULL * CACHE_LINE * (HAMMER_REPS / 10);
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
@@ -2073,6 +2088,10 @@ static uint64_t test_twolane(ThreadCtx *ctx)
  * Random-Daten in den Rest des Buffers und verifiziert danach.
  * Der IMC muss Read-for-Ownership, Row-Aktivierungen und reguläre Writes
  * parallel schedulen — das ist der härteste IMC-Command-Queue-Stress.
+ * Kein Disturbance-/Bitflip-Test (siehe D-06): Aggressor- und Victim-Zone
+ * liegen in den oberen 25% bzw. unteren 75% des Buffers, physisch zu weit
+ * auseinander für Row-Disturbance-Effekte. Das übernimmt Hammer (Test 21)
+ * mit direkt benachbarten Aggressor/Victim-Rows.
  * ---------------------------------------------------------------------- */
 
 typedef struct {
@@ -2135,8 +2154,11 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
      * quarter (fixed offset for the whole call, derived from ctx->seed) -
      * same reasoning as test_rowhammer: without the cap, HammerStorm's
      * aggressor rotates through millions of rows once each instead of
-     * hammering the same rows repeatedly, which is what actually
-     * surfaces retention/disturbance errors. */
+     * hammering the same rows repeatedly. NOT for disturbance/bitflip
+     * purposes (see header comment above, D-06) - a tight, repeated window
+     * maximizes the rate of Activate/Precharge commands the IMC has to
+     * schedule alongside the victim-zone traffic, which is what this test
+     * actually stresses. */
     size_t agg_offset    = (ctx->size / 4) * 3; /* top 25% = aggressor zone */
     size_t agg_zone_size = ctx->size - agg_offset;
     size_t agg_win       = STRESS_WINDOW_BYTES;
@@ -2201,6 +2223,15 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
  * zu undefinierten Zeitpunkten — genau das was beim normalen Gaming/Workload
  * passiert, aber mit kontrollierten Patterns zum Verifizieren.
  * Deckt Fehler auf die nur unter realistischer mixed-workload Last auftreten.
+ * VORAUSSETZUNG, nicht zur Laufzeit geprueft (D-09): Fenster A und B muessen
+ * je groesser als der LLC sein, sonst evicted Fenster B in Phase 2 Fenster A
+ * gar nicht erst, und Phase 3 liest A aus dem Cache statt aus dem DRAM
+ * zurueck - Fehler waeren dann weiterhin echt (keine False Positives), der
+ * Test verliert aber seine eigentliche Wirkung. Kritisch bei kleinem
+ * RAM%-Anteil oder vielen Threads (kleinerer Puffer pro Thread => kleineres
+ * Fenster je Haelfte). Bei typischer Nutzung (grosser Puffer, wenige Threads)
+ * unproblematisch, siehe compute_stress_window()-Pendant bei den row-
+ * basierten Tests fuer denselben Gedanken.
  * ---------------------------------------------------------------------- */
 static uint64_t test_cacheevict(ThreadCtx *ctx)
 {
@@ -2208,8 +2239,10 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    /* Split buffer into two windows, each > typical LLC (32–64 MiB).
-     * Writing window A while window B is being read forces organic evictions. */
+    /* Split buffer into two windows. Voraussetzung: jedes Fenster > LLC
+     * (typ. 32-64 MiB), wird hier nicht geprueft (D-09, siehe Funktions-
+     * kommentar oben). Writing window A while window B is being read forces
+     * organic evictions. */
     size_t half = n / 2;
     uint64_t *winA = p;
     uint64_t *winB = p + half;
@@ -2914,11 +2947,19 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
 }
 
 /* --- WriteStorm ------------------------------------------------------------
- * Alle Threads schreiben gleichzeitig in verschränkte Cache-Lines.
- * Maximiert den Write-Queue-Druck des IMC: viele gleichzeitige Dirty-Lines
- * aus verschiedenen Threads erzwingen Write-Combining und Flush-Entscheidungen
- * im IMC-Scheduler. Deckt Fehler auf die nur bei maximalem gleichzeitigem
- * Schreibdruck entstehen — besonders relevant bei DDR5 mit engen tWR/tWTR.
+ * NT-Store-Flut: jeder Thread flutet seinen eigenen, disjunkten Chunk mit
+ * Non-Temporal-Stores (siehe main(): ctxs[t].buf = buf + t*chunk, wie bei
+ * RMWStorm). Maximiert den Write-Queue-Druck des IMC: viele gleichzeitige
+ * Dirty-Lines aus verschiedenen Threads (auf disjunkten Bereichen, aber
+ * parallel) erzwingen Write-Combining- und Flush-Entscheidungen im
+ * IMC-Scheduler. Deckt Fehler auf, die nur bei maximalem gleichzeitigem
+ * Schreibdruck entstehen — stresst tWR (Write Recovery, muss vor dem
+ * naechsten Precharge derselben Row ablaufen). KEIN tWTR-Test (D-08):
+ * Schreib- und Lesephase sind pro Iteration komplett getrennt (erst
+ * kompletter NT-Store-Pass ueber den ganzen Chunk, dann erst der
+ * Read-Verify-Pass) - tWTR braucht einen engen, unmittelbaren
+ * Write-zu-Read-Wechsel auf derselben Row, den dieser Test so nicht
+ * erzeugt (siehe BusTurn/RdRdStr/WrWrStr fuer echte Bus-Timing-Tests).
  * ---------------------------------------------------------------------- */
 static uint64_t test_writestorm(ThreadCtx *ctx)
 {
@@ -3892,7 +3933,7 @@ static const struct {
 } TESTS[] = {
     /* --- Hardest: full-path stress, dependent access, y-cruncher class --- */
     { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain     },
-    { "PtrChase",   "Random pointer-chase (max IMC latency, no prefetch)",        test_ptrchase     },
+    { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase     },
     /* --- Mid: temperature-sensitive, refresh margin -- laut User-Temperatur-
      * Tracking liegt das thermische Peak direkt nach DepChain/PtrChase,
      * RefreshStr (Retention-Fehler sind temperaturabhaengig) daher hier
@@ -3902,7 +3943,7 @@ static const struct {
     { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm     },
     { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm  },
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict   },
-    { "WriteStorm", "NT-store write-queue flood (tWR/tWTR stress)",               test_writestorm   },
+    { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm   },
     /* --- Infinity Fabric / FCLK stress -- die 3 haertesten (kombinieren
      * jeweils zwei Stressmechanismen gleichzeitig: Chain+Cross-Thread bei
      * FabChain, bidirektionaler Traffic bei LLCThrash, gezielte MESI-
@@ -4249,6 +4290,13 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
             active_preset = "Preset69 Cfg";
+            continue;
+        case 17: /* nicht im Menue gelistet, persoenliches Preset */
+            *mem_pct   = DEFAULT_MEM_PERCENT;
+            *passes    = 1;
+            *test_secs = 120;
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+            active_preset = "Setting 17";
             continue;
         case 1337: /* nicht im Menue gelistet: Expert Mode ein/aus, zeigt
                     * Offset/Expected/Got wieder an (siehe log_error()) */

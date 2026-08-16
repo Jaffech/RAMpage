@@ -97,13 +97,13 @@ the actual menu which preset is currently selected.
 | #  | Name        | What is being tested |
 |----|-------------|-------------------|
 | 0  | DepChain    | Dependent read chain — errors propagate, a single bit error breaks the entire chain |
-| 1  | PtrChase    | Random pointer-chasing — maximum IMC latency stress, no prefetch possible |
+| 1  | PtrChase    | Random pointer-chasing — scattered, independent reads with high MLP, no prefetch possible |
 | 2  | RefreshStr  | tREFI boundary stress — placed here because, per the user's temperature tracking, the thermal peak occurs right after DepChain/PtrChase, and retention errors are temperature-dependent |
 | 3  | BitReversal | FFT bit-reversal access pattern — stresses address bits and dual-channel interleave |
 | 4  | RMWStorm    | Read-modify-write storm (XOR/ADD/AND/OR) — cache coherency and write-combining |
 | 5  | HammerStorm | Row-Hammer + simultaneous random write — maximum IMC command-queue stress |
 | 6  | CacheEvict  | Organic LLC evictions without clflush — uncontrolled write-back bursts |
-| 7  | WriteStorm  | NT-store write-queue flood — tWR/tWTR under maximum write pressure |
+| 7  | WriteStorm  | NT-store write-queue flood — tWR under maximum write pressure |
 | 8  | FabChain    | Dependent chains through a shared region — Fabric retry stress (FCLK, hardest of the 5 FCLK tests: combines a latency chain with cross-thread contention) |
 | 9  | LLCThrash   | Simultaneous LLC eviction + NT-write flood — bidirectional Fabric stress (FCLK) |
 | 10 | ShareStorm  | False-sharing storm at thread-region boundaries — MESI invalidation across the Fabric (FCLK) |
@@ -185,7 +185,7 @@ confusing than a clear "nothing here").
 | 4  | RMWStorm    | Write-combining buffer error | tWR +6 | - | - | - |
 | 5  | HammerStorm | IMC command-queue overflow | tRRD_S/tRRD_L +2 and tFAW +8 | - | - | - |
 | 6  | CacheEvict  | Write-back timing issue | tWTR_S +2 / tWTR_L +2 | - | - | - |
-| 7  | WriteStorm  | IMC write-queue overflow under sustained write pressure | tWR +6 / tWTR_S +2 / tWTR_L +2 | - | - | - |
+| 7  | WriteStorm  | IMC write-queue overflow under sustained write pressure | tWR +6 | - | - | - |
 | 8  | FabChain    | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
 | 9  | LLCThrash   | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
 | 10 | ShareStorm  | FCLK marginal — retry capacity exceeded | - | Raise VDDCR_SOC | Lower FCLK clock | - |
@@ -242,4 +242,10 @@ confusing than a clear "nothing here").
   process's working set more). Large buffers (multiple GiB) are reserved
   and committed via `VirtualAlloc` — no huge-pages support like on Linux
   (`MADV_HUGEPAGE`), since that would require `SeLockMemoryPrivilege` on
-  Windows. Test depth/behavior is otherwise identical to Linux.
+  Windows. **Row/bank adjacency (Hammer, HammerStorm, BankConfl,
+  RowCross)**: `DRAM_ROW = 4096` assumes that adjacent virtual addresses
+  are also physically adjacent DRAM cells — without huge pages that doesn't
+  hold, any regular 4 KiB page can sit at an arbitrary physical address.
+  These four tests therefore don't reliably hit the same physical row/bank
+  boundaries on Windows as on Linux with transparent huge pages; test
+  depth/behavior is otherwise identical to Linux.

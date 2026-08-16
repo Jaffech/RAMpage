@@ -3,6 +3,35 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.1  -  Six documentation errors corrected (D-06/07/08/09/10/19)
+--------------------------------------------------------------------------------
+  - HammerStorm: comment claimed disturbance/bitflip detection. Aggressor
+    and victim zones sit in the upper 25% and lower 75% of the buffer
+    respectively, physically too far apart for row disturbance. The test
+    is bus/command-queue stress; disturbance is covered by Hammer (test 21).
+  - WriteStorm: comment claimed thread interleaving on shared cache lines
+    and tWTR stress. Each thread works on its own, disjoint chunk; the
+    write and read phases are fully separated per iteration, which
+    stresses tWR, not tWTR. DIAGNOSIS[] entry corrected accordingly
+    (tWTR_S/tWTR_L removed).
+  - CacheEvict: the LLC-size assumption ("each window > LLC") was an
+    unchecked prerequisite, now documented explicitly as such instead of
+    being silently assumed.
+  - PtrChase: the TESTS[] description "max IMC latency" was misleading -
+    idx is computed locally, the loads are independent (high MLP), no
+    data-dependency chain like DepChain. Corrected to "scattered reads,
+    high MLP".
+  - Windows: DRAM_ROW-based row/bank adjacency (Hammer, HammerStorm,
+    BankConfl, RowCross) assumes adjacent virtual addresses are physically
+    adjacent cells - doesn't hold without huge pages. Windows deliberately
+    doesn't use huge pages (SeLockMemoryPrivilege), so these four tests
+    don't reliably hit the same physical row/bank boundaries there as on
+    Linux. Documented in README and code.
+  - Hammer: bandwidth accounting counted hammer pulses at 8 instead of
+    64 bytes (clflush+read fetches a full cacheline), factor 8 too low.
+    Purely cosmetic, only display/CSV affected.
+
+--------------------------------------------------------------------------------
 v0.7.0  -  Four tests structurally corrected (C-13/C-15/C-17/C-05)
 --------------------------------------------------------------------------------
   - BusTurn never reached the memory bus: the 1 MiB chunk (write burst,

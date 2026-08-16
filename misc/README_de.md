@@ -99,13 +99,13 @@ erkennbar, welches Preset gerade gewählt ist.
 | #  | Name        | Was wird getestet |
 |----|-------------|-------------------|
 | 0  | DepChain    | Abhängige Lesekette — Fehler propagieren, ein Bitfehler bricht die gesamte Kette |
-| 1  | PtrChase    | Zufälliges Pointer-Chasing — maximaler IMC-Latenz-Stress, kein Prefetch möglich |
+| 1  | PtrChase    | Zufälliges Pointer-Chasing — gestreute, unabhängige Reads mit hoher MLP, kein Prefetch möglich |
 | 2  | RefreshStr  | tREFI-Grenzbereich-Stress — hier platziert, da laut User-Temperatur-Tracking das thermische Peak direkt nach DepChain/PtrChase liegt und Retention-Fehler temperaturabhängig sind |
 | 3  | BitReversal | FFT-Bit-Reversal-Zugriffsmuster — stresst Adressbits und Dual-Channel-Interleave |
 | 4  | RMWStorm    | Read-Modify-Write Sturm (XOR/ADD/AND/OR) — Cache-Coherency und Write-Combining |
 | 5  | HammerStorm | Row-Hammer + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
 | 6  | CacheEvict  | Organische LLC-Evictions ohne clflush — unkontrollierte Write-Back-Bursts |
-| 7  | WriteStorm  | NT-Store Write-Queue-Flood — tWR/tWTR unter maximalem Schreibdruck |
+| 7  | WriteStorm  | NT-Store Write-Queue-Flood — tWR unter maximalem Schreibdruck |
 | 8  | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK, härtester der 5 FCLK-Tests: kombiniert Latenzkette + Cross-Thread-Konflikt) |
 | 9  | LLCThrash   | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
 | 10 | ShareStorm  | False-Sharing-Storm an Thread-Regionsgrenzen — MESI-Invalidierung über den Fabric (FCLK) |
@@ -187,7 +187,7 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
 | 4  | RMWStorm    | Write-Combining-Buffer-Fehler | tWR +6 | - | - | - |
 | 5  | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +2 und tFAW +8 | - | - | - |
 | 6  | CacheEvict  | Write-Back-Timing-Problem | tWTR_S +2 / tWTR_L +2 | - | - | - |
-| 7  | WriteStorm  | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6 / tWTR_S +2 / tWTR_L +2 | - | - | - |
+| 7  | WriteStorm  | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6 | - | - | - |
 | 8  | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
 | 9  | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
 | 10 | ShareStorm  | FCLK-Marginal — Retry-Kapazität überschritten | - | VDDCR_SOC erhöhen | FCLK-Takt senken | - |
@@ -246,4 +246,11 @@ lassen wäre unübersichtlicher als ein klares "nichts hier").
   Working Set des Prozesses stärker). Große Buffer (mehrere GiB) werden über
   `VirtualAlloc` reserviert und committet — kein Huge-Pages-Support wie unter
   Linux (`MADV_HUGEPAGE`), da das unter Windows `SeLockMemoryPrivilege`
-  voraussetzen würde. Testtiefe/-verhalten ist ansonsten identisch zu Linux.
+  voraussetzen würde. **Row-/Bank-Adjazenz (Hammer, HammerStorm, BankConfl,
+  RowCross)**: `DRAM_ROW = 4096` setzt voraus, dass benachbarte virtuelle
+  Adressen auch physisch benachbarte DRAM-Zellen sind — ohne Huge Pages gilt
+  das nicht, jede normale 4-KiB-Page kann an einer beliebigen physischen
+  Adresse liegen. Diese vier Tests treffen unter Windows dadurch nicht
+  zuverlässig dieselben physischen Row-/Bank-Grenzen wie unter Linux mit
+  Transparent Huge Pages; Testtiefe/-verhalten ist ansonsten identisch zu
+  Linux.

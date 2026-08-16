@@ -3,6 +3,35 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.1  -  Sechs Dokumentationsfehler korrigiert (D-06/07/08/09/10/19)
+--------------------------------------------------------------------------------
+  - HammerStorm: Kommentar behauptete Disturbance-/Bitflip-Erkennung.
+    Aggressor- und Victim-Zone liegen in oberen 25% bzw. unteren 75% des
+    Buffers, physisch zu weit auseinander fuer Row-Disturbance. Test ist
+    Bus-/Command-Queue-Stress, Disturbance deckt Hammer (Test 21) ab.
+  - WriteStorm: Kommentar behauptete Thread-Interleaving auf gemeinsamen
+    Cache-Lines und tWTR-Stress. Jeder Thread arbeitet auf einem eigenen,
+    disjunkten Chunk; Schreib- und Lesephase sind pro Iteration komplett
+    getrennt, das stresst tWR, nicht tWTR. DIAGNOSIS[]-Eintrag entsprechend
+    korrigiert (tWTR_S/tWTR_L entfernt).
+  - CacheEvict: LLC-Groessen-Annahme ("jedes Fenster > LLC") war ungeprueft
+    vorausgesetzt, jetzt explizit als Voraussetzung dokumentiert statt
+    stillschweigend angenommen.
+  - PtrChase: TESTS[]-Beschreibung "max IMC latency" war irrefuehrend - idx
+    wird lokal berechnet, die Loads sind unabhaengig (hohe MLP), keine
+    Datenabhaengigkeitskette wie bei DepChain. Auf "scattered reads, high
+    MLP" korrigiert.
+  - Windows: DRAM_ROW-basierte Row-/Bank-Adjazenz (Hammer, HammerStorm,
+    BankConfl, RowCross) setzt physisch benachbarte Zellen bei benachbarten
+    virtuellen Adressen voraus - gilt ohne Huge Pages nicht. Windows nutzt
+    bewusst keine Huge Pages (SeLockMemoryPrivilege), diese vier Tests
+    treffen dort folglich nicht zuverlaessig dieselben physischen Row-/
+    Bank-Grenzen wie unter Linux. Dokumentiert in README und Code.
+  - Hammer: Bandbreitenzaehlung setzte Hammer-Pulse mit 8 statt 64 Byte an
+    (clflush+Read holt eine volle Cacheline), Faktor 8 zu niedrig. Rein
+    kosmetisch, nur Anzeige/CSV betroffen.
+
+--------------------------------------------------------------------------------
 v0.7.0  -  Vier Tests strukturell nachgebessert (C-13/C-15/C-17/C-05)
 --------------------------------------------------------------------------------
   - BusTurn erreichte den Speicherbus nicht: der 1-MiB-Chunk (Write-Burst,
