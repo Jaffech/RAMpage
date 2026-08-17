@@ -3,6 +3,54 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.3  -  Manuelle tREFI-Eingabe, alle 5 FCLK-Tests ueberarbeitet
+--------------------------------------------------------------------------------
+  - [7] fragt jetzt zusaetzlich zur RAM-Frequenz nach dem tatsaechlich im
+    BIOS programmierten tREFI-Wert (nCK, optional). Sind Frequenz UND tREFI
+    bekannt, sondiert RefreshStr nur noch diesen einen Punkt statt der
+    bisherigen 5-Punkte-Ladder (30000/40000/50000/55000/65535 nCK), die nur
+    existierte, um den unbekannten realen Wert zu hedgen. Fallback bei
+    unbekannter Frequenz (9 Punkte) unveraendert.
+  - ProdCons konnte KEINEN EINZIGEN Fehler melden: der Consumer pruefte nur
+    `seq_got == 0`, was echte Korruption praktisch nie erfuellt (nachgewiesen:
+    selbst mit jedem Slot korrumpiert 0 Fehler/PASS). Fix: selbstvalidierender
+    Payload (Sequenznummer + abgeleitetes Prueffeld), von jedem Consumer
+    unabhaengig vom schreibenden Producer nachrechenbar - erkennt Bitflips
+    mit 1-2^-32. Arena zusaetzlich an L3 gekoppelt statt fix 4 MiB, im
+    Hauptpuffer statt eigener Grossallokation.
+  - ShareStorm haemmerte nachweislich nur den eigenen L1 (179,8 Mrd. Stores,
+    nur 458 Mio. Fills): die Annahme "chunk ist kein Vielfaches von
+    CACHE_LINE" ist bei 8/16/32 Threads ausnahmslos falsch, es gab also nie
+    echtes False Sharing. Fix: gemeinsame Arena mit fester Lane je Thread
+    (Wort pos%8 jeder Line) - echtes False Sharing per Konstruktion, bei
+    weiterhin exklusivem Byte-Besitz und damit unveraendert race-freier
+    Verifikation ohne Barrier.
+  - FabChain: perm[]-Array (128 MiB, ganze Prozesslaufzeit gehalten) durch
+    feistel_permute() ersetzt, Bijektivitaet ueber die vollstaendigen
+    Domaenen nachgewiesen. Zusaetzlich eigener Ketteneinstiegspunkt je
+    Thread statt F(0) fuer alle - vorher liefen alle 16 Threads im
+    Gleichschritt und erzeugten zusammen nur die Miss-Last eines einzigen.
+  - LLCThrash: Reader-Haelfte verifizierte bisher nichts (checksum wurde per
+    `(void)` verworfen, keine Fehlererkennung durch die Haelfte aller
+    Threads). FabricFld: toter erster Schreibdurchlauf entfernt (~ein
+    Drittel der Testzeit fuer nie verifizierte Werte).
+  - Wirkung, gemessen ueber Demand-Cache-Fills aus DRAM/IO (perf,
+    9800X3D/16T) - DRAM-Anteil vorher -> nachher: FabChain 10,8%->71,8%,
+    ProdCons 6,3%->51,7%, FabricFld 81,1%->91,9%, ShareStorm 1 Fill/392
+    Stores -> 1/1,8. LLCThrash blieb bei bereits hohem Anteil (95,1%->91,8%),
+    jetzt zusaetzlich mit Reader-Verifikation.
+  - FCLK-Testreihenfolge angepasst: "3 haertesten in Quick & Dirty" war nach
+    obigem Rework nicht mehr erfuellt (neue Rangfolge LLCThrash > FabricFld
+    > ProdCons > FabChain > ShareStorm statt der alten v0.7.0-Annahme).
+    FabChain<->FabricFld und ShareStorm<->ProdCons in TESTS[] getauscht
+    (LLCThrash bleibt Index 9); FCLK-Indexmenge {8,9,10,12,13} unveraendert.
+    BREAKING CHANGE: Ergebnis-CSVs/Logs von vor v0.7.3 sind mit Index
+    8/10/12/13 nicht mehr vergleichbar.
+  - Verifiziert: alle Aenderungen einzeln per Fehlerinjektion (FAIL
+    bestaetigt, danach restlos entfernt), voller 23-Test-Regressionslauf
+    0 Fehler, Windows-Cross-Build 0 Warnings, Wine-Spotcheck 0 Fehler.
+
+--------------------------------------------------------------------------------
 v0.7.2  -  Deadline-Overshoot behoben (C-11), 20 von 21 betroffenen Tests
 --------------------------------------------------------------------------------
   - Bisher pruefte nur Hammer die Deadline zwischen einzelnen Zeilen/Reihen;
@@ -11,12 +59,9 @@ v0.7.2  -  Deadline-Overshoot behoben (C-11), 20 von 21 betroffenen Tests
     zweistellige Sekunden dauern - besonders bei BitReversal und RMWStorm,
     seit v0.6.0 (korrigierte Flushes) verschaerft auch bei BankConfl und
     RowCross.
-  - Fix: Mid-Loop-Deadline-Check nach dem Muster von test_rowhammer in allen
-    betroffenen Testfunktionen (Random, RowCross, SeqStorm, TwoLane,
-    HammerStorm, CacheEvict, RefreshStr, DepChain, PtrChase, BitReversal,
-    RMWStorm, BankConfl, TLBStress, WriteStorm, BusTurn, RdRdStr, WrWrStr,
-    FabricFld, FabChain, LLCThrash). Check maskiert (alle 65536 Elemente)
-    bei Tests mit reiner Wort-fuer-Wort-Schleife, sonst waere der
+  - Fix: Mid-Loop-Deadline-Check nach dem Muster von test_rowhammer in den
+    20 betroffenen Testfunktionen ergaenzt. Check maskiert (alle 65536
+    Elemente) bei Tests mit reiner Wort-fuer-Wort-Schleife, sonst waere der
     clock_gettime()-Overhead selbst dominant; ungemaskert (jedes Element)
     bei Tests mit bereits substanzieller Arbeit pro Schritt (volle
     DRAM-Row/Page), analog zum Vorbild.

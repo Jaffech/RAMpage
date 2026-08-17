@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.7.2"
+#define RAMPAGE_VERSION "0.7.3"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1131,6 +1131,21 @@ static Error           g_errlog[MAX_ERRORS];
 static unsigned        g_errlog_idx = 0;
 static int             g_passes     = DEFAULT_PASSES;
 static int             g_test_secs  = DEFAULT_TEST_SECS;
+/* v0.7.3: tatsaechliche Worker-Thread-Zahl des Laufs. ShareStorm braucht sie,
+ * um die Threads in Gruppen zu je 8 Lanes aufzuteilen (siehe dort) -- ncpus
+ * allein reicht dafuer nicht, da nthreads davon abweichen kann. */
+static int             g_nthreads   = 0;
+/* v0.7.3: Hauptpuffer + Groesse global. ProdCons und ShareStorm brauchen eine
+ * von ALLEN Threads gemeinsam genutzte Region (nicht den disjunkten
+ * Thread-Chunk ctx->buf). Sie schneiden sie aus dem ohnehin vorhandenen
+ * Hauptpuffer heraus, statt einen eigenen Block zu allokieren -- neben einem
+ * Puffer, der bereits ~90% des freien RAM belegt, ist jede zusaetzliche
+ * Grossallokation genau das Muster, das den Reclaim-Livelock-Freeze bei
+ * DepChain/PtrChase ausgeloest hat (siehe Kommentar bei feistel_permute()).
+ * Die Tests laufen strikt nacheinander, die Region kann also gefahrlos von
+ * beiden genutzt werden. */
+static uint8_t        *g_buf        = NULL;
+static size_t          g_bufsize    = 0;
 static FILE           *g_logfile    = NULL;
 /* v5.6: statischer Dateiname ersetzt durch einen mit Zeitstempel versehenen
  * (siehe main(), Format "errorlog_DDMMYY_HHMM.log") - verhindert, dass ein
@@ -1190,13 +1205,23 @@ static int g_expert_mode = 0;
  * Kuehlung), umgerechnet ueber die tatsaechliche (erkannte oder manuell
  * eingegebene) Speicherfrequenz.
  *
- * Zwei unterschiedliche Saetze, je nachdem ob die Frequenz bekannt ist:
- * - Bekannt (erkannt oder editiert): 5 Punkte 30000/40000/50000/55000/65535 -
- *   feiner aufgeloest, da nur eine einzige, tatsaechlich zutreffende
- *   Frequenz zugrunde liegt.
- * - Unbekannt (Fallback): 3 Punkte 40000/50000/65535 (kein 30000 - im
- *   Fallback lohnt sich der "meist fehlerfrei"-Punkt nicht, da ohnehin schon
- *   drei Geschwindigkeiten gehedged werden) je Geschwindigkeit aus
+ * Drei Faelle, je nachdem was bekannt ist (v0.7.3, tREFI-Eingabe ueber [7]):
+ * - Frequenz UND tatsaechlicher tREFI bekannt (beides erkannt/editiert): nur
+ *   noch 1 Punkt, exakt der eingegebene tREFI-Wert umgerechnet auf die
+ *   eingegebene Frequenz. Die 5-Punkte-Ladder darunter existierte nur, weil
+ *   der tatsaechlich im BIOS programmierte tREFI-Wert unbekannt war und
+ *   deshalb ein Bereich plausibler Werte gehedged werden musste -- ist der
+ *   echte Wert bekannt, ist ausschliesslich dieser eine Punkt relevant, alle
+ *   anderen sind Zeitverschwendung an Werten, die auf der echten Hardware
+ *   nie anliegen.
+ * - Nur Frequenz bekannt, tREFI nicht eingegeben: 5 Punkte
+ *   30000/40000/50000/55000/65535 - wie bisher, deckt den ueblichen
+ *   AM5-DDR5-Bereich ab, wenn der tatsaechliche Wert unbekannt ist.
+ * - Frequenz unbekannt (Fallback, tREFI-Eingabe wird hier ignoriert -- ohne
+ *   Frequenz laesst sich aus einem nCK-Wert ohnehin keine reale Zeit
+ *   berechnen): 3 Punkte 40000/50000/65535 (kein 30000 - im Fallback lohnt
+ *   sich der "meist fehlerfrei"-Punkt nicht, da ohnehin schon drei
+ *   Geschwindigkeiten gehedged werden) je Geschwindigkeit aus
  *   REFRESH_FALLBACK_MTS -> 9 rotierende Sondierungspunkte. */
 static const int REFRESH_TREFI_KNOWN[]   = { 30000, 40000, 50000, 55000, 65535 };
 #define REFRESH_N_TREFI_KNOWN 5
@@ -1216,14 +1241,19 @@ static long g_refresh_intervals_ns[REFRESH_MAX_INTERVALS];
 static int  g_refresh_n_intervals = 0;
 
 /* Befuellt g_refresh_intervals_ns[]/g_refresh_n_intervals einmalig, bevor
- * die Testthreads starten (siehe main()). mts > 0: Frequenz bekannt
- * (erkannt oder manuell editiert) -> 5 Punkte. mts == 0: unbekannt -> 9
- * Punkte (3 Fallback-Speeds x 3 tREFI-Werte). */
-static void compute_refresh_intervals(int mts)
+ * die Testthreads starten (siehe main()). mts > 0 && trefi > 0: Frequenz UND
+ * echter tREFI bekannt -> 1 exakter Punkt. mts > 0 && trefi == 0: nur
+ * Frequenz bekannt -> 5-Punkte-Ladder wie bisher. mts == 0: unbekannt -> 9
+ * Punkte (3 Fallback-Speeds x 3 tREFI-Werte), trefi wird hier ignoriert, da
+ * ohne Frequenz kein nCK-Wert in eine reale Zeit umgerechnet werden kann. */
+static void compute_refresh_intervals(int mts, int trefi)
 {
     g_refresh_n_intervals = 0;
 
-    if (mts > 0) {
+    if (mts > 0 && trefi > 0) {
+        double ns = (double)trefi * 2000.0 / (double)mts;
+        g_refresh_intervals_ns[g_refresh_n_intervals++] = (long)(ns + 0.5);
+    } else if (mts > 0) {
         for (int i = 0; i < REFRESH_N_TREFI_KNOWN; i++) {
             double ns = (double)REFRESH_TREFI_KNOWN[i] * 2000.0 / (double)mts;
             g_refresh_intervals_ns[g_refresh_n_intervals++] = (long)(ns + 0.5);
@@ -3785,30 +3815,17 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* Phase 1: write all cache-lines with known pattern */
-        uint64_t s = seed;
-        for (i = 0; i < n; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto fabricflood_done;
-            }
-            p[i] = xorshift64(&s) ^ key;
-            bytes_iter += sizeof(uint64_t);
-        }
-        flush_buffer(ctx->buf, ctx->size);
-
-        /* Phase 2: fire independent random cache-line reads in tight loop.
-         * Each iteration jumps to a pseudo-random cache-line — no sequential
-         * prefetch possible. All threads do this simultaneously → Fabric flood.
-         * Use xorshift to pick target CL, verify one word per CL hit. */
+        /* Phase 1: adressbasiertes Muster schreiben (O(1)-Verifikation ohne
+         * Zusatzspeicher, siehe Phase 2).
+         *
+         * v0.7.3: Hier stand vorher ein ZUSAETZLICHER kompletter Schreib-
+         * durchlauf mit einem xorshift-Muster, inklusive eigenem
+         * flush_buffer() -- dessen Werte hat nie jemand gelesen, sie wurden
+         * unmittelbar danach vom adressbasierten Muster ueberschrieben. Rund
+         * ein Drittel der Testzeit ging fuer Daten drauf, die niemand
+         * verifiziert; ohne den toten Durchlauf passen entsprechend mehr
+         * Flood-Reads in dasselbe Zeitfenster. */
         uint64_t rng = seed ^ 0xDEADF00D00000000ULL;
-        s = seed;
-
-        /* Pre-generate expected values: replay seed to get value at position i */
-        /* Instead: store index-keyed values so we can verify without replaying */
-        /* Rewrite: p[cl*CL + w] = (cl*CL + w) ^ key  (address-based, O(1) verify) */
         for (i = 0; i < n; i++) {
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
@@ -3848,9 +3865,8 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* 2x Voll-Write (Pattern + Adress-Rewrite) + n_cls Flood-Reads a CL Worte */
+        /* 1x Voll-Write (Adressmuster) + n_cls Flood-Reads a CL Worte */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-        (void)s;
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 fabricflood_done:;
 
@@ -3884,6 +3900,54 @@ typedef struct {
 static ProdConsSlot *g_pc_slots    = NULL;
 static size_t        g_pc_nslots   = 0;
 static volatile int  g_pc_running  = 0;
+static uint64_t      g_pc_key      = 0;
+/* v0.7.3: Schrittweite des Arena-Durchlaufs. Zu g_pc_nslots teilerfremd, damit
+ * ein Durchlauf trotzdem jeden Slot exakt einmal trifft (siehe
+ * test_prodcons()). Ein sequentieller Sweep (Stride 1) wurde vom
+ * Hardware-Prefetcher bedient -- die Lines kamen dann zwar aus dem DRAM, aber
+ * im fuer den Fabric einfachen Stream-Modus statt als echte Demand-Misses. */
+static size_t        g_pc_stride   = 1;
+
+/* v0.7.3 -- SELBSTVALIDIERENDER PAYLOAD, nicht zurueckbauen.
+ *
+ * Vorher pruefte der Consumer ausschliesslich `if (seq_got == 0)`, also ob
+ * der dekodierte Wert exakt 0 ist. Das trifft nur zu, wenn das gelesene Wort
+ * zufaellig genau `key ^ i` ist -- bei echter Korruption praktisch nie. Per
+ * Fehlerinjektion nachgewiesen: eine dauerhaft defekte Zelle, die jeder
+ * Consumer tausendfach pro Sekunde liest, lieferte 0 Fehler/PASS; selbst mit
+ * JEDEM Slot dauerhaft korrumpiert blieb es bei 0 Fehlern/PASS. ProdCons war
+ * damit kein Test, sondern ein reiner Lastgenerator.
+ *
+ * Warum nicht einfach gegen den erwarteten seq-Wert pruefen: mehrere
+ * Producer schreiben dieselben Slots konkurrierend, der Consumer kann den
+ * aktuellen seq-Stand also grundsaetzlich nicht kennen (genau das ist beim
+ * Producer/Consumer-Muster gewollt). Loesung: der Wert traegt seine eigene
+ * Pruefsumme. Low 32 Bit = Sequenznummer, High 32 Bit = daraus und dem
+ * Slot-Index abgeleitetes Prueffeld. Der Consumer dekodiert die
+ * Sequenznummer aus dem gelesenen Wort und rechnet das Prueffeld nach --
+ * das funktioniert unabhaengig davon, welcher Producer wann geschrieben hat.
+ * Ein Bitflip in einer der beiden Haelften bricht die Konsistenz und wird
+ * mit Wahrscheinlichkeit 1 - 2^-32 erkannt.
+ *
+ * Der Key ist bewusst GLOBAL (g_pc_key) statt pro Thread: bei einem
+ * Per-Thread-Key koennte ein Consumer den Wert eines fremden Producers nicht
+ * nachrechnen -- exakt der Grund, warum die alte Pruefung nichts pruefen
+ * konnte. */
+static inline uint64_t pc_check32(uint64_t seq32, uint64_t idx, uint64_t key)
+{
+    /* splitmix64-Finalizer, wie anderswo im Code (starke Avalanche). */
+    uint64_t x = (seq32 << 20) ^ idx ^ key;
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x >> 32;
+}
+
+static inline uint64_t pc_payload(uint64_t seq, uint64_t idx, uint64_t key)
+{
+    uint64_t s32 = seq & 0xFFFFFFFFULL;
+    return (pc_check32(s32, idx, key) << 32) | s32;
+}
 
 typedef struct {
     int      is_producer;
@@ -3908,7 +3972,9 @@ static void *pc_worker(void *arg)
      * einen Slot-Durchlauf + 50ms - unkritisch. */
     PCThreadArg *a = (PCThreadArg *)arg;
     uint64_t err   = 0;
-    uint64_t key   = a->seed ^ 0xCAFEBABE00000000ULL;
+    /* v0.7.3: globaler Key statt eines pro Thread abgeleiteten -- siehe die
+     * Begruendung bei pc_payload(). */
+    uint64_t key   = g_pc_key;
     size_t   ns    = g_pc_nslots;
 
     /* v5.14 (Bugfix): diese Threads werden aus dem Framework-Thread 0 heraus
@@ -3922,47 +3988,64 @@ static void *pc_worker(void *arg)
     if (a->cpu_id >= 0)
         ram_set_thread_affinity(a->cpu_id);
 
+    /* v0.7.3: gestaffelter Startoffset. Vorher liefen alle Consumer synchron
+     * bei Slot 0 los und sweepten die Arena im Gleichschritt -- der erste
+     * Consumer zog die Line in den gemeinsamen L3, die uebrigen sieben trafen
+     * sie dort. Gemessen kamen dadurch 93,7% aller Fills aus L2/L3 und nur
+     * 6,3% aus dem DRAM, obwohl ProdCons als Fabric-Test deklariert ist (auf
+     * einer 1-CCD-CPU ist der L3 der gemeinsame CCX-Cache, Coherency-Verkehr
+     * darin beruehrt den Fabric nie). Mit versetzten Startpunkten arbeiten
+     * die Threads auf verschiedenen Bereichen der Arena. */
+    size_t start = ns ? (size_t)(((uint64_t)a->thread_id * 2654435761ULL) % ns) : 0;
+
     if (a->is_producer) {
         uint64_t seq = 1;
         while (!g_stop && g_pc_running) {
-            for (size_t i = 0; i < ns && !g_stop; i++) {
-                /* Write known value derived from slot index and sequence */
-                g_pc_slots[i].seq = (uint64_t)i ^ key ^ seq;
+            size_t i = start;
+            for (size_t j = 0; j < ns && !g_stop; j++) {
+                /* Write self-validating value (see pc_payload() above) */
+                g_pc_slots[i].seq = pc_payload(seq, (uint64_t)i, key);
+                /* CLFLUSH ist gegenueber vorangehenden Schreibzugriffen auf
+                 * DIESELBE Cache-Line bereits geordnet -- die frueher hier
+                 * stehende _mm_sfence() nach JEDEM Flush war dafuer nicht
+                 * noetig und drosselte den Producer auf eine Fence pro
+                 * 64-Byte-Line (keine Requests in flight). Eine einzige
+                 * Fence am Ende des Durchlaufs genuegt. */
                 _mm_clflush(&g_pc_slots[i]);
-                _mm_sfence();
+                i += g_pc_stride; if (i >= ns) i -= ns;
             }
-            __atomic_fetch_add(&g_bytes_done, (uint64_t)ns * sizeof(uint64_t), __ATOMIC_RELAXED);
+            _mm_sfence();
+            /* Ein Slot ist eine volle Cache-Line: der Store dirtied 64 Byte,
+             * der CLFLUSH schreibt 64 Byte zurueck. Frueher wurden hier nur
+             * 8 Byte je Slot verbucht -- 8x zu wenig. */
+            __atomic_fetch_add(&g_bytes_done,
+                               (uint64_t)ns * sizeof(ProdConsSlot),
+                               __ATOMIC_RELAXED);
             seq++;
         }
     } else {
-        /* Consumer: spin until producer has written at least one full pass,
-         * then verify — value must be non-zero and monotonically increasing. */
-
-        /* Wait for producer to complete first pass (slot 0 non-zero) */
-        while (!g_stop && g_pc_running &&
-               (*(volatile uint64_t *)&g_pc_slots[0].seq == 0))
-            _mm_pause();
-
-        uint64_t last_seq = 0;
+        /* Consumer: jeden Slot gegen sein eigenes Prueffeld verifizieren.
+         * Kein Warten auf den ersten Producer-Durchlauf und kein Ueberspringen
+         * von Nullwerten mehr noetig: test_prodcons() belegt die Arena vor dem
+         * Start mit gueltigen seq=0-Payloads vor. Dadurch ist JEDER gelesene
+         * Wert pruefbar -- eine dauerhaft auf 0 haengende Zelle (frueher per
+         * `continue` stillschweigend uebersprungen) faellt jetzt ebenfalls auf. */
         while (!g_stop && g_pc_running) {
-            for (size_t i = 0; i < ns && !g_stop; i++) {
+            size_t i = start;
+            for (size_t j = 0; j < ns && !g_stop; j++) {
                 uint64_t got = *(volatile uint64_t *)&g_pc_slots[i].seq;
-                if (got == 0) continue; /* slot not yet written — skip */
-
-                uint64_t seq_got = got ^ key ^ (uint64_t)i;
-                /* seq_got must be positive; allow producer to be ahead or behind
-                 * by up to 2 full passes (race is expected, corruption is not) */
-                if (seq_got == 0) {
+                uint64_t s32 = got & 0xFFFFFFFFULL;
+                uint64_t exp = (pc_check32(s32, (uint64_t)i, key) << 32) | s32;
+                if (got != exp) {
                     log_error(a->thread_id, "ProdCons",
-                              (uint64_t)i * sizeof(ProdConsSlot),
-                              last_seq > 0 ? (last_seq ^ key ^ (uint64_t)i) : key,
-                              got);
+                              (uint64_t)i * sizeof(ProdConsSlot), exp, got);
                     err++;
-                } else if (seq_got > last_seq) {
-                    last_seq = seq_got;
                 }
+                i += g_pc_stride; if (i >= ns) i -= ns;
             }
-            __atomic_fetch_add(&g_bytes_done, (uint64_t)ns * sizeof(uint64_t), __ATOMIC_RELAXED);
+            __atomic_fetch_add(&g_bytes_done,
+                               (uint64_t)ns * sizeof(ProdConsSlot),
+                               __ATOMIC_RELAXED);
         }
     }
     a->errors = err;
@@ -3979,12 +4062,54 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
     uint64_t err = 0;
 
-    /* Allocate shared slots: 64K slots = 4 MiB (fits in LLC, stresses Fabric) */
-    size_t nslots = 64 * 1024;
-    ProdConsSlot *slots = ram_aligned_alloc(CACHE_LINE,
-                                        nslots * sizeof(ProdConsSlot));
-    if (!slots) { ctx->errors += err; return err; }
-    memset(slots, 0, nslots * sizeof(ProdConsSlot));
+    /* v0.7.3: Arena an den L3 gekoppelt statt fix 4 MiB. Die alten 64K Slots
+     * (4 MiB) waren auf einer X3D-CPU 1/24 des 96-MiB-L3 -- die komplette
+     * Arena blieb dauerhaft cache-resident, die Consumer trafen fast immer
+     * den L3 statt des DRAM (gemessen: nur 6,3% der Fills aus dem DRAM). Mit
+     * 2x L3 passt sie strukturell nicht mehr hinein. Fallback auf die
+     * bisherigen 4 MiB, falls die L3-Groesse nicht ermittelbar ist.
+     *
+     * Die Arena liegt jetzt IM Hauptpuffer statt in einem eigenen Block
+     * (siehe g_buf): waehrend ProdCons laeuft, kehren alle uebrigen
+     * Framework-Threads sofort zurueck, der Puffer ist also exklusiv
+     * verfuegbar. Spart eine 192-MiB-Zusatzallokation neben einem Puffer,
+     * der bereits ~90% des freien RAM haelt. */
+    size_t l3     = ram_get_l3_cache_bytes();
+    size_t arena  = (l3 > 0) ? (2 * l3) : (4UL * 1024 * 1024);
+    if (!g_buf || g_bufsize < sizeof(ProdConsSlot) * 1024) {
+        ctx->errors += err; return err;
+    }
+    if (arena > g_bufsize) arena = g_bufsize;
+    size_t nslots = arena / sizeof(ProdConsSlot);
+    if (nslots < 1024) nslots = 1024;
+
+    ProdConsSlot *slots = (ProdConsSlot *)g_buf;
+
+    /* Mit gueltigen seq=0-Payloads vorbelegen statt mit Nullen: dadurch ist
+     * jeder Slot ab dem ersten Consumer-Lesezugriff verifizierbar, ohne auf
+     * den ersten Producer-Durchlauf warten oder Nullwerte ueberspringen zu
+     * muessen (siehe pc_worker()). */
+    g_pc_key = ctx->seed ^ 0xCAFEBABE00000000ULL;
+    for (size_t i = 0; i < nslots; i++) {
+        memset(&slots[i], 0, sizeof(ProdConsSlot));
+        slots[i].seq = pc_payload(0, (uint64_t)i, g_pc_key);
+    }
+    flush_buffer((const uint8_t *)slots, nslots * sizeof(ProdConsSlot));
+
+    /* Schrittweite waehlen: die erste Primzahl aus der Liste, die zu nslots
+     * teilerfremd ist. Nur dann trifft ein Durchlauf ueber nslots Schritte
+     * jeden Slot exakt einmal (zyklische Gruppe) -- bei einem gemeinsamen
+     * Teiler bliebe ein Teil der Arena pro Durchlauf unberuehrt. Fallback 1
+     * (sequentiell), falls wider Erwarten keine passt. */
+    {
+        static const size_t cand[] = { 521, 1031, 2053, 4099, 8209 };
+        g_pc_stride = 1;
+        for (size_t c = 0; c < sizeof(cand)/sizeof(cand[0]); c++) {
+            size_t a = cand[c], b = nslots;
+            while (b) { size_t t = a % b; a = b; b = t; } /* gcd */
+            if (a == 1 && cand[c] < nslots) { g_pc_stride = cand[c]; break; }
+        }
+    }
 
     g_pc_slots   = slots;
     g_pc_nslots  = nslots;
@@ -4048,7 +4173,7 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
     __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
 
-    ram_aligned_free(slots);
+    /* kein free(slots) mehr -- die Arena liegt im Hauptpuffer (siehe oben) */
     free(args);
     free(tids);
     free(cpu_order);
@@ -4064,14 +4189,35 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
 /* Globaler, lazily initialisierter Shared-Buffer fuer FabChain (siehe
  * ausfuehrliche Begruendung im Kommentar bei test_fabricchain unten).
- * 128 MiB, unabhaengig von der pro-Thread-Puffergroesse. */
+ * Groesse an den L3 gekoppelt, unabhaengig von der pro-Thread-Puffergroesse.
+ *
+ * v0.7.3 -- zwei Aenderungen, beide nicht zurueckbauen:
+ *
+ * 1. KEIN malloc()tes perm[]-Array mehr. Vorher lag neben dem 128-MiB-Puffer
+ *    ein gleich grosses size_t-Array, das die ganze Prozesslaufzeit gehalten
+ *    UND im Hot Loop gelesen wurde -- exakt das Allokationsmuster, das bei
+ *    DepChain/PtrChase den Reclaim-Livelock-Freeze ausgeloest hat (dort
+ *    pro Thread, hier nur einmalig, deshalb entschaerft, aber unnoetig).
+ *    Der Chain-Aufbau braucht ausschliesslich die VORWAERTS-Permutation
+ *    (buf[F(k)] = F(k+1) ^ key) und der Walk ebenfalls nur F(step+1) -- eine
+ *    Inverse wird nirgends gebraucht. feistel_permute() passt damit 1:1 und
+ *    ersetzt das Array ersatzlos, wie bei DepChain/PtrChase seit v0.5.10.
+ *
+ * 2. Groesse = 4x L3 statt fix 128 MiB. Auf einer X3D-CPU (96 MiB L3) waren
+ *    die alten 128 MiB nur 1,33x L3 -- und weil ALLE Threads dieselbe Kette
+ *    chasen, hielten sie sich das Working Set gegenseitig heiss. Gemessen
+ *    kamen dadurch 89% aller Fills aus L2/L3 und nur 10,8% aus dem DRAM,
+ *    obwohl FabChain als Fabric-Test deklariert ist. Netto-Speicherbedarf
+ *    bleibt trotz groesserem Puffer nahezu gleich, da das perm[]-Array
+ *    (Punkt 1) entfaellt. */
 static uint64_t        *g_fabchain_shared = NULL;
-static size_t           *g_fabchain_perm  = NULL;
 static size_t             g_fabchain_words = 0;
 static uint64_t           g_fabchain_key   = 0;
+static int                g_fabchain_hbits = 0;
 static pthread_mutex_t    g_fabchain_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-#define FABCHAIN_SHARED_WORDS (16UL * 1024 * 1024) /* 128 MiB */
+#define FABCHAIN_FALLBACK_WORDS (16UL * 1024 * 1024) /* 128 MiB, wenn L3 unbekannt */
+#define FABCHAIN_MAX_WORDS      (64UL * 1024 * 1024) /* 512 MiB Obergrenze         */
 
 static int fabchain_ensure_shared(void)
 {
@@ -4079,34 +4225,37 @@ static int fabchain_ensure_shared(void)
 
     pthread_mutex_lock(&g_fabchain_mutex);
     if (!g_fabchain_shared) {
-        size_t    wn   = FABCHAIN_SHARED_WORDS;
-        uint64_t *buf  = ram_aligned_alloc(CACHE_LINE, wn * sizeof(uint64_t));
-        size_t   *perm = malloc(wn * sizeof(size_t));
+        size_t l3 = ram_get_l3_cache_bytes();
+        size_t wn = (l3 > 0) ? (4 * l3 / sizeof(uint64_t))
+                             : FABCHAIN_FALLBACK_WORDS;
+        if (wn > FABCHAIN_MAX_WORDS) wn = FABCHAIN_MAX_WORDS;
 
-        if (buf && perm) {
-            /* Fixer, nicht-thread-spezifischer Seed: die Kette muss fuer
+        uint64_t *buf = ram_aligned_alloc(CACHE_LINE, wn * sizeof(uint64_t));
+
+        if (buf) {
+            /* Fixer, nicht-thread-spezifischer Key: die Kette muss fuer
              * ALLE Threads identisch bekannt sein (siehe Begruendung
              * unten, warum das Pattern nach dem Setup nie mehr
              * geschrieben wird). */
-            uint64_t key = 0xFAB01234FAB05678ULL;
-            uint64_t rng = 0x5EED5EED5EED5EEDULL;
+            uint64_t key   = 0xFAB01234FAB05678ULL;
+            uint64_t pkey  = 0x5EED5EED5EED5EEDULL;
+            int      hbits = feistel_half_bits_for((uint64_t)wn);
 
-            for (size_t i = 0; i < wn; i++) perm[i] = i;
-            for (size_t i = wn - 1; i > 0; i--) {
-                size_t j = (size_t)(xorshift64(&rng) % (i + 1));
-                size_t tmp = perm[i]; perm[i] = perm[j]; perm[j] = tmp;
+            /* buf[F(k)] = F(k+1) ^ key -- F ist bijektiv ueber [0, wn),
+             * die Kette laeuft also durch alle Woerter genau einmal. */
+            uint64_t cur = feistel_permute(0, pkey, hbits, (uint64_t)wn);
+            for (size_t k = 0; k < wn; k++) {
+                uint64_t next = feistel_permute((uint64_t)((k + 1) % wn),
+                                                pkey, hbits, (uint64_t)wn);
+                buf[cur] = next ^ key;
+                cur = next;
             }
-            for (size_t k = 0; k < wn; k++)
-                buf[perm[k]] = (uint64_t)perm[(k + 1) % wn] ^ key;
             flush_buffer((uint8_t *)buf, wn * sizeof(uint64_t));
 
             g_fabchain_key   = key;
-            g_fabchain_perm  = perm;
+            g_fabchain_hbits = hbits;
             g_fabchain_words = wn;
             __atomic_store_n(&g_fabchain_shared, buf, __ATOMIC_RELEASE);
-        } else {
-            free(perm);
-            if (buf) ram_aligned_free(buf);
         }
     }
     pthread_mutex_unlock(&g_fabchain_mutex);
@@ -4161,26 +4310,45 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
     if (!fabchain_ensure_shared()) { ctx->errors += err; return err; }
 
     uint64_t *shared = g_fabchain_shared;
-    size_t   *perm   = g_fabchain_perm;
     size_t    wn     = g_fabchain_words;
     uint64_t  key    = g_fabchain_key;
+    int       hbits  = g_fabchain_hbits;
+    /* v0.7.3: derselbe Permutations-Key wie beim Aufbau in
+     * fabchain_ensure_shared() -- die Kette muss identisch reproduziert
+     * werden, sonst schlaegt die Verifikation flaechendeckend fehl. */
+    const uint64_t pkey = 0x5EED5EED5EED5EEDULL;
+
+    /* v0.7.3: eigener Einstiegspunkt je Thread. Vorher startete JEDER Thread
+     * bei F(0) und lief danach exakt dieselbe Adressfolge -- die Threads
+     * liefen im Gleichschritt, der erste zog jede Line in den Cache und die
+     * uebrigen 15 trafen sie dort. Effektiv erzeugten 16 Threads nur die
+     * Miss-Last eines einzigen. Mit versetztem Start arbeiten sie auf
+     * verschiedenen Abschnitten der Kette. Die Kette selbst bleibt
+     * unveraendert (read-only, identisch fuer alle Threads) -- es aendert
+     * sich nur, wo ein Thread einsteigt, nicht was er verifiziert. */
+    int    nthr  = (g_nthreads > 0) ? g_nthreads : 1;
+    size_t step0 = (size_t)(((uint64_t)ctx->thread_id * (uint64_t)wn)
+                            / (uint64_t)nthr);
 
     do {
-        size_t pos = perm[0];
+        size_t pos = (size_t)feistel_permute((uint64_t)step0, pkey, hbits,
+                                             (uint64_t)wn);
         uint64_t bytes_iter = 0; /* nur fuer den C-11-Deadline-Ausstieg; der
                                    * reguläre Ende-Pfad (auch bei frühem break
                                    * wegen Fehler) verbucht weiterhin die volle
                                    * wn wie zuvor. */
         for (size_t step = 0; step < wn && !g_stop; step++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn ist ein
-             * fixer, 128-MiB-grosser Shared-Chain (siehe fabchain_ensure_shared()),
-             * unabhaengig von ctx->size/RAM%. */
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn haengt an
+             * der L3-Groesse (siehe fabchain_ensure_shared()), nicht an
+             * ctx->size/RAM%. */
             if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto fabricchain_done;
             }
-            size_t   expected = perm[(step + 1) % wn];
+            size_t   expected = (size_t)feistel_permute(
+                                    (uint64_t)((step0 + step + 1) % wn),
+                                    pkey, hbits, (uint64_t)wn);
             uint64_t raw      = *(volatile uint64_t *)(shared + pos);
             size_t   actual   = (size_t)(raw ^ key);
 
@@ -4264,9 +4432,33 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
             }
         } else {
             /* Reader: random reads across entire buffer to thrash LLC.
-             * Use LCG for speed — we want maximum cache-miss rate */
+             * Use LCG for speed — we want maximum cache-miss rate.
+             *
+             * v0.7.3: Die Reader-Haelfte verifizierte bisher UEBERHAUPT
+             * NICHTS -- die gelesenen Werte flossen in eine `checksum`, die
+             * per `(void)checksum` weggeworfen wurde. Die Haelfte aller
+             * Threads trug damit null Fehlererkennung bei, und ihr Chunk
+             * blieb waehrend dieses Tests komplett ungeprueft. Behoben ueber
+             * ein adressabgeleitetes Muster (wie bei FabricFld): der
+             * erwartete Wert ergibt sich in O(1) aus dem Index, also ohne
+             * Zusatzspeicher und ohne das Zugriffsmuster zu aendern. */
             uint64_t rng = seed ^ 0xDEAD000000000000ULL;
-            uint64_t checksum = 0;
+
+            /* Phase 1: adressabgeleitetes Muster schreiben und aus dem Cache
+             * raeumen, damit die Random-Reads danach echte DRAM-Zugriffe
+             * sind und nicht den gerade geschriebenen Cache-Inhalt sehen. */
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto llcthrash_done;
+                }
+                p[i] = (uint64_t)i ^ key;
+                bytes_iter += sizeof(uint64_t);
+            }
+            flush_buffer(ctx->buf, ctx->size);
+
+            /* Phase 2: Random-Reads MIT Verifikation */
             for (i = 0; i < n && !g_stop; i++) {
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -4275,10 +4467,15 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                 }
                 rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
                 size_t idx = (size_t)(rng >> 33) % n;
-                checksum ^= *(volatile uint64_t *)(p + idx);
+                uint64_t exp = (uint64_t)idx ^ key;
+                uint64_t got = *(volatile uint64_t *)(p + idx);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "LLCThrash",
+                              (uint64_t)idx * 8, exp, got);
+                    err++;
+                }
                 bytes_iter += sizeof(uint64_t);
             }
-            (void)checksum; /* prevent optimization */
         }
 
         iter++;
@@ -4305,110 +4502,195 @@ llcthrash_done:;
  * echten RAM-Fehler sind. Nachweislich reproduziert auf einem System das
  * seit >1 Jahr stabil bei FCLK 2167 MHz läuft.
  *
- * Neuer Ansatz: KEINE globale Arena, KEINE Barrier, KEIN Mutex. Jeder
- * Thread arbeitet ausschließlich in seiner eigenen, ihm exklusiv gehörenden
- * Region ctx->buf/ctx->size — exakt wie jeder andere Test hier auch. Diese
- * Regionen sind aber, weil sie disjunkte Ausschnitte DESSELBEN großen mmap
- * sind (siehe main(): ctxs[t].buf = buf + t*chunk), im Adressraum lückenlos
- * aneinandergrenzend. Der Test hämmert deshalb gezielt die ersten und
- * letzten Cache-Lines der eigenen Region ("Boundary-Zone") extrem oft.
+ * Zweiter Anlauf (v0.7.0-Stand, ebenfalls entfernt): jeder Thread haemmerte
+ * Kopf- und Fuss-Zone SEINER EIGENEN Region ctx->buf/ctx->size und setzte
+ * darauf, dass die Grenze zwischen zwei Thread-Regionen mitten in einer
+ * 64-Byte-Line liegt ("weil chunk i.d.R. kein Vielfaches von CACHE_LINE
+ * ist"). Diese Annahme ist bei Zweierpotenz-Threadzahlen NACHWEISLICH IMMER
+ * FALSCH: bufsize wird in main() auf ein Vielfaches von 2 MiB gerundet,
+ * chunk = bufsize/nthreads ist damit bei 8, 16 oder 32 Threads ausnahmslos
+ * ein Vielfaches von 64 Byte (durchgerechnet ueber 20000 moegliche
+ * Puffergroessen: 0 davon unaligned). Auf 9800X3D, 5800X3D, 8700F und
+ * 9950X3D fand also NIE False Sharing statt, nur auf 12-/24-Thread-CPUs.
+ * Messung bestaetigte es: 179,8 Mrd. Stores erzeugten ganze 458 Mio. Fills
+ * (1 Fill je 392 Stores) -- die Storm-Phase lag zu 100% im L1 in M-State,
+ * wurde von niemandem invalidiert und lieferte mit ~260 GB/s schlicht
+ * L1-Schreibbandbreite. Weder MESI-Kaskade noch Fabric-Last.
  *
- * Weil chunk i.d.R. kein Vielfaches von CACHE_LINE ist, liegt die exakte
- * Grenze zwischen zwei Thread-Regionen oft MITTEN in einer 64-Byte-Line ->
- * diese eine Cache-Line wird dann tatsächlich von zwei verschiedenen
- * Threads beschrieben (unterschiedliche Bytes, echtes False Sharing). Ist
- * die Grenze zufällig cache-line-aligned, hämmern beide Nachbarn zumindest
- * unmittelbar benachbarte Lines — durch Adjacent-Line-Prefetch und
- * DRAM-Row/Bank-Nachbarschaft immer noch spürbarer Fabric-Traffic.
+ * AKTUELLER ANSATZ -- Sharing explizit herstellen statt darauf zu hoffen:
+ * gemeinsame Arena im Hauptpuffer (siehe g_buf), in der jeder Thread eine
+ * feste "Lane" besitzt: Thread mit Topologie-Position pos schreibt
+ * ausschliesslich das 8-Byte-Wort Nr. (pos % 8) JEDER Cache-Line seiner
+ * Gruppe. Acht Threads teilen sich damit dieselben Lines und invalidieren
+ * sich bei jedem Store gegenseitig -- echtes False Sharing per Konstruktion,
+ * unabhaengig von Puffergroesse und Threadzahl.
  *
- * Entscheidend: jedes Byte gehört exklusiv genau einem Thread (identisch
- * zu ctx->buf/ctx->size wie überall sonst im Programm) -> keine Data Races,
- * keine Synchronisation nötig, Verifikation ist pro Thread deterministisch
- * und unabhängig von der Terminierung der Nachbar-Threads.
+ * Die Race-Freiheit des 2.17/2.18-Redesigns bleibt dabei vollstaendig
+ * erhalten: jedes einzelne BYTE gehoert weiterhin exakt einem Thread. Kein
+ * Thread liest oder schreibt je ein fremdes Wort, die Verifikation ist pro
+ * Thread deterministisch und braucht weder Barrier noch Mutex -- genau die
+ * Eigenschaft, wegen der die Barrier-Version verworfen wurde.
+ *
+ * Positionsbestimmung ueber ram_build_cpu_order() statt ueber die rohe
+ * CPU-Nummer: nur so liegen die acht Threads einer Gruppe garantiert auf
+ * acht VERSCHIEDENEN physischen Kernen (auf Mehr-CCD-CPUs zusaetzlich ueber
+ * die CCD-Grenze verteilt, wo die Invalidierung dann tatsaechlich den Fabric
+ * kreuzt). Ein Alternieren ueber rohe CPU-Nummern waere wie bei ProdCons auf
+ * genau einer Plattform richtig -- siehe die Begruendung dort.
+ *
+ * Blockweises Haemmern (SHARE_BLOCK_BYTES) statt eines einzigen Sweeps ueber
+ * die ganze Arena: innerhalb eines Blocks entsteht die eigentliche
+ * MESI-Ping-Pong-Kaskade (Block ist klein genug, um im L3 zu bleiben, aber
+ * groesser als der private L2), der Blockwechsel ueber eine Arena > L3
+ * erzwingt zusaetzlich echten DRAM-/Fabric-Verkehr. Beide Mechanismen also
+ * gleichzeitig, wie in der Test-Tabelle fuer die drei haertesten FCLK-Tests
+ * behauptet.
+ *
+ * Der geschriebene Wert haengt bewusst NICHT von der Rundennummer ab: jede
+ * Runde schreibt denselben Wert erneut. Fuer die Invalidierung ist das
+ * gleichwertig (jeder Store braucht die Line exklusiv, unabhaengig davon ob
+ * sich der Inhalt aendert), macht die Verifikation aber unabhaengig davon,
+ * wie viele Runden ein Block vor dem Deadline-Ausstieg geschafft hat.
  * ---------------------------------------------------------------------- */
 
-#define SHARE_BOUNDARY_LINES 8      /* Cache-Lines je Ende, die gehämmert werden */
-#define SHARE_ROUNDS         64     /* Storm-Runden pro Iteration                */
+#define SHARE_LANES          8      /* 8-Byte-Woerter je 64-Byte-Cache-Line      */
+#define SHARE_BLOCK_BYTES    (2UL * 1024 * 1024) /* Hot-Block je Ping-Pong-Phase */
+#define SHARE_ROUNDS         16     /* Storm-Runden je Block                     */
+
+/* Wert, den Thread `lane` in Line `line` schreibt. Reine Funktion von Lane und
+ * Line-Index (siehe Kommentar oben: bewusst rundenunabhaengig). */
+static inline uint64_t share_word(uint64_t seed, size_t line, size_t lane)
+{
+    uint64_t x = seed ^ ((uint64_t)line * 0x9E3779B97F4A7C15ULL) ^ (lane << 3);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    return x;
+}
 
 static uint64_t test_sharingstorm(ThreadCtx *ctx)
 {
-    /* C-11: bewusst OHNE zusaetzlichen Mid-Loop-Deadline-Check. Anders als
-     * bei den uebrigen Tests haengt die Schleifenlaenge hier NICHT von
-     * ctx->size/RAM% ab: boundary_words ist auf SHARE_BOUNDARY_LINES=8
-     * Cache-Lines begrenzt (nur bei sehr kleiner Thread-Region kleiner),
-     * SHARE_ROUNDS=64 ist ebenfalls fix. Ein voller Durchlauf (bis zu
-     * 64 Runden x 64 Woerter x 2) bleibt dadurch strukturell im
-     * Mikrosekundenbereich - das Overshoot-Risiko besteht hier gar nicht. */
     uint64_t err = 0, iter = 0;
 
-    const size_t cl_words     = CACHE_LINE / sizeof(uint64_t);
-    const size_t total_words  = ctx->size / sizeof(uint64_t);
-    uint64_t     *p            = (uint64_t *)ctx->buf;
+    if (!g_buf || g_bufsize < SHARE_BLOCK_BYTES * 2) return 0;
 
-    /* Boundary-Zone an Kopf und Fuß der eigenen Region; bei sehr kleinen
-     * Thread-Regionen (winziges -m bzw. sehr viele Threads) auf die Hälfte
-     * der Region begrenzen, damit sich Kopf- und Fuß-Zone nicht überlappen. */
-    size_t boundary_words = SHARE_BOUNDARY_LINES * cl_words;
-    if (boundary_words == 0) boundary_words = cl_words;
-    if (boundary_words * 2 > total_words)
-        boundary_words = total_words / 2;
-    if (boundary_words == 0) {
-        /* Region kleiner als eine Cache-Line — Test hier sinnlos, überspringen. */
-        return 0;
+    int nthreads = (g_nthreads > 0) ? g_nthreads : 1;
+
+    /* Topologie-Position dieses Threads bestimmen (siehe Kommentar oben:
+     * NICHT ueber die rohe CPU-Nummer). Faellt auf thread_id zurueck, wenn
+     * die Topologie nicht ermittelbar ist.
+     *
+     * Gezaehlt wird der RANG unter den tatsaechlich genutzten CPUs, nicht der
+     * rohe Index in cpu_order[]: cpu_order[] listet ALLE logischen CPUs, bei
+     * nthreads < ncpus laege der Index sonst ausserhalb von [0, nthreads) und
+     * ein Thread landete in einer Gruppe, in der er allein sitzt -- ohne
+     * Sharing-Partner und damit ohne die Wirkung, um die es dem Test geht.
+     * Aufeinanderfolgende Raenge liegen weiterhin auf verschiedenen
+     * physischen Kernen, da cpu_order[] genau danach sortiert ist. */
+    size_t pos = (size_t)ctx->thread_id;
+    {
+        int order[RAM_MAX_CPUS];
+        int norder = ram_build_cpu_order(order, RAM_MAX_CPUS);
+        int rank   = 0;
+        for (int i = 0; i < norder; i++) {
+            if (order[i] == ctx->cpu_id) { pos = (size_t)rank; break; }
+            if (order[i] < nthreads) rank++;
+        }
     }
+    const size_t lane  = pos % SHARE_LANES;
+    const size_t group = pos / SHARE_LANES;
+
+    size_t ngroups = ((size_t)nthreads + SHARE_LANES - 1) / SHARE_LANES;
+    if (ngroups == 0) ngroups = 1;
+
+    /* Arena: 2x L3, damit der Blockwechsel echte DRAM-Fills erzwingt (der
+     * L3 kann nicht beide Gruppen gleichzeitig halten). Auf den Hauptpuffer
+     * begrenzt, gleichmaessig auf die Gruppen aufgeteilt. */
+    size_t l3    = ram_get_l3_cache_bytes();
+    size_t arena = (l3 > 0) ? (2 * l3) : (64UL * 1024 * 1024);
+    if (arena > g_bufsize) arena = g_bufsize;
+
+    size_t group_bytes = (arena / ngroups) & ~(CACHE_LINE - 1);
+    if (group_bytes < SHARE_BLOCK_BYTES) group_bytes = SHARE_BLOCK_BYTES;
+    if (group * group_bytes + group_bytes > g_bufsize) return 0;
+
+    uint8_t     *base        = g_buf + group * group_bytes;
+    const size_t total_lines = group_bytes / CACHE_LINE;
+    const size_t block_lines = SHARE_BLOCK_BYTES / CACHE_LINE;
+    if (total_lines == 0) return 0;
 
     do {
-        uint64_t seed = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL);
+        uint64_t seed       = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL);
+        uint64_t bytes_iter = 0;
+        size_t   lines_done = 0; /* nur vollstaendig gehaemmerte Lines werden
+                                   * verifiziert -- nach einem Deadline-
+                                   * Ausstieg enthaelt der Rest der Arena noch
+                                   * Daten des vorherigen Tests. */
 
-        /* Storm-Phase: Kopf- und Fuß-Zone der eigenen Region wiederholt neu
-         * beschreiben. Diese Zonen grenzen im mmap direkt an die Regionen
-         * der Nachbar-Threads -> parallele Hämmerung durch alle Threads
-         * erzeugt reale Cross-Core-Invalidierungslast auf angrenzenden bzw.
-         * geteilten Cache-Lines, ganz ohne Koordination. */
-        uint64_t last_round = 0;
-        for (uint64_t round = 0; round < SHARE_ROUNDS && !g_stop; round++) {
-            for (size_t w = 0; w < boundary_words; w++) {
-                uint64_t val_head = seed ^ (uint64_t)w ^ (round << 32);
-                uint64_t val_tail = val_head ^ 0xF0F0F0F0F0F0F0F0ULL;
-                *(volatile uint64_t *)(p + w) = val_head;
-                *(volatile uint64_t *)(p + total_words - boundary_words + w) = val_tail;
+        /* Storm-Phase: blockweise haemmern. Innerhalb eines Blocks entsteht
+         * die MESI-Ping-Pong-Kaskade zwischen den acht Lanes, der
+         * Blockwechsel erzwingt DRAM-/Fabric-Verkehr (siehe Kommentar oben). */
+        for (size_t bstart = 0; bstart < total_lines && !g_stop;
+             bstart += block_lines) {
+            size_t bend = bstart + block_lines;
+            if (bend > total_lines) bend = total_lines;
+
+            /* C-11: Mid-Loop-Deadline-Check. Anders als in der alten Version
+             * haengt die Schleifenlaenge jetzt sehr wohl von der Arena- und
+             * damit L3-Groesse ab -- der frueher hier dokumentierte Grund,
+             * auf den Check zu verzichten, gilt nicht mehr. Granularitaet
+             * Block (2 MiB Arbeit je Schritt), analog zu den Tests mit
+             * substanzieller Arbeit pro Schritt. */
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto sharingstorm_done;
+            }
+
+            for (uint64_t round = 0; round < SHARE_ROUNDS && !g_stop; round++) {
+                for (size_t l = bstart; l < bend; l++) {
+                    uint64_t *line = (uint64_t *)(base + l * CACHE_LINE);
+                    *(volatile uint64_t *)(line + lane) =
+                        share_word(seed, l, lane);
+                }
             }
             _mm_mfence();
-            last_round = round;
+            lines_done = bend;
+            /* Je Runde ein 8-Byte-Store je Line; die Invalidierung transportiert
+             * real die volle Line, hier bewusst konservativ nur der Store. */
+            bytes_iter += (uint64_t)(bend - bstart) * SHARE_ROUNDS
+                          * sizeof(uint64_t);
         }
 
-        flush_buffer((uint8_t *)p, boundary_words * sizeof(uint64_t));
-        flush_buffer((uint8_t *)(p + total_words - boundary_words),
-                     boundary_words * sizeof(uint64_t));
+        /* Verifikation: jeder Thread prueft ausschliesslich SEINE Lane --
+         * jedes Byte gehoert genau einem Thread, daher deterministisch und
+         * ohne Synchronisation korrekt (siehe Kommentar oben). Der Flush
+         * erzwingt, dass die Verifikation aus dem DRAM statt aus dem Cache
+         * liest -- ohne ihn pruefte sie nur den Cache-Inhalt zurueck. */
+        flush_buffer(base, lines_done * CACHE_LINE);
 
-        /* Verifikation: nur der letzte geschriebene Wert pro Byte-Bereich
-         * zählt — deterministisch, unabhängig von anderen Threads. */
-        for (size_t w = 0; w < boundary_words && !g_stop; w++) {
-            uint64_t exp_head = seed ^ (uint64_t)w ^ (last_round << 32);
-            uint64_t got_head = *(volatile uint64_t *)(p + w);
-            if (got_head != exp_head) {
+        for (size_t l = 0; l < lines_done && !g_stop; l++) {
+            if ((l & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto sharingstorm_done;
+            }
+            uint64_t *line = (uint64_t *)(base + l * CACHE_LINE);
+            uint64_t  exp  = share_word(seed, l, lane);
+            uint64_t  got  = *(volatile uint64_t *)(line + lane);
+            if (got != exp) {
                 log_error(ctx->thread_id, "ShareStorm",
-                          (uint64_t)(w * 8), exp_head, got_head);
+                          (uint64_t)(group * group_bytes + l * CACHE_LINE
+                                     + lane * sizeof(uint64_t)),
+                          exp, got);
                 err++;
             }
-
-            uint64_t exp_tail = exp_head ^ 0xF0F0F0F0F0F0F0F0ULL;
-            uint64_t got_tail = *(volatile uint64_t *)(p + total_words - boundary_words + w);
-            if (got_tail != exp_tail) {
-                log_error(ctx->thread_id, "ShareStorm",
-                          (uint64_t)((total_words - boundary_words + w) * 8),
-                          exp_tail, got_tail);
-                err++;
-            }
+            bytes_iter += sizeof(uint64_t);
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* SHARE_ROUNDS x (Kopf+Fuss Write) + 1x (Kopf+Fuss Verify-Read) */
-        __atomic_fetch_add(&g_bytes_done,
-                            (uint64_t)(2 * SHARE_ROUNDS + 2) * boundary_words * sizeof(uint64_t),
-                            __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+sharingstorm_done:;
 
     ctx->errors += err;
     return err;
@@ -4437,20 +4719,32 @@ static const struct {
     { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm  },
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict   },
     { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm   },
-    /* --- Infinity Fabric / FCLK stress -- die 3 haertesten (kombinieren
-     * jeweils zwei Stressmechanismen gleichzeitig: Chain+Cross-Thread bei
-     * FabChain, bidirektionaler Traffic bei LLCThrash, gezielte MESI-
-     * Retry-Kapazitaetsueberschreitung bei ShareStorm) zuerst, die 2
-     * schwaecheren reinen Flood-Tests (FabricFld, ProdCons -- je nur ein
-     * Mechanismus ohne Stacking) hinter BusTurn geschoben, damit Quick &
-     * Dirty (Index 0-11) nur noch 3 statt 5 FCLK-Tests enthaelt. --- */
-    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain  },
+    /* --- Infinity Fabric / FCLK stress -- die 3 haertesten stehen vor
+     * BusTurn und liegen damit in Quick & Dirty (Index 0-11), die 2
+     * schwaecheren dahinter, damit Quick & Dirty nur 3 statt 5 FCLK-Tests
+     * enthaelt.
+     * v0.7.3: die urspruengliche Einstufung (FabChain/LLCThrash/ShareStorm
+     * = haertest, FabricFld/ProdCons = schwaecher) war nach dem Rework
+     * aller 5 Tests ueberholt -- ProdCons und FabricFld erzeugen seitdem
+     * DEUTLICH mehr echten Fabric-Traffic als FabChain und ShareStorm
+     * (gemessen per perf ls_dmnd_fills_from_sys, 9800X3D/16T, DRAM-Fills/s
+     * absteigend: LLCThrash 264M > FabricFld 231M > ProdCons 196M >
+     * FabChain 119M > ShareStorm 87M -- ShareStorm erzeugt zwar enorme
+     * Store-Last, aber 98% davon loest der gemeinsame L3 auf, ohne den
+     * Fabric je zu kreuzen). Positionen daher getauscht: FabChain<->
+     * FabricFld, ShareStorm<->ProdCons (LLCThrash bleibt, war schon
+     * vorher der Staerkste). Die Test-INDIZES 8/9/10/12/13 als FCLK-Menge
+     * (is_fclk_test()) bleiben unveraendert -- es aendert sich nur, welcher
+     * Testname an welchem Index haengt. Bricht die Vergleichbarkeit mit
+     * Logs/CSVs von vor v0.7.3 (dort war Index 8 FabChain, jetzt
+     * FabricFld) -- auf ausdruecklichen Wunsch des Users. --- */
+    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood  },
     { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash    },
-    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm },
+    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons     },
     /* --- IMC scheduling / bus timing stress --- */
     { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround},
-    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood  },
-    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons     },
+    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain  },
+    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm },
     { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress   },
     { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress   },
     { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict },
@@ -4640,7 +4934,7 @@ static int parse_menu_choice(const char *line, int *out)
  * Konfiguration, [9] beendet das Programm ohne zu testen. */
 static int run_interactive_menu(int *mem_pct, int *passes,
                                  int *test_secs, int *test_mask,
-                                 int *ram_speed_mts_out)
+                                 int *ram_speed_mts_out, int *ram_trefi_out)
 {
     char cpu_model[256];
     ram_get_cpu_model(cpu_model, sizeof(cpu_model));
@@ -4657,6 +4951,12 @@ static int run_interactive_menu(int *mem_pct, int *passes,
      * irrelevant. */
     int ram_speed_mts      = ram_get_mem_speed_mts();
     int ram_speed_detected = (ram_speed_mts > 0);
+    /* v0.7.3: echter, im BIOS programmierter tREFI-Wert (nCK), optional
+     * ueber [7] eingebbar. 0 = nicht eingegeben -> compute_refresh_
+     * intervals() faellt auf die bisherige 5-Punkte-Ladder zurueck (siehe
+     * dort). Es gibt bewusst keine Erkennung dafuer (SMBIOS liefert keinen
+     * tREFI-Wert) -- nur manuelle Eingabe. */
+    int ram_trefi = 0;
 
     /* Startkonfiguration = "Standard Test"-Preset (Default-Verhalten,
      * identisch zum bisherigen Programmstart ohne Menü). */
@@ -4699,6 +4999,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                    ram_speed_detected ? "detected" : "manual");
         else
             printf(COL_RED "  Memory Frequency not detected, use [7]\n" COL_RESET);
+        if (ram_trefi > 0)
+            printf("  Memory tREFI   : %d nCK (manual)\n", ram_trefi);
         printf("\n");
 
         printf(COL_BOLD "Actual Testsettings\n" COL_RESET
@@ -4722,7 +5024,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf(COL_BOLD "Tools\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
-        printf("  [7] Edit RAM frequency (used by RefreshStr's tREFI probing)\n");
+        printf("  [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)\n");
         printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n\n");
         printf("  [0] Start Test\n");
         printf("  [9] Exit\n\n");
@@ -4810,8 +5112,15 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                    * damit ein falsch erkannter Wert (z.B. bei rohen
                    * Strap-Anpassungen jenseits der SPD-Profile) ebenfalls
                    * ueberschrieben werden kann. Siehe compute_refresh_
-                   * intervals() fuer die Verwendung. */
-            printf("\n" COL_BOLD "Edit RAM Frequency" COL_RESET
+                   * intervals() fuer die Verwendung.
+                   * v0.7.3: zusaetzlich der tatsaechliche, im BIOS
+                   * programmierte tREFI-Wert (nCK) -- optional, keine
+                   * Erkennung dafuer moeglich (SMBIOS liefert keinen
+                   * tREFI-Wert). Ist er zusammen mit der Frequenz bekannt,
+                   * sondiert RefreshStr nur noch diesen einen tatsaechlich
+                   * zutreffenden Punkt statt der 5-Punkte-Ladder -- siehe
+                   * ausfuehrliche Begruendung bei compute_refresh_intervals(). */
+            printf("\n" COL_BOLD "Edit RAM Frequency + tREFI" COL_RESET
                    " (Enter = keep current value)\n\n");
             if (ram_speed_mts > 0)
                 printf("  Memory Speed (MT/s) [%d, %s]: ", ram_speed_mts,
@@ -4827,6 +5136,18 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                     ram_speed_detected = 0; /* ab jetzt manuell, auch wenn
                                                 vorher per SMBIOS erkannt */
                 }
+            }
+            if (ram_trefi > 0)
+                printf("  tREFI (nCK, max. 65535) [%d]: ", ram_trefi);
+            else
+                printf("  tREFI (nCK, max. 65535) [not set -> uses 5-point "
+                       "ladder]: ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            {
+                int v;
+                if (parse_menu_choice(line, &v) && v > 0 && v <= 65535)
+                    ram_trefi = v;
             }
             printf("\nPress Enter to return to menu...");
             fflush(stdout);
@@ -4911,6 +5232,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         }
         case 0:
             *ram_speed_mts_out = ram_speed_mts;
+            *ram_trefi_out     = ram_trefi;
             return 1;
         case 9:
             return 0;
@@ -4933,6 +5255,8 @@ int main(int argc, char **argv)
     int test_secs     = DEFAULT_TEST_SECS;
     int ram_speed_mts = 0; /* 0 = unbekannt, per SMBIOS erkannt oder in
                                run_interactive_menu() manuell editiert */
+    int ram_trefi     = 0; /* 0 = nicht eingegeben, sonst echter tREFI-Wert
+                               (nCK) aus run_interactive_menu() ([7]) */
     int test_mask[NUM_TESTS];
 
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
@@ -4942,15 +5266,17 @@ int main(int argc, char **argv)
      * Terminal-Interaktion (z.B. aus einer Verknuepfung/einem Doppelklick
      * gestartet) landet man hier. */
     if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
-                               &ram_speed_mts)) {
+                               &ram_speed_mts, &ram_trefi)) {
         return 0;
     }
 
     /* v0.6.2: RefreshStr's tREFI-Sondierungspunkte einmalig berechnen, bevor
      * die Testthreads starten -- ram_speed_mts kann 0 sein (weder erkannt
      * noch editiert), compute_refresh_intervals() faellt dann auf den
-     * 3-Speed-Hedge zurueck (siehe dort). */
-    compute_refresh_intervals(ram_speed_mts);
+     * 3-Speed-Hedge zurueck (siehe dort). v0.7.3: ram_trefi zusaetzlich --
+     * ist zusammen mit ram_speed_mts bekannt, wird nur noch der eine
+     * tatsaechlich zutreffende Punkt sondiert statt der 5-Punkte-Ladder. */
+    compute_refresh_intervals(ram_speed_mts, ram_trefi);
 
     g_passes    = passes;
     g_test_secs = test_secs;
@@ -5052,6 +5378,8 @@ int main(int argc, char **argv)
         nthreads = ram_get_ncpus();
         if (nthreads <= 0) nthreads = 1;
     }
+    g_nthreads = nthreads; /* v0.7.3: erst hier, nach der Aufloesung von
+                             * DEFAULT_THREADS -- siehe g_nthreads oben. */
 
     size_t avail   = ram_get_free_bytes();
     if (avail == 0) {
@@ -5090,6 +5418,8 @@ int main(int argc, char **argv)
 
     uint8_t *buf = ram_alloc_buffer(bufsize);
     if (!buf) { perror("alloc"); return 1; }
+    g_buf     = buf;   /* v0.7.3, siehe Kommentar bei g_buf */
+    g_bufsize = bufsize;
 
     size_t    chunk  = bufsize / nthreads;
     ThreadCtx *ctxs  = calloc(nthreads, sizeof(ThreadCtx));

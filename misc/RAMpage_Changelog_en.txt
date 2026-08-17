@@ -3,7 +3,56 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.7.2  -  Deadline overshoot fixed (C-11), 20 of 21 affected tests
+v0.7.3  -  Manual tREFI input, all 5 FCLK tests reworked
+--------------------------------------------------------------------------------
+  - [7] now also asks for the actual BIOS-programmed tREFI value (nCK,
+    optional) in addition to the RAM frequency. With both known, RefreshStr
+    now probes exactly that one real interval instead of the previous
+    5-point ladder (30000/40000/50000/55000/65535 nCK), which only existed
+    to hedge the unknown real value. Fallback for unknown frequency
+    (9 points) unchanged.
+  - ProdCons could not report a SINGLE error: the consumer only checked
+    `seq_got == 0`, which real corruption practically never produces
+    (demonstrated: even with every slot corrupted, still 0 errors/PASS).
+    Fix: self-validating payload (sequence number + derived check field),
+    recomputable by any consumer independently of which producer wrote it -
+    catches bit flips with 1-2^-32. Arena additionally sized against the L3
+    instead of a fixed 4 MiB, carved out of the main buffer instead of its
+    own large allocation.
+  - ShareStorm demonstrably only hammered its own L1 (179.8 billion stores,
+    only 458 million fills): the assumption "chunk isn't a multiple of
+    CACHE_LINE" is invariably false for 8/16/32 threads, so real false
+    sharing never occurred. Fix: shared arena with a fixed lane per thread
+    (word pos%8 of every line) - real false sharing by construction, while
+    byte ownership stays exclusive and verification therefore remains
+    race-free without a barrier.
+  - FabChain: the perm[] array (128 MiB, held for the entire process
+    runtime) replaced by feistel_permute(), bijectivity proven across the
+    complete domains. Additionally a per-thread chain entry point instead
+    of F(0) for everyone - previously all 16 threads walked in lockstep and
+    together produced only the miss load of a single one.
+  - LLCThrash: the reader half verified nothing at all (checksum discarded
+    via `(void)`, zero error detection from half of all threads).
+    FabricFld: dead first write pass removed (~a third of the test time
+    spent on values nobody ever verified).
+  - Effect, measured via demand cache fills sourced from DRAM/IO (perf,
+    9800X3D/16T) - DRAM share before -> after: FabChain 10.8%->71.8%,
+    ProdCons 6.3%->51.7%, FabricFld 81.1%->91.9%, ShareStorm 1 fill/392
+    stores -> 1/1.8. LLCThrash stayed at an already-high share
+    (95.1%->91.8%), now with reader verification added.
+  - Fixed the order of the 5 FCLK tests: "3 hardest sit within Quick &
+    Dirty" no longer held after the rework above (new ranking LLCThrash >
+    FabricFld > ProdCons > FabChain > ShareStorm instead of the old v0.7.0
+    assumption). Swapped FabChain<->FabricFld and ShareStorm<->ProdCons in
+    TESTS[] (LLCThrash stays at index 9); FCLK index set {8,9,10,12,13}
+    unchanged. BREAKING CHANGE: result CSVs/logs from before v0.7.3 are no
+    longer comparable at index 8/10/12/13.
+  - Verified: all changes individually via error injection (FAIL confirmed,
+    then removed completely), full 23-test regression run 0 errors,
+    Windows cross-build 0 warnings, Wine spot check 0 errors.
+
+--------------------------------------------------------------------------------
+v0.7.2  -  Deadline overshoot fixed, 20 of 21 affected tests
 --------------------------------------------------------------------------------
   - Until now only Hammer checked the deadline between individual rows; every
     other test only checked between complete iterations. With a large chunk
@@ -11,14 +60,11 @@ v0.7.2  -  Deadline overshoot fixed (C-11), 20 of 21 affected tests
     seconds - especially for BitReversal and RMWStorm, and since v0.6.0
     (corrected flushes) more severely for BankConfl and RowCross too.
   - Fix: mid-loop deadline check following the test_rowhammer pattern, added
-    to every affected test function (Random, RowCross, SeqStorm, TwoLane,
-    HammerStorm, CacheEvict, RefreshStr, DepChain, PtrChase, BitReversal,
-    RMWStorm, BankConfl, TLBStress, WriteStorm, BusTurn, RdRdStr, WrWrStr,
-    FabricFld, FabChain, LLCThrash). Check is masked (every 65536 elements)
-    for tests with a plain word-by-word loop, otherwise the clock_gettime()
-    overhead itself would dominate; unmasked (every element) for tests that
-    already do substantial work per step (a full DRAM row/page), matching
-    the original pattern.
+    to the 20 affected test functions. Check is masked (every 65536
+    elements) for tests with a plain word-by-word loop, otherwise the
+    clock_gettime() overhead itself would dominate; unmasked (every
+    element) for tests that already do substantial work per step (a full
+    DRAM row/page), matching the original pattern.
   - Mandatory at every newly added exit: credit the bytes_iter accumulated
     so far to g_bytes_done before bailing out - this exact omission was the
     Hammer bandwidth bug in v0.5.15. For DepChain and FabChain this was
@@ -36,7 +82,7 @@ v0.7.2  -  Deadline overshoot fixed (C-11), 20 of 21 affected tests
     bytes on early exit instead of 0).
 
 --------------------------------------------------------------------------------
-v0.7.1  -  Six documentation errors corrected (D-06/07/08/09/10/19)
+v0.7.1  -  Six documentation errors corrected
 --------------------------------------------------------------------------------
   - HammerStorm: comment claimed disturbance/bitflip detection. Aggressor
     and victim zones sit in the upper 25% and lower 75% of the buffer
@@ -65,7 +111,7 @@ v0.7.1  -  Six documentation errors corrected (D-06/07/08/09/10/19)
     Purely cosmetic, only display/CSV affected.
 
 --------------------------------------------------------------------------------
-v0.7.0  -  Four tests structurally corrected (C-13/C-15/C-17/C-05)
+v0.7.0  -  Four tests structurally corrected
 --------------------------------------------------------------------------------
   - BusTurn never reached the memory bus: the 1 MiB chunk (write burst,
     then read burst) fits entirely inside the L3 of any realistic AM5 CPU,
