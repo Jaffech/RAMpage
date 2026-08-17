@@ -3,6 +3,40 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.2  -  Deadline-Overshoot behoben (C-11), 20 von 21 betroffenen Tests
+--------------------------------------------------------------------------------
+  - Bisher pruefte nur Hammer die Deadline zwischen einzelnen Zeilen/Reihen;
+    alle anderen Tests erst zwischen kompletten Iterationen. Bei grossem
+    Chunk (grosses RAM%/wenige Threads) konnte eine einzelne Iteration
+    zweistellige Sekunden dauern - besonders bei BitReversal und RMWStorm,
+    seit v0.6.0 (korrigierte Flushes) verschaerft auch bei BankConfl und
+    RowCross.
+  - Fix: Mid-Loop-Deadline-Check nach dem Muster von test_rowhammer in allen
+    betroffenen Testfunktionen (Random, RowCross, SeqStorm, TwoLane,
+    HammerStorm, CacheEvict, RefreshStr, DepChain, PtrChase, BitReversal,
+    RMWStorm, BankConfl, TLBStress, WriteStorm, BusTurn, RdRdStr, WrWrStr,
+    FabricFld, FabChain, LLCThrash). Check maskiert (alle 65536 Elemente)
+    bei Tests mit reiner Wort-fuer-Wort-Schleife, sonst waere der
+    clock_gettime()-Overhead selbst dominant; ungemaskert (jedes Element)
+    bei Tests mit bereits substanzieller Arbeit pro Schritt (volle
+    DRAM-Row/Page), analog zum Vorbild.
+  - Zwingend bei jedem neu eingefuegten Ausstieg: bis dahin geleistete
+    bytes_iter vor dem Abbruch in g_bytes_done verbuchen - genau dieses
+    Versaeumnis war der Hammer-Bandbreiten-Bug in v0.5.15. Bei DepChain und
+    FabChain bewusst nur fuer den neuen Deadline-Pfad umgesetzt; der
+    bestehende Error-break verbucht unveraendert weiter die volle Formel
+    wie vorher (kein Verhaltenswechsel ausserhalb des neuen Pfads).
+  - ProdCons und SharingStorm bewusst OHNE Aenderung: ihre Schleifenlaengen
+    sind feste kleine Konstanten (64K Slots bzw. 8 Cache-Lines x 64 Runden),
+    nicht von ctx->size/RAM% abhaengig - das Overshoot-Risiko besteht dort
+    strukturell nicht, mit Begruendung im Code dokumentiert.
+  - Verifiziert: voller 23-Test-Regressionslauf (Standard-Sandbox-Parameter)
+    0 Fehler. Zusaetzlich gezielt mit grossem Puffer (60% RAM) und knapper
+    Deadline (1s/Test) reproduziert und per temporaerer Debug-Ausgabe
+    bestaetigt, dass Teilarbeit korrekt verbucht wird (Beispiel BankConfl:
+    746200 Byte bei fruehem Ausstieg statt 0).
+
+--------------------------------------------------------------------------------
 v0.7.1  -  Sechs Dokumentationsfehler korrigiert (D-06/07/08/09/10/19)
 --------------------------------------------------------------------------------
   - HammerStorm: Kommentar behauptete Disturbance-/Bitflip-Erkennung.

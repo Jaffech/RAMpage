@@ -3,6 +3,39 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.2  -  Deadline overshoot fixed (C-11), 20 of 21 affected tests
+--------------------------------------------------------------------------------
+  - Until now only Hammer checked the deadline between individual rows; every
+    other test only checked between complete iterations. With a large chunk
+    (high RAM% / few threads) a single iteration could take double-digit
+    seconds - especially for BitReversal and RMWStorm, and since v0.6.0
+    (corrected flushes) more severely for BankConfl and RowCross too.
+  - Fix: mid-loop deadline check following the test_rowhammer pattern, added
+    to every affected test function (Random, RowCross, SeqStorm, TwoLane,
+    HammerStorm, CacheEvict, RefreshStr, DepChain, PtrChase, BitReversal,
+    RMWStorm, BankConfl, TLBStress, WriteStorm, BusTurn, RdRdStr, WrWrStr,
+    FabricFld, FabChain, LLCThrash). Check is masked (every 65536 elements)
+    for tests with a plain word-by-word loop, otherwise the clock_gettime()
+    overhead itself would dominate; unmasked (every element) for tests that
+    already do substantial work per step (a full DRAM row/page), matching
+    the original pattern.
+  - Mandatory at every newly added exit: credit the bytes_iter accumulated
+    so far to g_bytes_done before bailing out - this exact omission was the
+    Hammer bandwidth bug in v0.5.15. For DepChain and FabChain this was
+    deliberately scoped only to the new deadline path; the pre-existing
+    error break still credits the full formula as before (no behavior
+    change outside the new path).
+  - ProdCons and SharingStorm deliberately left unchanged: their loop
+    lengths are fixed small constants (64K slots resp. 8 cache lines x 64
+    rounds), independent of ctx->size/RAM% - the overshoot risk structurally
+    doesn't apply there, documented as such in the code.
+  - Verified: full 23-test regression run (standard sandbox parameters)
+    0 errors. Also deliberately reproduced with a large buffer (60% RAM)
+    and a tight deadline (1s/test), confirmed via temporary debug output
+    that partial work is credited correctly (example BankConfl: 746200
+    bytes on early exit instead of 0).
+
+--------------------------------------------------------------------------------
 v0.7.1  -  Six documentation errors corrected (D-06/07/08/09/10/19)
 --------------------------------------------------------------------------------
   - HammerStorm: comment claimed disturbance/bitflip detection. Aggressor

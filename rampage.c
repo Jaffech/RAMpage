@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.7.1"
+#define RAMPAGE_VERSION "0.7.2"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1752,20 +1752,43 @@ static uint64_t test_random(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
                                   ^ ((uint64_t)ctx->thread_id << 48);
         uint64_t s = seed;
-        for (size_t i = 0; i < n; i++) p[i] = xorshift64(&s);
+        uint64_t bytes_iter = 0;
+        size_t i;
+        for (i = 0; i < n; i++) {
+            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer).
+             * Maskiert statt jedes Wort, da hier ein Einzelschritt nur ein
+             * 8-Byte-Wort umfasst - ungemaskert wuerde der clock_gettime()-
+             * Aufruf in deadline_passed() den Test dominieren. 0xFFFF =
+             * alle 512 KiB ein Check, weit unterhalb jeder relevanten
+             * Overshoot-Toleranz. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto random_done;
+            }
+            p[i] = xorshift64(&s);
+            bytes_iter += sizeof(uint64_t);
+        }
         flush_buffer(ctx->buf, ctx->size);
         s = seed;
-        for (size_t i = 0; i < n && !g_stop; i++) {
+        for (i = 0; i < n && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto random_done;
+            }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
                 log_error(ctx->thread_id, "Random", i*8, exp, p[i]);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_bytes_done, 2ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+random_done:;
 
     ctx->errors += err;
     return err;
@@ -1883,6 +1906,13 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
          * distance `gap` (1/2/4/8, rotierend pro Iteration)
          * → zwingt den IMC zu häufigen Row-Precharge/Activate-Zyklen */
         for (size_t r = 0; r + gap < rows && !g_stop; r += 2) {
+            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer) -
+             * pro Row bereits substanzielle Arbeit (voller Row-Write +
+             * Precharge-Probe), daher ungemaskert wie beim Vorbild. */
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto rowcross_done;
+            }
             uint64_t *wr = p + r       * words_per_row;
             uint64_t *rd = p + (r+gap) * words_per_row;
             uint64_t  pat = seed ^ ((uint64_t)r * 0x1234567890ABCDEFULL);
@@ -1908,6 +1938,10 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
 
         /* Phase 2: Verify what was written */
         for (size_t r = 0; r + gap < rows && !g_stop; r += 2) {
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto rowcross_done;
+            }
             uint64_t *wr  = p + r * words_per_row;
             uint64_t  pat = seed ^ ((uint64_t)r * 0x1234567890ABCDEFULL);
             for (size_t i = 0; i < words_per_row && !g_stop; i++) {
@@ -1926,6 +1960,7 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+rowcross_done:;
 
     ctx->errors += err;
     return err;
@@ -1945,11 +1980,21 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
     do {
         uint64_t seed = ctx->seed ^ (iter * 0x0F1E2D3C4B5A6978ULL);
         uint64_t s    = seed;
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Non-temporal sequential write — bypasses cache entirely */
-        for (size_t i = 0; i < n; i++) {
+        for (i = 0; i < n; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) wie bei
+             * test_random - Einzelschritt ist nur ein 8-Byte-Wort. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto seqstorm_done;
+            }
             uint64_t val = xorshift64(&s);
             _mm_stream_si64((long long*)(p + i), (long long)val);
+            bytes_iter += sizeof(uint64_t);
         }
         _mm_sfence();
 
@@ -1964,39 +2009,57 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
         _mm_mfence();
 
         s = seed;
-        for (size_t i = 0; i < n && !g_stop; i++) {
+        for (i = 0; i < n && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto seqstorm_done;
+            }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
                 log_error(ctx->thread_id, "SeqStorm", i*8, exp, p[i]);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
 
         /* Inverted NT pass */
         if (!g_stop) {
             s = seed;
-            for (size_t i = 0; i < n; i++) {
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto seqstorm_done;
+                }
                 uint64_t val = ~xorshift64(&s);
                 _mm_stream_si64((long long*)(p + i), (long long)val);
+                bytes_iter += sizeof(uint64_t);
             }
             _mm_sfence();
             _mm_mfence();
 
             s = seed;
-            for (size_t i = 0; i < n && !g_stop; i++) {
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto seqstorm_done;
+                }
                 uint64_t exp = ~xorshift64(&s);
                 if (p[i] != exp) {
                     log_error(ctx->thread_id, "SeqStormInv", i*8, exp, p[i]);
                     err++;
                 }
+                bytes_iter += sizeof(uint64_t);
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Normale + invertierte Passe: je 1x NT-Write + 1x Verify-Read = 4x ctx->size */
-        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+seqstorm_done:;
 
     ctx->errors += err;
     return err;
@@ -2019,18 +2082,33 @@ static uint64_t test_twolane(ThreadCtx *ctx)
     do {
         uint64_t seed_lo = ctx->seed ^ (iter * 0xAABBCCDD11223344ULL);
         uint64_t seed_hi = ~seed_lo ^ (iter * 0x5566778899AABBCCULL);
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Write both halves with complementary patterns */
         uint64_t sl = seed_lo, sh = seed_hi;
-        for (size_t i = 0; i < n; i++) {
+        for (i = 0; i < n; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - ein
+             * Einzelschritt verarbeitet nur je ein 8-Byte-Wort pro Haelfte. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto twolane_done;
+            }
             lo[i] = xorshift64(&sl);
             hi[i] = xorshift64(&sh);
+            bytes_iter += 2 * sizeof(uint64_t);
         }
         flush_buffer(ctx->buf, ctx->size);
 
         /* Verify both halves simultaneously (interleaved read) */
         sl = seed_lo; sh = seed_hi;
-        for (size_t i = 0; i < n && !g_stop; i++) {
+        for (i = 0; i < n && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto twolane_done;
+            }
             uint64_t exp_lo = xorshift64(&sl);
             uint64_t exp_hi = xorshift64(&sh);
             if (lo[i] != exp_lo) {
@@ -2043,19 +2121,31 @@ static uint64_t test_twolane(ThreadCtx *ctx)
                           (uint64_t)(half + i*8), exp_hi, hi[i]);
                 err++;
             }
+            bytes_iter += 2 * sizeof(uint64_t);
         }
 
         /* Swap patterns: lo gets hi's pattern and vice versa */
         if (!g_stop) {
             sl = seed_hi; sh = seed_lo;
-            for (size_t i = 0; i < n; i++) {
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto twolane_done;
+                }
                 lo[i] = xorshift64(&sl);
                 hi[i] = xorshift64(&sh);
+                bytes_iter += 2 * sizeof(uint64_t);
             }
             flush_buffer(ctx->buf, ctx->size);
 
             sl = seed_hi; sh = seed_lo;
-            for (size_t i = 0; i < n && !g_stop; i++) {
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto twolane_done;
+                }
                 uint64_t exp_lo = xorshift64(&sl);
                 uint64_t exp_hi = xorshift64(&sh);
                 if (lo[i] != exp_lo) {
@@ -2068,14 +2158,15 @@ static uint64_t test_twolane(ThreadCtx *ctx)
                               (uint64_t)(half + i*8), exp_hi, hi[i]);
                     err++;
                 }
+                bytes_iter += 2 * sizeof(uint64_t);
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Haupt- + Swap-Pass: je 1x Voll-Write + 1x Voll-Verify = 4x ctx->size */
-        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+twolane_done:;
 
     ctx->errors += err;
     return err;
@@ -2183,30 +2274,51 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0xFACEB00CDEADULL)
                                   ^ ((uint64_t)ctx->thread_id << 40);
         uint64_t s = seed;
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Write victim zone */
-        for (size_t i = 0; i < n_victim; i++)
+        for (i = 0; i < n_victim; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). Label liegt
+             * bewusst VOR dem pthread_join() unten, nicht direkt vor
+             * "ctx->errors += err" - der Aggressor-Subthread muss bei jedem
+             * Ausstieg sauber gestoppt und eingesammelt werden, sonst haengt
+             * er verwaist weiter. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto hammerstorm_done;
+            }
             p[i] = xorshift64(&s);
+            bytes_iter += sizeof(uint64_t);
+        }
         _mm_mfence();
         flush_buffer(ctx->buf, n_victim * sizeof(uint64_t));
 
         /* Verify victim zone — aggressor is hammering concurrently */
         s = seed;
-        for (size_t i = 0; i < n_victim && !g_stop; i++) {
+        for (i = 0; i < n_victim && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto hammerstorm_done;
+            }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
                 log_error(ctx->thread_id, "HammerStorm",
                           (uint64_t)i * 8, exp, p[i]);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         /* Victim-Write + Victim-Verify (Aggressor-Subthread-Pulses laufen
          * asynchron im Hintergrund und werden hier bewusst nicht mitgezaehlt,
          * da sie nicht deterministisch pro Iteration quantifizierbar sind). */
-        __atomic_fetch_add(&g_bytes_done, 2ULL * n_victim * sizeof(uint64_t), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+hammerstorm_done:
 
     hctx.stop = 1;
     pthread_join(agg_tid, NULL);
@@ -2250,16 +2362,33 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
     do {
         uint64_t seed_a = ctx->seed ^ (iter * 0x123456789ABCULL);
         uint64_t seed_b = ~seed_a    ^ (iter * 0xFEDCBA987654ULL);
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Phase 1: Write A with known pattern (no flush — let cache fill) */
         uint64_t s = seed_a;
-        for (size_t i = 0; i < half; i++)
+        for (i = 0; i < half; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto cacheevict_done;
+            }
             winA[i] = xorshift64(&s);
+            bytes_iter += sizeof(uint64_t);
+        }
 
         /* Phase 2: Write B — this forces A's dirty lines to evict to DRAM */
         s = seed_b;
-        for (size_t i = 0; i < half; i++)
+        for (i = 0; i < half; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto cacheevict_done;
+            }
             winB[i] = xorshift64(&s);
+            bytes_iter += sizeof(uint64_t);
+        }
 
         /* Full memory barrier — all write-backs must complete */
         _mm_mfence();
@@ -2267,40 +2396,59 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
         /* Phase 3: Re-read A — must come from DRAM since B evicted it.
          * Any bit-flip that occurred during write-back is detected here. */
         s = seed_a;
-        for (size_t i = 0; i < half && !g_stop; i++) {
+        for (i = 0; i < half && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto cacheevict_done;
+            }
             uint64_t exp = xorshift64(&s);
             if (winA[i] != exp) {
                 log_error(ctx->thread_id, "CacheEvict",
                           (uint64_t)i * 8, exp, winA[i]);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
 
         /* Phase 4: Re-read B while writing A again (cross-eviction) */
         if (!g_stop) {
             uint64_t sa2 = seed_a ^ 0xDEAD000000000000ULL;
             s = sa2;
-            for (size_t i = 0; i < half; i++)
+            for (i = 0; i < half; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto cacheevict_done;
+                }
                 winA[i] = xorshift64(&s);   /* evicts B back to DRAM */
+                bytes_iter += sizeof(uint64_t);
+            }
 
             _mm_mfence();
 
             s = seed_b;
-            for (size_t i = 0; i < half && !g_stop; i++) {
+            for (i = 0; i < half && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto cacheevict_done;
+                }
                 uint64_t exp = xorshift64(&s);
                 if (winB[i] != exp) {
                     log_error(ctx->thread_id, "CacheEvict",
                               (uint64_t)(half + i) * 8, exp, winB[i]);
                     err++;
                 }
+                bytes_iter += sizeof(uint64_t);
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* writeA + writeB + verifyA + writeA(erneut) + verifyB = 5x halbe Groesse */
-        __atomic_fetch_add(&g_bytes_done, 5ULL * half * sizeof(uint64_t), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+cacheevict_done:;
 
     ctx->errors += err;
     return err;
@@ -2345,16 +2493,31 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
 
         uint64_t seed = ctx->seed ^ (iter * 0xC0DE0000CAFE0000ULL);
         uint64_t s;
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Write all-ones */
         memset(wbuf, 0xFF, win_size);
         flush_buffer(wbuf, win_size);
+        bytes_iter += win_size;
 
         /* Wait exactly at a refresh boundary */
         ram_busy_wait_ns(wait_ns);
 
         /* Invert in-place (forces charge pump activity during refresh window) */
-        for (size_t i = 0; i < n; i++) p[i] = ~p[i];
+        for (i = 0; i < n; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - win_size ist
+             * ohnehin auf REFRESH_WINDOW_BYTES (4 MiB) begrenzt, ungemaskert
+             * wuerde der zusaetzliche clock_gettime()-Overhead die fuer
+             * diesen Test wichtige tREFI-Ausrichtung der Busy-Waits verzerren. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto refreshstress_done;
+            }
+            p[i] = ~p[i];
+            bytes_iter += 2 * sizeof(uint64_t); /* Read + Write pro Wort */
+        }
         _mm_mfence();
         /* Ohne Flush liest die Verifikation weiter unten aus dem Cache:
          * REFRESH_WINDOW_BYTES ist 4 MiB pro Thread, das Gesamtarbeitsset
@@ -2367,18 +2530,32 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
 
         /* Verify: should be all-zeros after double inversion... wait, we
          * inverted once so it should be all-zeros now. Verify. */
-        for (size_t i = 0; i < n && !g_stop; i++) {
+        for (i = 0; i < n && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto refreshstress_done;
+            }
             if (p[i] != 0x0000000000000000ULL) {
                 log_error(ctx->thread_id, "RefreshStr",
                           (uint64_t)((uint8_t*)(p + i) - ctx->buf), 0ULL, p[i]);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
 
         /* Second phase: random pattern with tREFI-aligned verify */
         if (!g_stop) {
             s = seed;
-            for (size_t i = 0; i < n; i++) p[i] = xorshift64(&s);
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto refreshstress_done;
+                }
+                p[i] = xorshift64(&s);
+                bytes_iter += sizeof(uint64_t);
+            }
             flush_buffer(wbuf, win_size);
 
             /* Wait across a refresh boundary */
@@ -2386,23 +2563,29 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
             ram_busy_wait_ns(wait_ns);
 
             s = seed;
-            for (size_t i = 0; i < n && !g_stop; i++) {
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto refreshstress_done;
+                }
                 uint64_t exp = xorshift64(&s);
                 if (p[i] != exp) {
                     log_error(ctx->thread_id, "RefreshStr",
                               (uint64_t)((uint8_t*)(p + i) - ctx->buf), exp, p[i]);
                     err++;
                 }
+                bytes_iter += sizeof(uint64_t);
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* memset(1x) + invert(read+write=2x) + verify1(1x) + random-write(1x)
-         * + verify2(1x) = 6x win_size. Test ist bewusst durch den Busy-Wait
-         * ausgebremst - niedrige GB/s hier sind erwartet, kein Bug. */
-        __atomic_fetch_add(&g_bytes_done, 6ULL * win_size, __ATOMIC_RELAXED);
+        /* Test ist bewusst durch den Busy-Wait ausgebremst - niedrige GB/s
+         * hier sind erwartet, kein Bug. */
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+refreshstress_done:;
 
     ctx->errors += err;
     return err;
@@ -2450,6 +2633,10 @@ static uint64_t test_depchain(ThreadCtx *ctx)
                                      ^ ((uint64_t)ctx->thread_id << 32);
         uint64_t key     = seed ^ 0xFEEDBEEF00000000ULL;
         uint64_t permkey = seed ^ 0x5A5A5A5A5A5A5A5AULL;
+        uint64_t bytes_iter = 0; /* nur fuer den C-11-Deadline-Ausstieg unten;
+                                   * der reguläre Ende-der-Iteration-Pfad (auch
+                                   * bei frühem break wegen Fehler) verbucht
+                                   * unveraendert die volle 2*wn wie zuvor. */
 
         /* Slide window each iteration */
         size_t window_start = (n > wn) ? ((iter * (wn / 2)) % (n - wn)) : 0;
@@ -2464,8 +2651,17 @@ static uint64_t test_depchain(ThreadCtx *ctx)
         #define DEPCHAIN_PERM(k) feistel_permute((uint64_t)(k), permkey, half_bits, wn)
 
         /* Write linked list: wp[perm(k)] = perm((k+1)%wn) ^ key */
-        for (size_t k = 0; k < wn; k++)
+        for (size_t k = 0; k < wn; k++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn kann bis
+             * zu 48M Elemente umfassen. */
+            if ((k & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto depchain_done;
+            }
             wp[DEPCHAIN_PERM(k)] = DEPCHAIN_PERM((k + 1) % wn) ^ key;
+            bytes_iter += sizeof(uint64_t);
+        }
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
 
         /* Walk the chain: start at perm(0), each read gives next index.
@@ -2475,6 +2671,11 @@ static uint64_t test_depchain(ThreadCtx *ctx)
          * exakt so datenabhaengig wie zuvor. */
         size_t pos = (size_t)DEPCHAIN_PERM(0);
         for (size_t step = 0; step < wn && !g_stop; step++) {
+            if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto depchain_done;
+            }
             size_t   expected = (size_t)DEPCHAIN_PERM((step + 1) % wn);
             uint64_t raw      = *(volatile uint64_t *)(wp + pos);
             size_t   actual   = (size_t)(raw ^ key);
@@ -2487,15 +2688,19 @@ static uint64_t test_depchain(ThreadCtx *ctx)
                 break;
             }
             pos = actual;
+            bytes_iter += sizeof(uint64_t);
         }
         #undef DEPCHAIN_PERM
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         /* Write-Pass + Pointer-Chase-Read-Pass ueber das (ggf. gefensterte)
-         * wn-Fenster - bei grossen Buffern kleiner als ctx->size, korrekt so. */
+         * wn-Fenster - bei grossen Buffern kleiner als ctx->size, korrekt so.
+         * Bewusst weiterhin die volle Formel statt bytes_iter (siehe Kommentar
+         * oben bei dessen Deklaration) - unveraendert ggue. vor C-11. */
         __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+depchain_done:;
 
     ctx->errors += err;
     return err;
@@ -2522,6 +2727,7 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
                                      ^ ((uint64_t)ctx->thread_id << 40);
         uint64_t key     = seed ^ 0xC0FFEE0000000000ULL;
         uint64_t permkey = seed ^ 0x3C3C3C3C3C3C3C3CULL;
+        uint64_t bytes_iter = 0;
 
         /* Slide window each iteration so full buffer is covered over time */
         size_t window_start = (iter * (wn / 2)) % (n - wn + 1);
@@ -2537,13 +2743,26 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
 
         /* Write: wp[perm(i)] = perm(i) ^ key */
         for (size_t i = 0; i < wn; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn kann bis
+             * zu 48M Elemente umfassen. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto ptrchase_done;
+            }
             uint64_t idx = PTRCHASE_PERM(i);
             wp[idx] = idx ^ key;
+            bytes_iter += sizeof(uint64_t);
         }
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
 
         /* Read back in permuted order — random jumps through the window */
         for (size_t i = 0; i < wn && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto ptrchase_done;
+            }
             size_t   idx = (size_t)PTRCHASE_PERM(i);
             uint64_t exp = (uint64_t)idx ^ key;
             uint64_t got = *(volatile uint64_t *)(wp + idx);
@@ -2552,13 +2771,15 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
                           (uint64_t)(window_start + idx) * 8, exp, got);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
         #undef PTRCHASE_PERM
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+ptrchase_done:;
 
     ctx->errors += err;
     return err;
@@ -2605,6 +2826,8 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
     do {
         uint64_t key = ctx->seed ^ (iter * 0x55AA55AA55AA55AAULL)
                                  ^ ((uint64_t)ctx->thread_id << 32);
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* v0.7.0 (C-05): n_pow2 ist die groesste Zweierpotenz <= n. Liegt n
          * knapp oberhalb einer Potenz, blieb bis zu fast die Haelfte des
@@ -2618,8 +2841,19 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
         uint64_t *q = p + window_start;
 
         /* Phase 1: write sequentially */
-        for (size_t i = 0; i < n_pow2; i++)
+        for (i = 0; i < n_pow2; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - bei grossem
+             * Chunk kann eine einzelne Iteration hier zweistellige Sekunden
+             * dauern, genau das im Plan (Verbesserung.md) genannte
+             * Hauptbeispiel fuer das Overshoot-Risiko. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto bitreversal_done;
+            }
             q[i] = (uint64_t)i ^ key;
+            bytes_iter += sizeof(uint64_t);
+        }
         /* v0.7.0: nur das tatsaechlich beschriebene n_pow2-Fenster flushen -
          * vorher flushte Phase 1 ctx->size (den kompletten Chunk), Phase 3
          * dagegen nur n_pow2*8 Byte, inkonsistent zueinander und mit dem
@@ -2629,7 +2863,12 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
         flush_buffer((uint8_t *)q, n_pow2 * sizeof(uint64_t));
 
         /* Phase 2: read in bit-reversed order */
-        for (size_t i = 0; i < n_pow2 && !g_stop; i++) {
+        for (i = 0; i < n_pow2 && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto bitreversal_done;
+            }
             size_t rev  = bit_reverse(i, bits);
             uint64_t exp = (uint64_t)rev ^ key;
             uint64_t got = *(volatile uint64_t *)(q + rev);
@@ -2638,18 +2877,30 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
                           (uint64_t)(window_start + rev) * 8, exp, got);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
 
         /* Phase 3: write in bit-reversed order, read sequentially */
         if (!g_stop) {
             uint64_t key2 = ~key ^ (iter * 0xAA55AA55AA55AA55ULL);
-            for (size_t i = 0; i < n_pow2; i++) {
+            for (i = 0; i < n_pow2; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto bitreversal_done;
+                }
                 size_t rev = bit_reverse(i, bits);
                 q[rev] = (uint64_t)i ^ key2;
+                bytes_iter += sizeof(uint64_t);
             }
             flush_buffer((uint8_t *)q, n_pow2 * sizeof(uint64_t));
 
-            for (size_t i = 0; i < n_pow2 && !g_stop; i++) {
+            for (i = 0; i < n_pow2 && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto bitreversal_done;
+                }
                 size_t rev  = bit_reverse(i, bits);
                 uint64_t exp = (uint64_t)i ^ key2;
                 uint64_t got = *(volatile uint64_t *)(q + rev);
@@ -2658,14 +2909,15 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
                               (uint64_t)(window_start + rev) * 8, exp, got);
                     err++;
                 }
+                bytes_iter += sizeof(uint64_t);
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* write + read-reversed + write-reversed + read = 4x n_pow2 */
-        __atomic_fetch_add(&g_bytes_done, 4ULL * n_pow2 * sizeof(uint64_t), __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+bitreversal_done:;
 
     ctx->errors += err;
     return err;
@@ -2696,38 +2948,88 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
         uint64_t seed  = ctx->seed ^ (iter * 0xDECAFBAD12345678ULL);
         uint64_t key   = seed ^ ((uint64_t)ctx->thread_id * 0x1111111111111111ULL);
         int      phase = (int)(iter % 4);
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Phase 1: initialise with known values */
         uint64_t s = seed;
-        for (size_t i = 0; i < n; i++) p[i] = xorshift64(&s);
+        for (i = 0; i < n; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - RMWStorm
+             * ist im Plan (Verbesserung.md) explizit als eines der beiden
+             * Hauptbeispiele fuer das Overshoot-Risiko genannt. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto rmwstorm_done;
+            }
+            p[i] = xorshift64(&s);
+            bytes_iter += sizeof(uint64_t);
+        }
         flush_buffer(ctx->buf, ctx->size);
 
         /* Phase 2: apply RMW operation — vary by iteration */
-        size_t rmw_ops = 0;
         switch (phase) {
         case 0: /* XOR storm */
-            for (size_t i = 0; i < n; i++)
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto rmwstorm_done;
+                }
                 __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
-            rmw_ops = n;
+                bytes_iter += 2 * sizeof(uint64_t); /* RMW = Read+Write */
+            }
             break;
         case 1: /* ADD storm */
-            for (size_t i = 0; i < n; i++)
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto rmwstorm_done;
+                }
                 __atomic_fetch_add(p + i, key, __ATOMIC_RELAXED);
-            rmw_ops = n;
+                bytes_iter += 2 * sizeof(uint64_t);
+            }
             break;
         case 2: /* AND storm (clears bits) then OR (restores) */
-            for (size_t i = 0; i < n; i++)
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto rmwstorm_done;
+                }
                 __atomic_fetch_and(p + i, ~key, __ATOMIC_RELAXED);
-            for (size_t i = 0; i < n; i++)
+                bytes_iter += 2 * sizeof(uint64_t);
+            }
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto rmwstorm_done;
+                }
                 __atomic_fetch_or(p + i, key, __ATOMIC_RELAXED);
-            rmw_ops = 2 * n;
+                bytes_iter += 2 * sizeof(uint64_t);
+            }
             break;
         case 3: /* XOR twice = identity, verifiable */
-            for (size_t i = 0; i < n; i++)
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto rmwstorm_done;
+                }
                 __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
-            for (size_t i = 0; i < n; i++)
+                bytes_iter += 2 * sizeof(uint64_t);
+            }
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto rmwstorm_done;
+                }
                 __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
-            rmw_ops = 2 * n;
+                bytes_iter += 2 * sizeof(uint64_t);
+            }
             break;
         }
         _mm_mfence();
@@ -2735,7 +3037,12 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
 
         /* Phase 3: verify — only case 0 and 3 are directly verifiable */
         s = seed;
-        for (size_t i = 0; i < n && !g_stop; i++) {
+        for (i = 0; i < n && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto rmwstorm_done;
+            }
             uint64_t init = xorshift64(&s);
             uint64_t exp;
             switch (phase) {
@@ -2750,15 +3057,15 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
                           (uint64_t)i * 8, exp, p[i]);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         /* Init-Write(n) + RMW-Ops(rmw_ops, je read+write=2x) + Verify-Read(n) */
-        __atomic_fetch_add(&g_bytes_done,
-                            (uint64_t)(n + 2 * rmw_ops + n) * sizeof(uint64_t),
-                            __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+rmwstorm_done:;
 
     ctx->errors += err;
     return err;
@@ -2799,6 +3106,15 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
 
         /* Phase 1: write alternating rows in same bank */
         for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
+            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer) -
+             * pro Schritt bereits 2 volle DRAM-Rows Arbeit, ungemaskert wie
+             * beim Vorbild. BankConfl ist im Plan explizit genannt: durch
+             * die A-16/A-18-Flush-Fixes (v0.6.0) deutlich langsamer als
+             * zuvor. */
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto bankconflict_done;
+            }
             uint64_t *rowA = p + r            * (DRAM_ROW / sizeof(uint64_t));
             uint64_t *rowB = p + (r + stride_rows) * (DRAM_ROW / sizeof(uint64_t));
             size_t    wpr  = DRAM_ROW / sizeof(uint64_t);
@@ -2830,6 +3146,10 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
 
         /* Phase 2: verify */
         for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto bankconflict_done;
+            }
             uint64_t *rowA = p + r * (DRAM_ROW / sizeof(uint64_t));
             uint64_t *rowB = p + (r + stride_rows) * (DRAM_ROW / sizeof(uint64_t));
             size_t    wpr  = DRAM_ROW / sizeof(uint64_t);
@@ -2857,6 +3177,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+bankconflict_done:;
 
     ctx->errors += err;
     return err;
@@ -2891,13 +3212,22 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0x71B5E3C9A2D40F86ULL)
                                   ^ ((uint64_t)ctx->thread_id << 36);
         uint64_t key  = seed ^ 0xABCDEF0000000000ULL;
+        uint64_t bytes_iter = 0;
 
         /* Phase 1: write every page sequentially — content = (index ^ key).
          * Simple sequential write so the data is deterministic and verifiable. */
         for (size_t pg = 0; pg < n_pages && !g_stop; pg++) {
+            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer) -
+             * pro Page bereits eine volle 4-KiB-Row Arbeit, ungemaskert wie
+             * beim Vorbild. */
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto tlbstress_done;
+            }
             uint64_t *page_ptr = p + pg * page_words;
             for (size_t w = 0; w < page_words; w++)
                 page_ptr[w] = (uint64_t)(pg * page_words + w) ^ key;
+            bytes_iter += page_words * sizeof(uint64_t);
         }
         flush_buffer(ctx->buf, ctx->size);
 
@@ -2919,6 +3249,14 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
         uint64_t permkey  = seed ^ 0x7157B0FE7157B0FEULL;
         size_t   word_off = (size_t)((seed >> 16) % page_words);
         for (size_t i = 0; i < n_pages && !g_stop; i++) {
+            /* C-11: hier maskiert (0xFFFF) - anders als Phase 1 wird pro
+             * Page nur EIN Wort verarbeitet, ungemaskert waere der
+             * clock_gettime()-Overhead bei Millionen Pages dominant. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto tlbstress_done;
+            }
             size_t tgt = (size_t)feistel_permute(i, permkey, half_bits, n_pages);
             uint64_t *page_ptr = p + tgt * page_words;
             uint64_t exp = (uint64_t)(tgt * page_words + word_off) ^ key;
@@ -2928,6 +3266,7 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
                           (uint64_t)(tgt * page_words + word_off) * 8, exp, got);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
 
         iter++;
@@ -2935,11 +3274,9 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
         /* Schreibpass (volle Pages) + Lesepass (nur noch 1 Wort/Page statt
          * page_words/Page) - g_bytes_done spiegelt damit das tatsaechlich
          * uebertragene Datenvolumen, nicht mehr die volle Page-Groesse. */
-        __atomic_fetch_add(&g_bytes_done,
-                            (n_pages * page_words * sizeof(uint64_t))
-                          + (n_pages * sizeof(uint64_t)),
-                            __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+tlbstress_done:;
 
     ctx->errors += err;
     (void)n;
@@ -2973,20 +3310,34 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
     do {
         uint64_t seed = ctx->seed ^ (iter * 0xD3ADBEEF0C0FFEEULL ^ 0xD3ADBEEF00FFEEULL);
         uint64_t key  = seed ^ ((uint64_t)ctx->thread_id * 0x1111111111111111ULL);
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Phase 1: NT-store every cache line with unique pattern
          * Non-temporal so all lines hit the write buffer simultaneously */
         uint64_t s = seed;
-        for (size_t i = 0; i < n; i++) {
+        for (i = 0; i < n; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto writestorm_done;
+            }
             uint64_t val = xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS);
             _mm_stream_si64((long long*)(p + i), (long long)val);
+            bytes_iter += sizeof(uint64_t);
         }
         _mm_sfence();
 
         /* Phase 2: immediately read back — IMC must drain write buffer */
         _mm_mfence();
         s = seed;
-        for (size_t i = 0; i < n && !g_stop; i++) {
+        for (i = 0; i < n && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto writestorm_done;
+            }
             uint64_t exp = xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS);
             uint64_t got = *(volatile uint64_t *)(p + i);
             if (got != exp) {
@@ -2994,20 +3345,32 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
                           (uint64_t)i * 8, exp, got);
                 err++;
             }
+            bytes_iter += sizeof(uint64_t);
         }
 
         /* Phase 3: inverted NT-store pass */
         if (!g_stop) {
             s = seed;
-            for (size_t i = 0; i < n; i++) {
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto writestorm_done;
+                }
                 uint64_t val = ~(xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS));
                 _mm_stream_si64((long long*)(p + i), (long long)val);
+                bytes_iter += sizeof(uint64_t);
             }
             _mm_sfence();
             _mm_mfence();
 
             s = seed;
-            for (size_t i = 0; i < n && !g_stop; i++) {
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto writestorm_done;
+                }
                 uint64_t exp = ~(xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS));
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
@@ -3015,13 +3378,15 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
                               (uint64_t)i * 8, exp, got);
                     err++;
                 }
+                bytes_iter += sizeof(uint64_t);
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+writestorm_done:;
 
     ctx->errors += err;
     return err;
@@ -3080,6 +3445,15 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
         bytes_iter += CACHE_LINE;
 
         for (size_t l = 1; l < n_lines && !g_stop; l++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF Lines = 4 MiB
+             * zwischen Checks) - pro Line zwar bereits clflush+mfence-
+             * Overhead, bei sehr grossen Puffern (Millionen Lines) waere
+             * ungemaskert trotzdem spuerbarer clock_gettime()-Overhead. */
+            if ((l & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto busturnaround_done;
+            }
             uint64_t *cur  = p + l       * CL_WORDS;
             uint64_t *prev = p + (l - 1) * CL_WORDS;
 
@@ -3133,6 +3507,7 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+busturnaround_done:;
 
     ctx->errors += err;
     return err;
@@ -3174,16 +3549,26 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
                                   ^ ((uint64_t)ctx->thread_id << 28);
         uint64_t key     = seed ^ 0x1234ABCD5678EF01ULL;
         uint64_t permkey = seed ^ 0x8E1A9C6F8E1A9C6FULL;
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Phase 1: write all 4 regions - Inhalt haengt nur vom jeweiligen
          * Index ab (kein laufender RNG-Zustand mehr wie zuvor), damit
          * Phase 2 in beliebiger Reihenfolge denselben Erwartungswert ohne
          * Replay zurueckrechnen kann. */
-        for (size_t i = 0; i < region; i++) {
+        for (i = 0; i < region; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - 4 Woerter
+             * pro Schritt, bei sehr grossen Regionen trotzdem viele Schritte. */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto rdrdstress_done;
+            }
             r0[i] = (uint64_t)i ^ key;
             r1[i] = (uint64_t)i ^ ~key;
             r2[i] = (uint64_t)i ^ (key << 1);
             r3[i] = (uint64_t)i ^ (key >> 1);
+            bytes_iter += 4 * sizeof(uint64_t);
         }
         flush_buffer(ctx->buf, ctx->size);
 
@@ -3195,7 +3580,12 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
          * Aufteilung in 4 Regionen und das "ein Wort je Region pro
          * Schritt"-Muster bleiben unveraendert, nur der Index springt jetzt
          * unvorhersagbar (Deckung bleibt vollstaendig, da bijektiv). */
-        for (size_t i = 0; i < region && !g_stop; i++) {
+        for (i = 0; i < region && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto rdrdstress_done;
+            }
             size_t idx = (size_t)feistel_permute(i, permkey, half_bits, region);
 
             uint64_t e0 = (uint64_t)idx ^ key;
@@ -3212,13 +3602,14 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
             if (g1 != e1) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
             if (g2 != e2) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
             if (g3 != e3) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
+            bytes_iter += 4 * sizeof(uint64_t);
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* write(4 Regionen) + read(4 Regionen) = 2x ctx->size */
-        __atomic_fetch_add(&g_bytes_done, 2ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+rdrdstress_done:;
 
     ctx->errors += err;
     return err;
@@ -3255,6 +3646,8 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                                   ^ ((uint64_t)ctx->thread_id << 24);
         uint64_t key      = seed ^ 0xFEDCBA9876543210ULL;
         uint64_t permkey1 = seed ^ 0x3D5B1F793D5B1F79ULL;
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Phase 1 (C-17): geschriebene Reihenfolge innerhalb jeder Region
          * per Feistel-Bijektion statt streng sequentiell - Begruendung wie
@@ -3263,12 +3656,19 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
          * vier Woertern eines Schritts, damit der IMC weiterhin alle vier
          * Writes in rascher Folge einplanen muss (unveraendert gegenueber
          * vorher). Inhalt haengt wie zuvor nur vom Index ab. */
-        for (size_t i = 0; i < region && !g_stop; i++) {
+        for (i = 0; i < region && !g_stop; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto wrwrstress_done;
+            }
             size_t idx = (size_t)feistel_permute(i, permkey1, half_bits, region);
             *(volatile uint64_t *)(r0 + idx) = (uint64_t)idx ^ key;
             *(volatile uint64_t *)(r1 + idx) = (uint64_t)idx ^ ~key;
             *(volatile uint64_t *)(r2 + idx) = (uint64_t)idx ^ (key << 1);
             *(volatile uint64_t *)(r3 + idx) = (uint64_t)idx ^ (key >> 1);
+            bytes_iter += 4 * sizeof(uint64_t);
         }
         _mm_sfence();
         flush_buffer(ctx->buf, ctx->size);
@@ -3277,7 +3677,12 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
          * Verify-Reihenfolge nicht zufaellig mit der Schreibreihenfolge
          * zusammenfaellt. */
         uint64_t permkey2 = permkey1 ^ 0x9E9E9E9E9E9E9E9EULL;
-        for (size_t i = 0; i < region && !g_stop; i++) {
+        for (i = 0; i < region && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto wrwrstress_done;
+            }
             size_t idx = (size_t)feistel_permute(i, permkey2, half_bits, region);
             uint64_t e0 = (uint64_t)idx ^ key;
             uint64_t e1 = (uint64_t)idx ^ ~key;
@@ -3293,24 +3698,36 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
             if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
             if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
+            bytes_iter += 4 * sizeof(uint64_t);
         }
 
         /* Phase 3: inverted interleaved write + verify (different bit patterns),
          * je eigene Permutation fuer Schreiben und Verifizieren. */
         if (!g_stop) {
             uint64_t permkey3 = permkey1 ^ 0x5151515151515151ULL;
-            for (size_t i = 0; i < region && !g_stop; i++) {
+            for (i = 0; i < region && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto wrwrstress_done;
+                }
                 size_t idx = (size_t)feistel_permute(i, permkey3, half_bits, region);
                 *(volatile uint64_t *)(r0 + idx) = ~((uint64_t)idx ^ key);
                 *(volatile uint64_t *)(r1 + idx) = ~((uint64_t)idx ^ ~key);
                 *(volatile uint64_t *)(r2 + idx) = ~((uint64_t)idx ^ (key << 1));
                 *(volatile uint64_t *)(r3 + idx) = ~((uint64_t)idx ^ (key >> 1));
+                bytes_iter += 4 * sizeof(uint64_t);
             }
             _mm_sfence();
             flush_buffer(ctx->buf, ctx->size);
 
             uint64_t permkey4 = permkey1 ^ 0xC3C3C3C3C3C3C3C3ULL;
-            for (size_t i = 0; i < region && !g_stop; i++) {
+            for (i = 0; i < region && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto wrwrstress_done;
+                }
                 size_t idx = (size_t)feistel_permute(i, permkey4, half_bits, region);
                 uint64_t e0 = ~((uint64_t)idx ^ key);
                 uint64_t e1 = ~((uint64_t)idx ^ ~key);
@@ -3326,14 +3743,15 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
                 if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
                 if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
+                bytes_iter += 4 * sizeof(uint64_t);
             }
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* write+read normal + write+read invertiert = 4x ctx->size */
-        __atomic_fetch_add(&g_bytes_done, 4ULL * ctx->size, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+wrwrstress_done:;
 
     ctx->errors += err;
     return err;
@@ -3364,11 +3782,21 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0xF4B1C0FACADE0000ULL)
                                   ^ ((uint64_t)ctx->thread_id << 44);
         uint64_t key  = seed ^ 0x0FF1CE0000000000ULL;
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         /* Phase 1: write all cache-lines with known pattern */
         uint64_t s = seed;
-        for (size_t i = 0; i < n; i++)
+        for (i = 0; i < n; i++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto fabricflood_done;
+            }
             p[i] = xorshift64(&s) ^ key;
+            bytes_iter += sizeof(uint64_t);
+        }
         flush_buffer(ctx->buf, ctx->size);
 
         /* Phase 2: fire independent random cache-line reads in tight loop.
@@ -3381,12 +3809,26 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
         /* Pre-generate expected values: replay seed to get value at position i */
         /* Instead: store index-keyed values so we can verify without replaying */
         /* Rewrite: p[cl*CL + w] = (cl*CL + w) ^ key  (address-based, O(1) verify) */
-        for (size_t i = 0; i < n; i++)
+        for (i = 0; i < n; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto fabricflood_done;
+            }
             p[i] = (uint64_t)i ^ key;
+            bytes_iter += sizeof(uint64_t);
+        }
         flush_buffer(ctx->buf, ctx->size);
 
         /* Now flood: random CL reads, verify first word of each CL */
         for (size_t hit = 0; hit < n_cls && !g_stop; hit++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - jeder Hit
+             * liest bereits eine ganze Cacheline (8 Woerter). */
+            if ((hit & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto fabricflood_done;
+            }
             rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
             size_t cl_idx = (size_t)(rng >> 33) % n_cls;
             size_t base   = cl_idx * CL;
@@ -3401,16 +3843,16 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
                     err++;
                 }
             }
+            bytes_iter += CL * sizeof(uint64_t);
         }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         /* 2x Voll-Write (Pattern + Adress-Rewrite) + n_cls Flood-Reads a CL Worte */
-        __atomic_fetch_add(&g_bytes_done,
-                            2ULL * ctx->size + (uint64_t)n_cls * CL * sizeof(uint64_t),
-                            __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
         (void)s;
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+fabricflood_done:;
 
     ctx->errors += err;
     return err;
@@ -3454,6 +3896,16 @@ typedef struct {
 
 static void *pc_worker(void *arg)
 {
+    /* C-11: bewusst OHNE zusaetzlichen Mid-Loop-Deadline-Check innerhalb der
+     * for-Schleifen unten. Anders als bei den uebrigen Tests haengt die
+     * Schleifenlaenge hier NICHT von ctx->size/RAM% ab, sondern ist fix auf
+     * ns = g_pc_nslots = 64K Slots (4 MiB) begrenzt (siehe test_prodcons()).
+     * Ein voller Durchlauf dauert dadurch strukturell nur einige hundert
+     * Mikrosekunden, das Overshoot-Risiko (zweistellige Sekunden bei
+     * BitReversal/RMWStorm mit grossem Chunk) besteht hier gar nicht erst.
+     * Die Deadline wird bereits im Treiber test_prodcons() per 50ms-Poll
+     * durchgesetzt (g_pc_running), das begrenzt den maximalen Overshoot auf
+     * einen Slot-Durchlauf + 50ms - unkritisch. */
     PCThreadArg *a = (PCThreadArg *)arg;
     uint64_t err   = 0;
     uint64_t key   = a->seed ^ 0xCAFEBABE00000000ULL;
@@ -3715,7 +4167,19 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
 
     do {
         size_t pos = perm[0];
+        uint64_t bytes_iter = 0; /* nur fuer den C-11-Deadline-Ausstieg; der
+                                   * reguläre Ende-Pfad (auch bei frühem break
+                                   * wegen Fehler) verbucht weiterhin die volle
+                                   * wn wie zuvor. */
         for (size_t step = 0; step < wn && !g_stop; step++) {
+            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn ist ein
+             * fixer, 128-MiB-grosser Shared-Chain (siehe fabchain_ensure_shared()),
+             * unabhaengig von ctx->size/RAM%. */
+            if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto fabricchain_done;
+            }
             size_t   expected = perm[(step + 1) % wn];
             uint64_t raw      = *(volatile uint64_t *)(shared + pos);
             size_t   actual   = (size_t)(raw ^ key);
@@ -3728,11 +4192,13 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
                 break;
             }
             pos = actual;
+            bytes_iter += sizeof(uint64_t);
         }
 
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, (uint64_t)wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+fabricchain_done:;
 
     ctx->errors += err;
     return err;
@@ -3759,20 +4225,34 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0x11C7000000000000ULL)
                                   ^ ((uint64_t)ctx->thread_id << 36);
         uint64_t key  = seed ^ 0xC0DEDEAD00000000ULL;
+        uint64_t bytes_iter = 0;
+        size_t i;
 
         if (is_writer) {
             /* Writer: NT-store flood through entire buffer */
             uint64_t s = seed;
-            for (size_t i = 0; i < n; i++) {
+            for (i = 0; i < n; i++) {
+                /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto llcthrash_done;
+                }
                 uint64_t val = xorshift64(&s) ^ key;
                 _mm_stream_si64((long long*)(p + i), (long long)val);
+                bytes_iter += sizeof(uint64_t);
             }
             _mm_sfence();
             _mm_mfence();
 
             /* Verify after flood */
             s = seed;
-            for (size_t i = 0; i < n && !g_stop; i++) {
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto llcthrash_done;
+                }
                 uint64_t exp = xorshift64(&s) ^ key;
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
@@ -3780,16 +4260,23 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                               (uint64_t)i * 8, exp, got);
                     err++;
                 }
+                bytes_iter += sizeof(uint64_t);
             }
         } else {
             /* Reader: random reads across entire buffer to thrash LLC.
              * Use LCG for speed — we want maximum cache-miss rate */
             uint64_t rng = seed ^ 0xDEAD000000000000ULL;
             uint64_t checksum = 0;
-            for (size_t i = 0; i < n && !g_stop; i++) {
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto llcthrash_done;
+                }
                 rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
                 size_t idx = (size_t)(rng >> 33) % n;
                 checksum ^= *(volatile uint64_t *)(p + idx);
+                bytes_iter += sizeof(uint64_t);
             }
             (void)checksum; /* prevent optimization */
         }
@@ -3798,10 +4285,9 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         /* Writer: NT-Write + Verify-Read = 2x ctx->size. Reader: n zufaellige
          * 8-Byte-Reads durch den gesamten Buffer = 1x ctx->size. */
-        __atomic_fetch_add(&g_bytes_done,
-                            is_writer ? (2ULL * ctx->size) : ctx->size,
-                            __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+llcthrash_done:;
 
     ctx->errors += err;
     return err;
@@ -3846,6 +4332,13 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
 
 static uint64_t test_sharingstorm(ThreadCtx *ctx)
 {
+    /* C-11: bewusst OHNE zusaetzlichen Mid-Loop-Deadline-Check. Anders als
+     * bei den uebrigen Tests haengt die Schleifenlaenge hier NICHT von
+     * ctx->size/RAM% ab: boundary_words ist auf SHARE_BOUNDARY_LINES=8
+     * Cache-Lines begrenzt (nur bei sehr kleiner Thread-Region kleiner),
+     * SHARE_ROUNDS=64 ist ebenfalls fix. Ein voller Durchlauf (bis zu
+     * 64 Runden x 64 Woerter x 2) bleibt dadurch strukturell im
+     * Mikrosekundenbereich - das Overshoot-Risiko besteht hier gar nicht. */
     uint64_t err = 0, iter = 0;
 
     const size_t cl_words     = CACHE_LINE / sizeof(uint64_t);
@@ -4296,7 +4789,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = 1;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
-            active_preset = "Setting 17";
+            active_preset = "Preset 17 Setup";
             continue;
         case 1337: /* nicht im Menue gelistet: Expert Mode ein/aus, zeigt
                     * Offset/Expected/Got wieder an (siehe log_error()) */
