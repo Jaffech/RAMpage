@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.7.3"
+#define RAMPAGE_VERSION "0.7.4"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1198,34 +1198,38 @@ static int g_expert_mode = 0;
  * die an keine reale nCK-Zeitachse gekoppelt waren -- der obere Wert lag
  * damit ausserhalb dessen, was das tREFI-Register auf AM5 (max. 65535)
  * ueberhaupt abbilden kann, der untere unterschritt die tatsaechliche
- * Gefahrenzone. Ab v0.6.2 werden stattdessen reale nCK-Schwellwerte
- * getestet (Werte nach Ruecksprache mit RAM-OC-Fachwissen: <30000 idR keine
- * Fehler, 45000 erste Fehler bei Waermestau, 50000 meist gefahrlos
- * empfohlen, 65535 = Register-Maximum auf AM5 = Zielwert bei akzeptabler
- * Kuehlung), umgerechnet ueber die tatsaechliche (erkannte oder manuell
+ * Gefahrenzone. Ab v0.6.2 wurden stattdessen reale nCK-Schwellwerte
+ * getestet, umgerechnet ueber die tatsaechliche (erkannte oder manuell
  * eingegebene) Speicherfrequenz.
  *
  * Drei Faelle, je nachdem was bekannt ist (v0.7.3, tREFI-Eingabe ueber [7]):
  * - Frequenz UND tatsaechlicher tREFI bekannt (beides erkannt/editiert): nur
  *   noch 1 Punkt, exakt der eingegebene tREFI-Wert umgerechnet auf die
- *   eingegebene Frequenz. Die 5-Punkte-Ladder darunter existierte nur, weil
- *   der tatsaechlich im BIOS programmierte tREFI-Wert unbekannt war und
- *   deshalb ein Bereich plausibler Werte gehedged werden musste -- ist der
- *   echte Wert bekannt, ist ausschliesslich dieser eine Punkt relevant, alle
+ *   eingegebene Frequenz. Die Ladder darunter existiert nur, weil der
+ *   tatsaechlich im BIOS programmierte tREFI-Wert unbekannt war und deshalb
+ *   ein Bereich plausibler Werte gehedged werden musste -- ist der echte
+ *   Wert bekannt, ist ausschliesslich dieser eine Punkt relevant, alle
  *   anderen sind Zeitverschwendung an Werten, die auf der echten Hardware
  *   nie anliegen.
- * - Nur Frequenz bekannt, tREFI nicht eingegeben: 5 Punkte
- *   30000/40000/50000/55000/65535 - wie bisher, deckt den ueblichen
- *   AM5-DDR5-Bereich ab, wenn der tatsaechliche Wert unbekannt ist.
+ * - Nur Frequenz bekannt, tREFI nicht eingegeben: 3 Punkte.
  * - Frequenz unbekannt (Fallback, tREFI-Eingabe wird hier ignoriert -- ohne
  *   Frequenz laesst sich aus einem nCK-Wert ohnehin keine reale Zeit
- *   berechnen): 3 Punkte 40000/50000/65535 (kein 30000 - im Fallback lohnt
- *   sich der "meist fehlerfrei"-Punkt nicht, da ohnehin schon drei
- *   Geschwindigkeiten gehedged werden) je Geschwindigkeit aus
- *   REFRESH_FALLBACK_MTS -> 9 rotierende Sondierungspunkte. */
-static const int REFRESH_TREFI_KNOWN[]   = { 30000, 40000, 50000, 55000, 65535 };
-#define REFRESH_N_TREFI_KNOWN 5
-static const int REFRESH_TREFI_FALLBACK[] = { 40000, 50000, 65535 };
+ *   berechnen): dieselben 3 tREFI-Punkte je Geschwindigkeit aus
+ *   REFRESH_FALLBACK_MTS -> 9 rotierende Sondierungspunkte.
+ *
+ * Werte fuer beide Ladder (vorher 30000/40000/50000/55000 bzw.
+ * 40000/50000/65535 -- von Hand getunte OC-Community-Zielwerte, die genau
+ * die Nutzer ansprachen, die ihren echten tREFI eh schon kennen und ueber
+ * [7] eintippen wuerden, statt in dieser Ladder zu landen. Wer den Wert
+ * NICHT kennt, ist entweder auf Stock-XMP/EXPO unterwegs (unkritisch, meist
+ * nahe am Register-Max) oder auf einer Mainboard-Auto-OC-Funktion, die den
+ * RAM selbststaendig taktet und dabei eigene tREFI-Werte programmiert --
+ * genau diese Zielgruppe soll die Ladder jetzt treffen. 32768/46707/65535
+ * sind die bei MSI-Auto-OC beobachteten tREFI-Werte, 65535 zugleich das
+ * Register-Maximum auf AM5): */
+static const int REFRESH_TREFI_KNOWN[]   = { 32768, 46707, 65535 };
+#define REFRESH_N_TREFI_KNOWN 3
+static const int REFRESH_TREFI_FALLBACK[] = { 32768, 46707, 65535 };
 #define REFRESH_N_TREFI_FALLBACK 3
 #define REFRESH_MAX_INTERVALS 9
 
