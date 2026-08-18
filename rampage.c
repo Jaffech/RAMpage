@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.0"
+#define RAMPAGE_VERSION "0.8.1"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -70,6 +70,29 @@ typedef struct {
     int n[RAM_MAX_CPUS];               /* Anzahl davon je Kern               */
     int ncores;                        /* Anzahl erkannter physischer Kerne  */
 } RamCoreMap;
+
+/* v0.8.1: L3-Domaenen (= CCX/CCD auf AMD). Wird von CCDCross gebraucht, um
+ * Producer und Consumer garantiert auf VERSCHIEDENE CCDs zu legen, damit
+ * jeder Coherency-Transfer ueber IOD und Fabric laufen MUSS.
+ *
+ * Abgrenzung zu RamCoreMap: die Kern-Topologie sagt nur, welche logischen
+ * Prozessoren sich einen physischen Kern teilen (SMT). Sie sagt nichts
+ * darueber, welche Kerne sich einen L3 teilen -- genau das ist auf AMD aber
+ * die CCD-Grenze. Auf einem 9800X3D (1 CCD) gibt es eine einzige Domaene,
+ * auf einem 9950X3D2 oder 7900X zwei. CCDCross ist auf Ein-Domaenen-CPUs
+ * strukturell nicht durchfuehrbar und meldet sich dort als SKIP ab.
+ *
+ * Die Zuordnung wird wie bei RamCoreMap zur Laufzeit beim OS erfragt und
+ * NICHT aus den CPU-Nummern geraten -- dieselbe Begruendung wie bei
+ * ram_build_cpu_order(): das BIOS ist frei, in beliebiger Reihenfolge zu
+ * nummerieren. */
+#define RAM_MAX_L3 16
+
+typedef struct {
+    int lp[RAM_MAX_L3][RAM_MAX_CPUS];  /* logische Prozessoren je L3-Domaene */
+    int n[RAM_MAX_L3];                 /* Anzahl davon je Domaene            */
+    int ndomains;                      /* Anzahl erkannter L3-Domaenen       */
+} RamL3Map;
 
 #ifdef _WIN32
 
@@ -226,6 +249,67 @@ static int ram_detect_cores(RamCoreMap *m)
 
     free(buf);
     return m->ncores > 0;
+}
+
+/* v0.8.1: Windows-Gegenstueck zur L3-Domaenenerkennung. Dieselbe API wie bei
+ * ram_detect_cores(), nur mit RelationCache statt RelationProcessorCore.
+ *
+ * Gefiltert wird auf Level 3; der Typ wird bewusst NICHT zusaetzlich auf
+ * CacheUnified eingeschraenkt: es gibt Plattformen, die den L3 als
+ * CacheData melden, und ein Level-3-Cache ist auf der Zielhardware ohnehin
+ * nie ein getrennter Instruktions-/Datencache.
+ *
+ * Zugriff ueber e->Cache.GroupMask (das erste Member der Union) statt ueber
+ * das neuere GroupCount/GroupMasks[]-Layout -- nur so uebersetzt es gegen
+ * aeltere mingw-w64-Header, und da wir wie ram_detect_cores() ausschliesslich
+ * Gruppe 0 auswerten, ist das gleichwertig.
+ *
+ * Wie ram_detect_cores(): schlaegt die Abfrage fehl, wird 0 gemeldet und der
+ * Aufrufer behandelt die Topologie als unbekannt (CCDCross ueberspringt
+ * sich dann, statt auf geratenen Nummern zu arbeiten). */
+static int ram_detect_l3_domains(RamL3Map *m)
+{
+    DWORD len = 0;
+    m->ndomains = 0;
+
+    GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
+    if (len == 0) return 0;
+
+    BYTE *buf = (BYTE *)malloc(len);
+    if (!buf) return 0;
+
+    if (!GetLogicalProcessorInformationEx(RelationCache,
+            (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)buf, &len)) {
+        free(buf);
+        return 0;
+    }
+
+    DWORD off = 0;
+    while (off < len && m->ndomains < RAM_MAX_L3) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e =
+            (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
+        if (e->Size == 0) break; /* Schutz gegen Endlosschleife */
+
+        if (e->Relationship == RelationCache
+            && e->Cache.Level == 3
+            && e->Cache.GroupMask.Group == 0) {
+            KAFFINITY mask = e->Cache.GroupMask.Mask;
+            int cnt = 0;
+            for (int b = 0; b < (int)(sizeof(KAFFINITY) * 8)
+                            && cnt < RAM_MAX_CPUS; b++) {
+                if (mask & ((KAFFINITY)1 << b))
+                    m->lp[m->ndomains][cnt++] = b;
+            }
+            if (cnt > 0) {
+                m->n[m->ndomains] = cnt;
+                m->ndomains++;
+            }
+        }
+        off += e->Size;
+    }
+
+    free(buf);
+    return m->ndomains > 0;
 }
 
 static void ram_set_thread_affinity(int cpu_id)
@@ -535,6 +619,77 @@ static int ram_detect_cores(RamCoreMap *m)
     return m->ncores > 0;
 }
 
+/* v0.8.1: Linux-Gegenstueck zur L3-Domaenenerkennung (siehe RamL3Map).
+ *
+ * Quelle ist /sys/devices/system/cpu/cpuN/cache/indexM/, wobei M nicht fest
+ * ist -- die Index-Nummer des L3 unterscheidet sich zwischen CPUs (mit/ohne
+ * L1i-Eintrag, mit/ohne L2-Sharing). Es wird daher ueber die index*-Ordner
+ * iteriert und der mit level==3 genommen.
+ *
+ * Als Domaenen-Schluessel dient die KLEINSTE CPU-Nummer aus shared_cpu_list.
+ * Bewusst nicht die Datei 'id' im selben Ordner: die gibt es erst ab Kernel
+ * 4.20 und sie fehlt in manchen Containern, waehrend shared_cpu_list seit
+ * jeher vorhanden ist. Das Format ist eine Bereichsliste ("0-7" oder
+ * "0-7,16-23"); die fuehrende Zahl ist immer das Minimum und identifiziert
+ * die Domaene damit eindeutig, ohne die ganze Liste parsen zu muessen.
+ *
+ * Nicht lesbar (Container ohne vollstaendiges sysfs) -> 0, der Aufrufer
+ * behandelt die Topologie dann als unbekannt. */
+static int ram_read_l3_key(int cpu)
+{
+    for (int idx = 0; idx < 10; idx++) {
+        char path[160];
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpu, idx);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int level = -1;
+        if (fscanf(f, "%d", &level) != 1) level = -1;
+        fclose(f);
+        if (level != 3) continue;
+
+        snprintf(path, sizeof(path),
+                 "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list",
+                 cpu, idx);
+        f = fopen(path, "r");
+        if (!f) return -1;
+        int first = -1;
+        if (fscanf(f, "%d", &first) != 1) first = -1;
+        fclose(f);
+        return first;
+    }
+    return -1;
+}
+
+static int ram_detect_l3_domains(RamL3Map *m)
+{
+    int ncpus = ram_get_ncpus();
+    int key[RAM_MAX_L3];
+
+    m->ndomains = 0;
+    if (ncpus <= 0) return 0;
+    if (ncpus > RAM_MAX_CPUS) ncpus = RAM_MAX_CPUS;
+
+    for (int cpu = 0; cpu < ncpus; cpu++) {
+        int k = ram_read_l3_key(cpu);
+        if (k < 0) return 0;   /* sysfs nicht lesbar -> Topologie unbekannt */
+
+        int found = -1;
+        for (int d = 0; d < m->ndomains; d++) {
+            if (key[d] == k) { found = d; break; }
+        }
+        if (found < 0) {
+            if (m->ndomains >= RAM_MAX_L3) break;
+            found      = m->ndomains++;
+            key[found] = k;
+            m->n[found] = 0;
+        }
+        if (m->n[found] < RAM_MAX_CPUS)
+            m->lp[found][m->n[found]++] = cpu;
+    }
+    return m->ndomains > 0;
+}
+
 static void ram_set_thread_affinity(int cpu_id)
 {
     cpu_set_t cs;
@@ -736,6 +891,40 @@ static int ram_build_cpu_order(int *order, int max)
             order[count++] = i;
     }
     return count;
+}
+
+/* -------------------------------------------------------------------------
+ * v0.8.1: sortierte L3-Domaenenkarte fuer CCDCross
+ *
+ * Duenne Huelle um ram_detect_l3_domains(): erkennt die Domaenen und sortiert
+ * sie anschliessend nach ihrem kleinsten logischen Prozessor. Die Sortierung
+ * ist aus demselben Grund noetig wie in ram_build_cpu_order(): die
+ * Reihenfolge, in der das OS die Caches meldet, ist nicht zugesichert und
+ * darf sich zwischen Aufrufen aendern -- ohne Sortierung waere die
+ * Rollenverteilung von CCDCross zwischen zwei Laeufen nicht reproduzierbar.
+ *
+ * Rueckgabe: Anzahl Domaenen, 0 wenn die Topologie nicht ermittelbar war.
+ * ---------------------------------------------------------------------- */
+static int ram_build_l3_map(RamL3Map *m)
+{
+    if (!m) return 0;
+    if (!ram_detect_l3_domains(m) || m->ndomains <= 0) {
+        m->ndomains = 0;
+        return 0;
+    }
+
+    for (int i = 1; i < m->ndomains; i++) {
+        for (int j = i; j > 0 && m->lp[j-1][0] > m->lp[j][0]; j--) {
+            int tmp_lp[RAM_MAX_CPUS];
+            memcpy(tmp_lp,     m->lp[j-1], sizeof(tmp_lp));
+            memcpy(m->lp[j-1], m->lp[j],   sizeof(tmp_lp));
+            memcpy(m->lp[j],   tmp_lp,     sizeof(tmp_lp));
+            int tmp_n = m->n[j-1];
+            m->n[j-1] = m->n[j];
+            m->n[j]   = tmp_n;
+        }
+    }
+    return m->ndomains;
 }
 
 /* -------------------------------------------------------------------------
@@ -1107,6 +1296,14 @@ typedef struct {
     double   total_bytes;     /* Summe gelesener+geschriebener Bytes      */
     uint64_t errors;          /* Summe der Fehler ueber alle Passes       */
     int      ran;             /* wurde dieser Test mindestens 1x ausgefuehrt */
+    /* v0.8.1: Test war ausgewaehlt, ist auf dieser Maschine aber nicht
+     * durchfuehrbar (siehe TestAvailFn). Wird getrennt von 'ran' gefuehrt,
+     * damit die Abschlusstabelle den Unterschied zwischen "nicht ausgewaehlt"
+     * (taucht gar nicht auf) und "ausgewaehlt, aber uebersprungen" zeigen
+     * kann -- sonst waere aus der Tabelle nicht ersichtlich, dass ein Test
+     * stillschweigend nichts geprueft hat. */
+    int      skipped;
+    const char *skip_reason;
 } TestSummary;
 
 /* Global state */
@@ -1313,6 +1510,18 @@ static void ram_busy_wait_ns(long ns)
     while (now_secs() < target) {
         _mm_pause();
     }
+}
+
+/* v0.8.1: verbleibende Zeit bis zur Deadline in Sekunden (negativ, wenn
+ * bereits ueberschritten). SoakRetain koppelt seine Soak-Dauer daran, damit
+ * eine mehrsekuendige Ruhephase nicht laenger dauert als der Test selbst --
+ * bei kleinen Sandbox-Parametern schrumpft sie dadurch automatisch mit. */
+static double deadline_remaining(const struct timespec *dl)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)(dl->tv_sec - now.tv_sec)
+         + (double)(dl->tv_nsec - now.tv_nsec) / 1e9;
 }
 
 static void make_deadline(struct timespec *dl, int seconds)
@@ -1547,6 +1756,14 @@ static const DiagEntry DIAGNOSIS[] = {
     { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
+    /* v0.8.1: CCDCross faellt nur auf Mehr-CCD-CPUs an und zeigt dort den
+     * laengsten Coherency-Pfad (CCD -> IOD -> CCD). Ein Fehler hier bei
+     * gleichzeitig sauberen uebrigen FCLK-Tests deutet auf den IOD-Anteil
+     * statt auf den Fabric-Takt allgemein -- daher zusaetzlich VDDIO_MEM. */
+    { "CCDCross",     "FCLK/IOD marginal - cross-CCD coherency path unstable",
+                       "",
+                       "SoC Voltage +/-0.02V, VDDIO_MEM +0.02V",
+                       "FCLK -33 MHz; check UCLK=MCLK coupling" },
     { "FAWStorm",     "Row-activate rate too high - activate window violated",
                        "tFAW +8, tRRD_S/tRRD_L +2, tRC +1",
                        "VPP +0.02V", "" },
@@ -1556,6 +1773,13 @@ static const DiagEntry DIAGNOSIS[] = {
     { "RefreshStr",   "Retention (temperature-dependent)",
                        "tREFI -5000",
                        "", "Lower RAM temperature (airflow)" },
+    /* v0.8.1: SoakRetain trifft dieselbe Achse wie RefreshStr, aber auf der
+     * Sekundenskala. Ein Fehler hier bei sauberem RefreshStr heisst: die
+     * Refresh-Fenster stimmen, tREFI ist nur insgesamt zu weit gedehnt --
+     * deshalb ein deutlich groesserer tREFI-Schritt als dort. */
+    { "SoakRetain",   "Retention over seconds - tREFI stretched too far for weak cells",
+                       "tREFI -10000 (or back to 32768)",
+                       "VDD +0.02V", "Lower RAM temperature (airflow)" },
     { "BusTurn",      "Bus collision on direction switch",
                        "tRDWR / tWRRD +2",
                        "", "" },
@@ -2642,6 +2866,159 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 refreshstress_done:;
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- SoakRetain (v0.8.1) ---------------------------------------------------
+ * Echte Retention ueber Sekunden statt Mikrosekunden.
+ *
+ * Abgrenzung zu RefreshStr: der wartet an realen tREFI-Schwellen, also
+ * durchgehend unter 30 us (siehe compute_refresh_intervals()). Damit misst er
+ * die Refresh-FENSTER-Ausrichtung. Eine Zelle, die ihre Ladung erst nach
+ * mehreren hundert Millisekunden verliert, wird davon nie erwischt -- genau
+ * das ist aber der Fehlermodus, der bei aggressiv angehobenem tREFI
+ * (65535 nCK ist auf AM5 verbreitet) auftritt: der Refresh kommt zwar noch,
+ * nur zu selten fuer die schwaechsten Zellen.
+ *
+ * Ablauf pro Iteration: Muster schreiben, flushen (die Daten MUESSEN im DRAM
+ * liegen, sonst prueft die Verifikation den Cache), mehrere Sekunden nicht
+ * anfassen, verifizieren.
+ *
+ * ROLLENTEILUNG, nicht wegoptimieren: waehrend der Ruhephase wuerde ein Test,
+ * bei dem alle Threads gleichzeitig soaken, den kompletten Speicher
+ * stilllegen -- die Module kuehlen dabei ab, und Retention ist stark
+ * temperaturabhaengig. Der Test wuerde sich seine eigene Fehlerbedingung
+ * wegnehmen. Deshalb soaken pro Iteration nur die Threads mit gerader
+ * (thread_id + iter)-Summe, die uebrigen fluten waehrenddessen ihren eigenen
+ * Puffer und halten die Ranks warm. Die Rollen wechseln jede Iteration, damit
+ * jeder Puffer abwechselnd geprueft und beheizt wird.
+ *
+ * Bewusst OHNE Barriere zwischen den Threads (gleiche Begruendung wie bei
+ * LoadStep, siehe dort und bei test_sharingstorm()): die Threads starten eine
+ * Iteration ohnehin naeherungsweise gleichzeitig, und die Soak-Dauer ist ein
+ * fester Wanduhr-Wert. Ein Versatz von einigen Millisekunden verkuerzt
+ * hoechstens die thermische Ueberlappung -- er kann keinen False Positive
+ * erzeugen, da jeder Thread ausschliesslich in seinem eigenen ctx->buf
+ * arbeitet.
+ *
+ * Die Muster wechseln pro Iteration zwischen beiden Polaritaeten (0xFF/0x00)
+ * und beiden Schachbrett-Phasen. Welcher Logikpegel "entladen" bedeutet,
+ * haengt davon ab, ob die Zelle als True- oder Anti-Cell verdrahtet ist --
+ * das ist von aussen nicht erkennbar, also muessen beide Richtungen laufen.
+ * ---------------------------------------------------------------------- */
+#define SOAK_MAX_SECS  4.0    /* Obergrenze einer einzelnen Ruhephase       */
+#define SOAK_MIN_SECS  0.20   /* darunter lohnt der Durchlauf nicht         */
+#define SOAK_PHASES    4
+
+static inline uint64_t soak_word(int phase)
+{
+    switch (phase) {
+    case 0:  return 0xFFFFFFFFFFFFFFFFULL;
+    case 1:  return 0x0000000000000000ULL;
+    case 2:  return 0xAAAAAAAAAAAAAAAAULL;
+    default: return 0x5555555555555555ULL;
+    }
+}
+
+static uint64_t test_soakretain(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    if (n == 0) return 0;
+
+    do {
+        uint64_t bytes_iter = 0;
+        size_t   i;
+        int      phase   = (int)(iter % SOAK_PHASES);
+        uint64_t val     = soak_word(phase);
+        /* Rolle wechselt pro Iteration, damit jeder Puffer abwechselnd
+         * geprueft und als Heizung benutzt wird. */
+        int      is_soaker = (((ctx->thread_id + (int)iter) & 1) == 0);
+
+        if (is_soaker) {
+            /* Phase 1: Muster schreiben und in den DRAM zwingen. */
+            for (i = 0; i < n; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto soakretain_done;
+                }
+                p[i] = val;
+                bytes_iter += sizeof(uint64_t);
+            }
+            flush_buffer(ctx->buf, ctx->size);
+            _mm_mfence();
+
+            /* Phase 2: Ruhe. KEIN Zugriff auf ctx->buf -- das ist der Test.
+             * Dauer an die Restlaufzeit gekoppelt: ein 4-s-Soak in einem
+             * 10-s-Sandboxlauf wuerde die Verifikation nie erreichen. */
+            double remain = ctx->use_deadline
+                          ? deadline_remaining(&ctx->deadline) : SOAK_MAX_SECS;
+            double soak   = remain / 4.0;
+            if (soak > SOAK_MAX_SECS) soak = SOAK_MAX_SECS;
+            if (soak >= SOAK_MIN_SECS) {
+                double until = now_secs() + soak;
+                while (!g_stop && now_secs() < until)
+                    usleep(20000);   /* schlafen, nicht spinnen: der Puffer
+                                      * soll ruhen, nicht die CPU heizen */
+            }
+
+            /* Phase 3: verifizieren. Der Puffer wurde seit dem Flush nicht
+             * angefasst, jeder Lesezugriff geht damit ins DRAM. */
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto soakretain_done;
+                }
+                if (p[i] != val) {
+                    log_error(ctx->thread_id, "SoakRetain",
+                              (uint64_t)i * sizeof(uint64_t), val, p[i]);
+                    err++;
+                }
+                bytes_iter += sizeof(uint64_t);
+            }
+        } else {
+            /* Heizer: maximaler DRAM-Verkehr im eigenen Puffer, solange die
+             * Soaker ruhen. NT-Stores, damit der Verkehr tatsaechlich am
+             * Cache vorbei bis zu den Modulen geht und dort Waerme erzeugt --
+             * ein cache-resident laufender Heizer waere wirkungslos.
+             * Bewusst ohne Verifikation: hier zaehlt allein die Last, und ein
+             * Verify-Pass wuerde den Schreibdurchsatz halbieren. Der Puffer
+             * dieses Threads wird in der naechsten Iteration selbst geprueft. */
+            double remain = ctx->use_deadline
+                          ? deadline_remaining(&ctx->deadline) : SOAK_MAX_SECS;
+            double heat   = remain / 4.0;
+            if (heat > SOAK_MAX_SECS) heat = SOAK_MAX_SECS;
+            if (heat < SOAK_MIN_SECS) heat = SOAK_MIN_SECS;
+            double until  = now_secs() + heat;
+            uint64_t hs   = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL);
+
+            i = 0;
+            while (!g_stop && now_secs() < until) {
+                for (size_t k = 0; k < 4096; k++) {
+                    _mm_stream_si64((long long *)(p + i),
+                                    (long long)xorshift64(&hs));
+                    if (++i >= n) i = 0;
+                }
+                _mm_sfence();
+                bytes_iter += 4096 * sizeof(uint64_t);
+                if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto soakretain_done;
+                }
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+soakretain_done:;
 
     ctx->errors += err;
     return err;
@@ -4849,6 +5226,237 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     return err;
 }
 
+/* --- CCDCross (v0.8.1) -----------------------------------------------------
+ * Coherency-Verkehr, der die CCD-Grenze ueberqueren MUSS.
+ *
+ * Abgrenzung zu ProdCons: der verteilt Producer und Consumer alternierend
+ * ueber ram_build_cpu_order(). Das garantiert nur verschiedene physische
+ * KERNE. Auf einer Ein-CCD-CPU liegen beide Rollen damit im selben CCX und
+ * der gemeinsame L3 loest einen Grossteil des Verkehrs auf, ohne dass er den
+ * Fabric je beruehrt -- fuer ProdCons ist das gemessen und dokumentiert
+ * (v0.7.3: 93,7% der Fills aus L2/L3). Auf einer Zwei-CCD-CPU verteilt
+ * cpu_order() zwar ueber beide CCDs, aber eben unsystematisch: rund die
+ * Haelfte der Producer/Consumer-Paare landet trotzdem innerhalb desselben
+ * CCD.
+ *
+ * Hier werden die Rollen stattdessen strikt nach L3-DOMAENE vergeben: alle
+ * Producer sitzen in Domaene 0 und den weiteren geradzahligen, alle Consumer
+ * in Domaene 1 und den weiteren ungeradzahligen. Damit gibt es keinen
+ * gemeinsamen L3 mehr, in dem eine Line landen koennte -- jeder einzelne
+ * Transfer laeuft zwangslaeufig ueber IOD und Infinity Fabric. Das ist der
+ * laengste Coherency-Pfad, den die Hardware anbietet.
+ *
+ * Auf Ein-Domaenen-CPUs (9800X3D, 5800X3D, 8700F) ist der Test strukturell
+ * nicht durchfuehrbar und meldet sich ueber ccdcross_avail() als SKIP ab,
+ * bevor Threads starten -- er degeneriert dort NICHT stillschweigend zu
+ * ProdCons, sonst stuende in der Ergebnistabelle ein Test, der etwas anderes
+ * geprueft hat als sein Name sagt.
+ *
+ * Payload und Pruefsummenverfahren werden von ProdCons mitbenutzt
+ * (pc_payload()/pc_check32()): mehrere Producer schreiben denselben Slot
+ * konkurrierend, ein Consumer kann den aktuellen seq-Stand also nicht
+ * kennen. Der Wert traegt seine Pruefsumme deshalb selbst -- die
+ * ausfuehrliche Begruendung steht bei pc_payload().
+ * ---------------------------------------------------------------------- */
+static ProdConsSlot *g_cc_slots   = NULL;
+static size_t        g_cc_nslots  = 0;
+static volatile int  g_cc_running = 0;
+static uint64_t      g_cc_key     = 0;
+static size_t        g_cc_stride  = 1;
+
+/* Verfuegbarkeitspruefung (siehe TestAvailFn). Laeuft im Haupt-Thread vor
+ * dem Thread-Start, nicht im Test selbst -- Begruendung dort. */
+static const char *ccdcross_avail(void)
+{
+    /* RamL3Map ist ~16 KiB, daher nicht auf den Stack. Der Aufruf erfolgt
+     * ausschliesslich aus dem Treiber-Thread, static ist hier unkritisch. */
+    static RamL3Map map;
+    int nd = ram_build_l3_map(&map);
+    if (nd <= 0) return "CPU topology unavailable";
+    if (nd < 2)  return "single L3 domain - no CCD boundary to cross";
+    return NULL;
+}
+
+typedef struct {
+    int      is_producer;
+    int      thread_id;
+    int      cpu_id;
+    int      domain;
+    uint64_t errors;
+    struct timespec deadline;
+} CCThreadArg;
+
+static void *cc_worker(void *arg)
+{
+    CCThreadArg *a   = (CCThreadArg *)arg;
+    uint64_t     err = 0;
+    uint64_t     key = g_cc_key;
+    size_t       ns  = g_cc_nslots;
+
+    /* Wie bei pc_worker() zwingend: diese Threads erben sonst die
+     * Ein-CPU-Maske des Framework-Threads 0 und liefen alle auf CPU 0 --
+     * dann gaebe es keine CCD-Grenze mehr zu ueberqueren und der Test
+     * wuerde nichts messen. */
+    if (a->cpu_id >= 0)
+        ram_set_thread_affinity(a->cpu_id);
+
+    /* Gestaffelter Startoffset wie bei ProdCons: laufen alle Consumer im
+     * Gleichschritt, zieht der erste die Line in seinen L3 und die uebrigen
+     * Consumer DERSELBEN Domaene treffen sie dort, statt sie einzeln ueber
+     * den Fabric zu holen. */
+    size_t start = ns ? (size_t)(((uint64_t)a->thread_id * 2654435761ULL) % ns) : 0;
+
+    if (a->is_producer) {
+        uint64_t seq = 1;
+        while (!g_stop && g_cc_running) {
+            size_t i = start;
+            for (size_t j = 0; j < ns && !g_stop; j++) {
+                g_cc_slots[i].seq = pc_payload(seq, (uint64_t)i, key);
+                _mm_clflush(&g_cc_slots[i]);
+                i += g_cc_stride; if (i >= ns) i -= ns;
+            }
+            _mm_sfence();
+            __atomic_fetch_add(&g_bytes_done,
+                               (uint64_t)ns * sizeof(ProdConsSlot),
+                               __ATOMIC_RELAXED);
+            seq++;
+        }
+    } else {
+        while (!g_stop && g_cc_running) {
+            size_t i = start;
+            for (size_t j = 0; j < ns && !g_stop; j++) {
+                uint64_t got = *(volatile uint64_t *)&g_cc_slots[i].seq;
+                uint64_t s32 = got & 0xFFFFFFFFULL;
+                uint64_t exp = (pc_check32(s32, (uint64_t)i, key) << 32) | s32;
+                if (got != exp) {
+                    log_error(a->thread_id, "CCDCross",
+                              (uint64_t)i * sizeof(ProdConsSlot), exp, got);
+                    err++;
+                }
+                i += g_cc_stride; if (i >= ns) i -= ns;
+            }
+            __atomic_fetch_add(&g_bytes_done,
+                               (uint64_t)ns * sizeof(ProdConsSlot),
+                               __ATOMIC_RELAXED);
+        }
+    }
+    a->errors = err;
+    return NULL;
+}
+
+static uint64_t test_ccdcross(ThreadCtx *ctx)
+{
+    /* Wie ProdCons: nur Thread 0 treibt den Test, er bringt seine eigene
+     * Threadverteilung mit. Die uebrigen Framework-Threads kehren sofort
+     * zurueck, der Hauptpuffer steht damit exklusiv zur Verfuegung. */
+    if (ctx->thread_id != 0) return 0;
+
+    uint64_t err = 0;
+
+    RamL3Map *map = (RamL3Map *)malloc(sizeof(RamL3Map));
+    if (!map) return 0;
+    if (ram_build_l3_map(map) < 2) {   /* sollte ccdcross_avail() bereits
+                                        * abgefangen haben -- doppelt
+                                        * geprueft, damit der Test bei einem
+                                        * kuenftigen Aufruf ohne avail()-Pfad
+                                        * nicht auf einer Domaene arbeitet */
+        free(map);
+        return 0;
+    }
+
+    /* Arena wie bei ProdCons an den L3 gekoppelt und IM Hauptpuffer. Auf
+     * einer Mehr-CCD-CPU meldet ram_get_l3_cache_bytes() den L3 EINER
+     * Domaene; 2x davon reicht hier trotzdem, da die Arena von beiden
+     * Domaenen gemeinsam benutzt wird und in keiner der beiden vollstaendig
+     * residieren darf. */
+    size_t l3 = ram_get_l3_cache_bytes();
+    size_t arena = (l3 > 0) ? l3 * 2 : (4UL * 1024 * 1024);
+    if (!g_buf || g_bufsize < sizeof(ProdConsSlot) * 1024) {
+        free(map);
+        return 0;
+    }
+    if (arena > g_bufsize) arena = g_bufsize;
+    size_t nslots = arena / sizeof(ProdConsSlot);
+    if (nslots < 1024) nslots = 1024;
+
+    ProdConsSlot *slots = (ProdConsSlot *)g_buf;
+    g_cc_key = ctx->seed ^ 0x5CD0C0DE5CD0C0DEULL;
+
+    /* Arena vorbelegen, damit JEDER gelesene Wert von Anfang an pruefbar ist
+     * (siehe die Begruendung bei pc_worker()). */
+    for (size_t i = 0; i < nslots; i++)
+        slots[i].seq = pc_payload(0, (uint64_t)i, g_cc_key);
+    flush_buffer((const uint8_t *)slots, nslots * sizeof(ProdConsSlot));
+
+    /* Schrittweite teilerfremd zu nslots, sonst bleibt ein Teil der Arena je
+     * Durchlauf unberuehrt -- identisch zu ProdCons, dort ausfuehrlicher
+     * begruendet. */
+    {
+        static const size_t cand[] = { 521, 1031, 2053, 4099, 8209 };
+        g_cc_stride = 1;
+        for (size_t c = 0; c < sizeof(cand)/sizeof(cand[0]); c++) {
+            size_t a = cand[c], b = nslots;
+            while (b) { size_t t = a % b; a = b; b = t; }
+            if (a == 1 && cand[c] < nslots) { g_cc_stride = cand[c]; break; }
+        }
+    }
+
+    g_cc_slots   = slots;
+    g_cc_nslots  = nslots;
+    g_cc_running = 1;
+
+    /* Rollen strikt nach L3-Domaene: geradzahlige Domaenen produzieren,
+     * ungeradzahlige konsumieren. Kein Alternieren ueber CPU-Nummern -- genau
+     * das waere wieder ProdCons. */
+    int nthreads = 0;
+    for (int d = 0; d < map->ndomains; d++) nthreads += map->n[d];
+    if (nthreads < 2) { free(map); g_cc_running = 0; return 0; }
+
+    CCThreadArg *args = (CCThreadArg *)calloc((size_t)nthreads, sizeof(CCThreadArg));
+    pthread_t   *tids = (pthread_t *)calloc((size_t)nthreads, sizeof(pthread_t));
+    if (!args || !tids) {
+        free(args); free(tids); free(map);
+        g_cc_running = 0;
+        return 0;
+    }
+
+    int t = 0;
+    for (int d = 0; d < map->ndomains; d++) {
+        for (int k = 0; k < map->n[d] && t < nthreads; k++) {
+            args[t].is_producer = ((d & 1) == 0);
+            args[t].thread_id   = t;
+            args[t].cpu_id      = map->lp[d][k];
+            args[t].domain      = d;
+            args[t].errors      = 0;
+            args[t].deadline    = ctx->deadline;
+            pthread_create(&tids[t], NULL, cc_worker, &args[t]);
+            t++;
+        }
+    }
+
+    while (!g_stop && !deadline_passed(&ctx->deadline))
+        usleep(50000);
+
+    g_cc_running = 0;
+    _mm_mfence();
+
+    for (int i = 0; i < t; i++) {
+        pthread_join(tids[i], NULL);
+        err += args[i].errors;
+    }
+
+    __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+
+    free(args);
+    free(tids);
+    free(map);
+    g_cc_slots  = NULL;
+    g_cc_nslots = 0;
+
+    ctx->errors += err;
+    return err;
+}
+
 
 /* Globaler, lazily initialisierter Shared-Buffer fuer FabChain (siehe
  * ausfuehrliche Begruendung im Kommentar bei test_fabricchain unten).
@@ -5364,14 +5972,28 @@ sharingstorm_done:;
  * ========================================================================= */
 typedef uint64_t (*TestFn)(ThreadCtx *);
 
+/* v0.8.1: optionale Verfuegbarkeitspruefung je Test. Liefert NULL, wenn der
+ * Test auf dieser Maschine laufen kann, sonst einen kurzen Grund fuer die
+ * SKIP-Meldung.
+ *
+ * Hintergrund: der Treiber in run_tests() wartet pro Test IMMER die vollen
+ * test_secs ab (Fortschrittsschleife auf Wanduhr, nicht auf Thread-Ende).
+ * Ein Test, der sich erst in seiner eigenen Funktion als undurchfuehrbar
+ * erkennt und sofort zurueckkehrt, wuerde damit die komplette Testdauer als
+ * Leerlauf verbrennen. Die Pruefung muss deshalb VOR dem Thread-Start
+ * greifen. Bisher braucht das nur CCDCross (kein zweites CCD -> nichts zu
+ * kreuzen); alle uebrigen Tests tragen hier NULL. */
+typedef const char *(*TestAvailFn)(void);
+
 static const struct {
     const char *name;
     const char *desc;
     TestFn      fn;
+    TestAvailFn avail;
 } TESTS[] = {
     /* --- Hardest: full-path stress, dependent access, y-cruncher class --- */
-    { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain     },
-    { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase     },
+    { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain,     NULL },
+    { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase,     NULL },
     /* --- v0.8.0: Signalintegritaet und Lasttransienten. Bewusst weit vorn:
      * beide greifen die elektrische Seite an (Schaltstrom, Uebersprechen,
      * Spannungseinbruch bei Lastsprung), die vor v0.8.0 von KEINEM Test
@@ -5380,20 +6002,28 @@ static const struct {
      * Steady-State. Die Einstufung als zweit-/dritthaertester Test ist
      * zunaechst begruendet geschaetzt, nicht wie bei den FCLK-Tests per
      * perf-Counter gemessen (siehe RAMpage_status.md). --- */
-    { "SSOStorm",   "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssostorm },
-    { "LoadStep",   "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)", test_loadstep },
+    { "SSOStorm",   "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssostorm, NULL },
+    { "LoadStep",   "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)", test_loadstep, NULL },
     /* --- Mid: temperature-sensitive, refresh margin -- laut User-Temperatur-
      * Tracking liegt das thermische Peak direkt nach DepChain/PtrChase,
      * RefreshStr (Retention-Fehler sind temperaturabhaengig) daher hier
      * platziert statt wie zuvor in der Suiten-Mitte. --- */
-    { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress},
-    { "BitReversal","FFT bit-reversal pattern (addr-bit / interleave stress)",     test_bitreversal  },
-    { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm     },
-    { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm  },
-    { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict   },
-    { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm   },
+    { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress, NULL },
+    /* --- v0.8.1: SoakRetain direkt HINTER RefreshStr, nicht davor. Beide
+     * brauchen ein moeglichst heisses Modul (Retentionsfehler sind stark
+     * temperaturabhaengig), und RefreshStr haelt mit seiner Dauerlast die
+     * Temperatur oben -- SoakRetain erbt so das thermische Peak. Umgekehrt
+     * wuerde die Ruhephase von SoakRetain die Module vor RefreshStr
+     * abkuehlen lassen und beiden Tests Marge verschaffen, die sie gerade
+     * nicht haben sollen. --- */
+    { "SoakRetain", "Multi-second retention soak (tREFI margin, weak cells)",     test_soakretain,   NULL },
+    { "BitReversal","FFT bit-reversal pattern (addr-bit / interleave stress)",     test_bitreversal,  NULL },
+    { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm,     NULL },
+    { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm,  NULL },
+    { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict,   NULL },
+    { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm,   NULL },
     /* --- Infinity Fabric / FCLK stress -- die 3 haertesten stehen vor
-     * BusTurn und liegen damit in Quick & Dirty (jetzt Index 0-13), die 2
+     * BusTurn und liegen damit in Quick & Dirty (jetzt Index 0-14), die 2
      * schwaecheren dahinter, damit Quick & Dirty nur 3 statt 5 FCLK-Tests
      * enthaelt.
      * v0.7.3: die urspruengliche Einstufung (FabChain/LLCThrash/ShareStorm
@@ -5409,30 +6039,46 @@ static const struct {
      * vorher der Staerkste).
      * v0.8.0: durch SSOStorm/LoadStep davor verschiebt sich die FCLK-Menge
      * von {8,9,10,12,13} auf {10,11,12,14,15} (is_fclk_test()). Die
-     * relative Reihenfolge der fuenf untereinander bleibt unveraendert. --- */
-    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood  },
-    { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash    },
-    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons     },
+     * relative Reihenfolge der fuenf untereinander bleibt unveraendert.
+     * v0.8.1: SoakRetain davor und CCDCross dahinter verschieben die Menge
+     * weiter auf {11,12,13,15,16,17} -- sechs statt fuenf. --- */
+    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood,  NULL },
+    { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash,    NULL },
+    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons,     NULL },
     /* --- IMC scheduling / bus timing stress --- */
-    { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround},
-    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain  },
-    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm },
+    { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround, NULL },
+    /* --- v0.8.1: CCDCross an die Spitze des HINTEREN FCLK-Blocks, bewusst
+     * nicht vor FabricFld. Zwei Gruende:
+     * 1. Die Reihenfolge der uebrigen fuenf FCLK-Tests ist die einzige im
+     *    Array, die per perf-Counter GEMESSEN ist (siehe oben). Fuer
+     *    CCDCross fehlt diese Zahl -- sie laesst sich nur auf einer
+     *    Mehr-CCD-CPU erheben, nicht auf der Entwicklungshardware. Einen
+     *    ungemessenen Test an die Spitze einer gemessenen Reihenfolge zu
+     *    setzen, waere geraten.
+     * 2. Vor BusTurn laege er in Quick & Dirty und dieses Preset haette
+     *    dann 4 statt 3 FCLK-Tests -- die 3-von-5-Aufteilung ist oben
+     *    ausdruecklich beabsichtigt.
+     * Sobald eine Messung von einer 2-CCD-CPU vorliegt, kann er ohne
+     * weitere Diskussion nach vorn wandern. --- */
+    { "CCDCross",   "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",   test_ccdcross,     ccdcross_avail },
+    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain,  NULL },
+    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm, NULL },
     /* --- v0.8.0: Aktivierungsrate und partielle Writes. FAWStorm vor den
      * uebrigen Row-Tests (BankConfl/RowCross), weil er dieselben Timings
      * mit einer um Faktor 64 hoeheren ACT-Rate je uebertragenem Byte
      * angeht; MaskWr direkt dahinter, da er als einziger Test ueberhaupt
      * partielle DRAM-Writes erzeugt. --- */
-    { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm     },
-    { "MaskWr",     "Partial-line writes — byte masking / on-die-ECC RMW path",   test_maskwrite    },
-    { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress   },
-    { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress   },
-    { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict },
-    { "TLBStress",  "TLB thrash + page-walk IMC load (4K page stride)",           test_tlbstress    },
-    { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm     },
-    { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross     },
-    { "TwoLane",    "Dual-buffer interleave (DDR5 sub-channel IMC)",              test_twolane      },
-    { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer    },
-    { "Random",     "Pseudo-random data (new seed each iter)",                    test_random       },
+    { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm,     NULL },
+    { "MaskWr",     "Partial-line writes — byte masking / on-die-ECC RMW path",   test_maskwrite,    NULL },
+    { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress,   NULL },
+    { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress,   NULL },
+    { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict, NULL },
+    { "TLBStress",  "TLB thrash + page-walk IMC load (4K page stride)",           test_tlbstress,    NULL },
+    { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm,     NULL },
+    { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross,     NULL },
+    { "TwoLane",    "Dual-buffer interleave (DDR5 sub-channel IMC)",              test_twolane,      NULL },
+    { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer,    NULL },
+    { "Random",     "Pseudo-random data (new seed each iter)",                    test_random,       NULL },
     /* --- Lightest --- */
 };
 
@@ -5548,7 +6194,7 @@ static void print_preset_line(const char *num, const char *name, int ntests,
     printf("\n");
 }
 
-/* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 27 aktiv
+/* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 29 aktiv
  * sind) oder eine Komma-Liste der aktiven Indizes -- als Default-Anzeige
  * im "Edit Settings"-Dialog, damit man sieht, was man gerade überschreibt. */
 static void format_test_mask(const int *mask, char *buf, size_t buflen)
@@ -5579,8 +6225,11 @@ static int is_fclk_test(int idx)
     /* v0.8.0: von {8,9,10,12,13} auf {10,11,12,14,15} verschoben -- die
      * fuenf Tests selbst sind unveraendert, davor stehen jetzt nur zwei
      * weitere (SSOStorm, LoadStep). Weiterhin bewusst eine explizite,
-     * nicht zusammenhaengende Liste statt einer Bereichspruefung. */
-    static const int fclk[] = { 10, 11, 12, 14, 15 };
+     * nicht zusammenhaengende Liste statt einer Bereichspruefung.
+     * v0.8.1: SoakRetain (Index 5) schiebt alles dahinter um eins nach
+     * hinten, CCDCross kommt als sechster FCLK-Test auf Index 15 dazu --
+     * damit {11,12,13,15,16,17}. */
+    static const int fclk[] = { 11, 12, 13, 15, 16, 17 };
     for (size_t i = 0; i < sizeof(fclk) / sizeof(fclk[0]); i++)
         if (fclk[i] == idx) return 1;
     return 0;
@@ -5699,11 +6348,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
-        print_preset_line("1", "Quick & Dirty",     14, "0-13",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
-        print_preset_line("2", "Standard Test",     27, "0-26",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
-        print_preset_line("3", "Overnight Burn-In", 27, "0-26",     600,               3, strcmp(active_preset, "Overnight Burn-In") == 0);
-        print_preset_line("4", "FCLK Tests",         5, "10-12,14-15", DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
-        print_preset_line("5", "Non-FCLK Tests",    22, "0-9,13,16-26",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
+        print_preset_line("1", "Quick & Dirty",     15, "0-14",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
+        print_preset_line("2", "Standard Test",     29, "0-28",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
+        print_preset_line("3", "Overnight Burn-In", 29, "0-28",     600,               3, strcmp(active_preset, "Overnight Burn-In") == 0);
+        print_preset_line("4", "FCLK Tests",         6, "11-13,15-17", DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
+        print_preset_line("5", "Non-FCLK Tests",    23, "0-10,14,18-28",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -5722,14 +6371,18 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = ungueltig */
 
         switch (choice) {
-        case 1: /* Quick & Dirty: die 14 härtesten Tests, Index 0-13, 120s, 2 Passes.
+        case 1: /* Quick & Dirty: die 15 härtesten Tests, Index 0-14, 120s, 2 Passes.
                  * v0.8.0: war 0-11 (12 Tests) -- durch SSOStorm/LoadStep zwei
                  * mehr, die Obergrenze wandert mit, damit weiterhin genau die
-                 * 3 haertesten FCLK-Tests enthalten sind (jetzt 10,11,12). */
+                 * 3 haertesten FCLK-Tests enthalten sind.
+                 * v0.8.1: SoakRetain auf Index 5 schiebt die Grenze auf 14.
+                 * CCDCross (Index 15) bleibt bewusst DRAUSSEN -- sonst waeren
+                 * es 4 statt 3 FCLK-Tests, und auf Ein-CCD-CPUs stuende in
+                 * einem "Quick"-Preset ein Test, der sich nur abmeldet. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 13);
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 14);
             active_preset = "Quick & Dirty";
             continue;
         case 2: /* Standard Test: alle Tests, Standard-Passes */
@@ -5746,7 +6399,9 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Overnight Burn-In";
             continue;
-        case 4: /* Die 5 FCLK-Tests (Index 10,11,12,14,15), 2 Passes */
+        case 4: /* Die 6 FCLK-Tests (Index 11,12,13,15,16,17), 2 Passes.
+                 * v0.8.1: CCDCross ist als sechster dazugekommen und meldet
+                 * sich auf Ein-CCD-CPUs als SKIP ab. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = DEFAULT_TEST_SECS;
@@ -6147,6 +6802,30 @@ int main(int argc, char **argv)
              * mehr erreicht, da die Schleifenbedingung oben bereits greift. */
             g_stop = 0;
 
+            /* v0.8.1: Verfuegbarkeitspruefung VOR dem Thread-Start. Die
+             * Fortschrittsschleife weiter unten laeuft auf der Wanduhr bis
+             * test_secs ab, unabhaengig davon ob die Testthreads schon
+             * zurueck sind -- ein Test, der sich erst in seiner eigenen
+             * Funktion abmeldet, wuerde die volle Testdauer als Leerlauf
+             * verbrennen (auf einer 1-CCD-CPU also bei jedem einzelnen Lauf
+             * mehrere Minuten fuer CCDCross). Siehe TestAvailFn. */
+            if (TESTS[ti].avail) {
+                const char *why = TESTS[ti].avail();
+                if (why) {
+                    printf("  %-12s  " COL_YELLOW "SKIP" COL_RESET "  (%s)\n",
+                           TESTS[ti].name, why);
+                    fflush(stdout);
+                    g_summary[ti].skipped     = 1;
+                    g_summary[ti].skip_reason = why;
+                    if (g_logfile) {
+                        fprintf(g_logfile, "SKIP   --    %-12s  %s\n",
+                                TESTS[ti].name, why);
+                        fflush(g_logfile);
+                    }
+                    continue;
+                }
+            }
+
             struct timespec deadline;
             make_deadline(&deadline, test_secs);
 
@@ -6312,6 +6991,21 @@ int main(int argc, char **argv)
      * Durchschnitt, keine Momentanmessung). */
     printf("\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
     for (int i = 0; i < NUM_TESTS; i++) {
+        /* v0.8.1: uebersprungene Tests mit ausgewiesenem Grund auflisten
+         * statt sie wegzulassen. Ein fehlender Eintrag waere von "nicht
+         * ausgewaehlt" nicht zu unterscheiden und wuerde vortaeuschen, der
+         * Testumfang sei vollstaendig gelaufen. In die CSV geht die Zeile
+         * bewusst mit -- eine Auswertung soll sehen, dass hier nichts
+         * geprueft wurde, statt eine Luecke interpretieren zu muessen. */
+        if (g_summary[i].skipped && !g_summary[i].ran) {
+            printf("  %-12s  %s%8s%s  %14s\n",
+                   TESTS[i].name, COL_YELLOW, "skip", COL_RESET,
+                   g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
+            if (g_csvfile)
+                fprintf(g_csvfile, "%s;skip;%s\r\n", TESTS[i].name,
+                        g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
+            continue;
+        }
         if (!g_summary[i].ran) continue;
         double gbps = (g_summary[i].total_duration > 0)
             ? g_summary[i].total_bytes / g_summary[i].total_duration / 1e9

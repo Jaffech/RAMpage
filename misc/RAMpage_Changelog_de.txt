@@ -3,6 +3,36 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.1  -  Zwei neue Tests: SoakRetain, CCDCross
+--------------------------------------------------------------------------------
+  - SoakRetain (Index 5): Muster schreiben, flushen, mehrere Sekunden nicht
+    anfassen, verifizieren. RefreshStr wartet nur an tREFI-Schwellen (unter
+    30 us) und sieht eine Zelle nie, die erst nach hunderten Millisekunden
+    kippt.
+  - Waehrend die Soaker ruhen, halten die uebrigen Threads die Module mit
+    NT-Store-Last warm; die Rollen wechseln pro Iteration. Ohne das wuerde
+    der Test den Speicher stilllegen und sich seine eigene Fehlerbedingung
+    wegkuehlen - Retention ist stark temperaturabhaengig.
+  - CCDCross (Index 15): Producer und Consumer strikt nach L3-Domaene
+    getrennt, jeder Transfer laeuft damit zwangslaeufig ueber IOD und
+    Fabric. ProdCons garantiert nur verschiedene Kerne, nicht verschiedene
+    CCDs. Nur auf Mehr-CCD-CPUs durchfuehrbar.
+  - Neuer SKIP-Pfad: ein Test kann sich vor dem Thread-Start als auf dieser
+    Maschine nicht durchfuehrbar melden. Der Treiber wartet sonst
+    unabhaengig von den Threads bis test_secs - CCDCross haette auf
+    Ein-CCD-CPUs jede Testdauer im Leerlauf verbracht. Grund steht in
+    Ergebnistabelle, Log und CSV.
+  - L3-Topologie wird zur Laufzeit beim OS erfragt (sysfs cache/index*
+    bzw. GetLogicalProcessorInformationEx/RelationCache) statt aus
+    CPU-Nummern geraten.
+  - Test-Indizes verschoben: FCLK-Menge jetzt {11,12,13,15,16,17} (sechs
+    statt fuenf), Quick & Dirty Index 0-14. CCDCross bleibt bewusst
+    ausserhalb von Quick & Dirty.
+  - Korrektur zu v0.8.0: Logs und CSVs sind entgegen der dortigen Angabe
+    versionsuebergreifend vergleichbar - beide fuehren den Testnamen, nicht
+    den Index. Betroffen sind nur von Hand notierte Index-Auswahlen.
+
+--------------------------------------------------------------------------------
 v0.8.0  -  Vier neue Tests: SSOStorm, LoadStep, FAWStorm, MaskWr
 --------------------------------------------------------------------------------
   - SSOStorm (Index 2): vier Worst-Case-Schaltmuster auf dem DQ-Bus statt
@@ -24,8 +54,8 @@ v0.8.0  -  Vier neue Tests: SSOStorm, LoadStep, FAWStorm, MaskWr
     werden mitverifiziert.
   - Test-Indizes verschoben: FCLK-Menge jetzt {10,11,12,14,15} statt
     {8,9,10,12,13}, Quick & Dirty Index 0-13 statt 0-11 (weiterhin genau 3
-    der 5 FCLK-Tests). Logs/CSVs aelterer Versionen sind nicht mehr
-    index-vergleichbar.
+    der 5 FCLK-Tests). Von Hand notierte Index-Auswahlen bezeichnen danach
+    andere Tests.
   - README_de: Diagnose-Tabelle auf den Stand von v0.7.5 nachgezogen
     (Resistance-Spalte und alte Voltage-Texte waren dort noch drin) und mit
     README.md wieder synchron.
