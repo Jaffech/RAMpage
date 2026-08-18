@@ -3,6 +3,34 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.0  -  Four new tests: SSOStorm, LoadStep, FAWStorm, MaskWr
+--------------------------------------------------------------------------------
+  - SSOStorm (index 2): four worst-case switching patterns on the DQ bus
+    instead of random data (all lines toggling, shifted, crosstalk victim
+    line, write-DBI threshold). Random data is the average case at bit level
+    and never hits the electrical corner case.
+  - LoadStep (index 3): duty-cycled load steps, period swept from 1 kHz to
+    20 kHz across iterations. Every other test runs in steady state, where
+    the voltage regulation has settled - the droop on a load transient never
+    becomes visible there.
+  - FAWStorm (index 16): exactly one cache line per row, then straight on to
+    the next. RowCross/BankConfl write full 4 KiB rows and are traffic- not
+    activate-dominated; here the ratio of ACTs per byte is 64x higher
+    (tFAW, tRRD, VPP current spikes).
+  - MaskWr (index 17): one NT store per cache line followed immediately by
+    sfence - the partially filled write-combining buffer goes onto the bus
+    as a partial transfer with byte enables, where on-die ECC forces an
+    internal read-modify-write. The seven untouched words of the line are
+    verified as well.
+  - Test indices shifted: FCLK set is now {10,11,12,14,15} instead of
+    {8,9,10,12,13}, Quick & Dirty covers index 0-13 instead of 0-11 (still
+    exactly 3 of the 5 FCLK tests). Logs/CSVs from older versions are no
+    longer index-comparable.
+  - README_de: diagnosis table brought up to the v0.7.5 state (it still had
+    the Resistance column and the old voltage texts) and is in sync with
+    README.md again.
+
+--------------------------------------------------------------------------------
 v0.7.5  -  Preset/mode in the error log header, diagnosis table reworked
 --------------------------------------------------------------------------------
   - Error log now starts with "Mode: <Preset>" (e.g. "Quick & Dirty",

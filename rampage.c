@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.7.5"
+#define RAMPAGE_VERSION "0.8.0"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1493,6 +1493,30 @@ static const DiagEntry DIAGNOSIS[] = {
     { "PtrChase",     "Latency marginal",
                        "tCL +2 / tRCD +1",
                        "VDD(Q) +0.02V", "" },
+    /* v0.8.0: SSOStorm loggt statt des Testnamens den Namen der aktiven
+     * Musterphase -- die vier Muster zeigen unterschiedliche Ursachen an
+     * (Schaltstrom vs. Uebersprechen vs. DBI-Schwelle). Gleiches Vorgehen
+     * wie bei TwoLaneHi/Lo und SeqStormInv. */
+    { "SSOSolid",     "Signal integrity - all DQ lines switching simultaneously (SSO)",
+                       "",
+                       "VDDQ +0.02V / VDDIO +0.02V",
+                       "Check DQ drive strength / termination (board-specific)" },
+    { "SSOSolidInv",  "Signal integrity - all DQ lines switching simultaneously (SSO)",
+                       "",
+                       "VDDQ +0.02V / VDDIO +0.02V",
+                       "Check DQ drive strength / termination (board-specific)" },
+    { "SSOVictim",    "Crosstalk between neighbouring DQ lines",
+                       "",
+                       "VDDQ +0.02V",
+                       "Check DQ drive strength / termination (board-specific)" },
+    { "SSOCheck",     "Signal integrity at the write-DBI decision threshold",
+                       "",
+                       "VDDQ +0.02V / VDDIO +0.02V",
+                       "Check DQ drive strength / termination (board-specific)" },
+    { "LoadStep",     "Voltage droop under load transients - regulator cannot follow",
+                       "",
+                       "VDD/VDDQ +0.02V",
+                       "Raise VDDIO_MEM slightly; note the PMIC voltage lock on some kits" },
     { "BitReversal",  "Address-bit error, dual-channel interleave issue",
                        "tRRD_S/tRRD_L +2 and tFAW +8",
                        "VDDIO +0.02V", "" },
@@ -1523,6 +1547,12 @@ static const DiagEntry DIAGNOSIS[] = {
     { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
+    { "FAWStorm",     "Row-activate rate too high - activate window violated",
+                       "tFAW +8, tRRD_S/tRRD_L +2, tRC +1",
+                       "VPP +0.02V", "" },
+    { "MaskWr",       "Partial-write path - byte masking / on-die-ECC read-modify-write",
+                       "tWR +6, tWTR_S/tWTR_L +2",
+                       "", "" },
     { "RefreshStr",   "Retention (temperature-dependent)",
                        "tREFI -5000",
                        "", "Lower RAM temperature (airflow)" },
@@ -3209,6 +3239,144 @@ bankconflict_done:;
     return err;
 }
 
+/* --- FAWStorm --------------------------------------------------------------
+ * Maximale Aktivierungsrate statt maximalem Datenverkehr.
+ *
+ * Abgrenzung zu den bestehenden Row-Tests: RowCross und BankConfl schreiben
+ * jeweils VOLLE 4-KiB-Rows. Beide sind dadurch datenverkehrsdominiert - pro
+ * Row-Aktivierung laufen 4096 Byte ueber den Bus, die ACT-Rate selbst
+ * bleibt niedrig. Hier ist es genau umgekehrt: pro Row wird exakt EINE
+ * Cacheline angefasst (64 Byte), danach geht es sofort in die naechste Row
+ * einer anderen Bank. Das Verhaeltnis ACT pro uebertragenem Byte ist damit
+ * um Faktor 64 hoeher als bei RowCross.
+ *
+ * Was das trifft:
+ *   - tFAW: das Fenster, in dem hoechstens vier Aktivierungen liegen
+ *     duerfen. Nur mit hoher ACT-Rate ueberhaupt erreichbar.
+ *   - tRRD_S/tRRD_L: Mindestabstand zwischen zwei Aktivierungen.
+ *   - Stromversorgung: jedes Activate zieht einen Impuls aus VPP/VDD. Eine
+ *     hohe ACT-Rate ist der stromspitzenreichste Betriebszustand, den DRAM
+ *     kennt - deutlich impulsartiger als eine Dauer-Schreiblast.
+ *
+ * Die Reihenfolge der Rows laeuft ueber rotierende Strides (1-16 Rows), um
+ * unterschiedliche Bank-/Bank-Group-Kombinationen zu treffen. Wie schon bei
+ * Hammer/BankConfl/RowCross gilt: die Zuordnung virtuelle Adresse ->
+ * Bank/Row ist nicht bekannt und nur innerhalb einer 2-MiB-Huge-Page
+ * ueberhaupt zusammenhaengend (Linux fordert sie per MADV_HUGEPAGE an,
+ * unter Windows gibt es sie ohne Privileg nicht). Alle verwendeten Strides
+ * bleiben deshalb bewusst unter 2 MiB; die Treffergenauigkeit ist wie bei
+ * den anderen Row-Tests statistisch, nicht exakt.
+ *
+ * Der ACT-Sturm wird je Iteration FAW_ROUNDS-mal wiederholt, damit nicht
+ * der einmalige Schreib-Setup die Laufzeit dominiert. Innerhalb einer Runde
+ * werden erst alle Ziel-Lines geflusht und danach gelesen (nicht abwechselnd
+ * flush/read): so steht die naechste Row-Aktivierung nicht hinter einem
+ * clflush an, mehrere ACTs sind gleichzeitig unterwegs.
+ *
+ * Der Durchsatz ist bauartbedingt niedrig (64 Byte je Row-Aktivierung) -
+ * erwartet und kein Bug, wie bei RefreshStr.
+ * ---------------------------------------------------------------------- */
+
+#define FAW_ROUNDS 4   /* ACT-Sturm-Wiederholungen je Schreib-Setup */
+
+static const size_t faw_strides[] = { 1, 2, 4, 8, 16 };  /* in DRAM_ROW */
+#define FAW_N_STRIDES ((int)(sizeof(faw_strides)/sizeof(faw_strides[0])))
+
+static inline uint64_t faw_word(uint64_t key, size_t row, size_t word)
+{
+    uint64_t x = key ^ ((uint64_t)row * 0x9E3779B97F4A7C15ULL)
+                     ^ ((uint64_t)word * 0xC2B2AE3D27D4EB4FULL);
+    x ^= x >> 31; x *= 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 29;
+    return x;
+}
+
+static uint64_t test_fawstorm(ThreadCtx *ctx)
+{
+    size_t win_off, win_size;
+    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    uint8_t  *wbuf = ctx->buf + win_off;
+    size_t    rows = win_size / DRAM_ROW;
+    uint64_t  err  = 0, iter = 0;
+
+    static const size_t CL_WORDS   = CACHE_LINE / sizeof(uint64_t);
+    static const size_t COLS_PER_ROW = DRAM_ROW / CACHE_LINE;
+
+    if (rows < 64) { ctx->errors += err; return err; }
+
+    do {
+        size_t   stride = faw_strides[iter % FAW_N_STRIDES];
+        /* Spaltenposition innerhalb der Row rotiert mit, damit nicht immer
+         * dieselbe Cacheline jeder Row getestet wird. */
+        size_t   col    = (size_t)(iter % COLS_PER_ROW) * CACHE_LINE;
+        uint64_t key    = ctx->seed ^ (iter * 0xFA000FA000FA0000ULL)
+                                    ^ ((uint64_t)ctx->thread_id << 44);
+        uint64_t bytes_iter = 0;
+        size_t   r;
+
+        /* --- Setup: je Row eine Cacheline beschreiben ------------------- */
+        for (r = 0; r < rows; r += stride) {
+            if ((r & 0xFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto fawstorm_done;
+            }
+            uint64_t *line = (uint64_t *)(wbuf + r * DRAM_ROW + col);
+            for (size_t w = 0; w < CL_WORDS; w++)
+                line[w] = faw_word(key, r, w);
+            bytes_iter += CACHE_LINE;
+        }
+
+        /* --- ACT-Sturm -------------------------------------------------- */
+        for (int round = 0; round < FAW_ROUNDS && !g_stop; round++) {
+            /* Erst alle Ziel-Lines raeumen: danach ist jeder Lesezugriff
+             * unten garantiert ein echter DRAM-Zugriff mit Row-Activate. */
+            for (r = 0; r < rows; r += stride) {
+                if ((r & 0xFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto fawstorm_done;
+                }
+                _mm_clflush(wbuf + r * DRAM_ROW + col);
+            }
+            _mm_mfence();
+
+            /* Der eigentliche Sturm: eine Row nach der anderen, je genau
+             * ein Activate. Die acht Woerter der Line liegen nach dem
+             * ersten Zugriff im L1 - sie kosten kein weiteres Activate und
+             * erlauben trotzdem die vollstaendige Verifikation der Line. */
+            for (r = 0; r < rows; r += stride) {
+                if ((r & 0xFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto fawstorm_done;
+                }
+                volatile uint64_t *line =
+                    (volatile uint64_t *)(wbuf + r * DRAM_ROW + col);
+                for (size_t w = 0; w < CL_WORDS; w++) {
+                    uint64_t exp = faw_word(key, r, w);
+                    uint64_t got = line[w];
+                    if (got != exp) {
+                        log_error(ctx->thread_id, "FAWStorm",
+                                  (uint64_t)(win_off + r * DRAM_ROW + col + w * 8),
+                                  exp, got);
+                        err++;
+                    }
+                }
+                bytes_iter += CACHE_LINE;
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+fawstorm_done:;
+
+    ctx->errors += err;
+    return err;
+}
+
 /* --- TLBStress -------------------------------------------------------------
  * Stresst den TLB durch Zugriffe auf viele verschiedene 4K-Pages.
  * Bei großem RAM überschreitet der Buffer die TLB-Kapazität bei weitem
@@ -3418,6 +3586,505 @@ writestorm_done:;
     return err;
 }
 
+
+/* =========================================================================
+ * v0.8.0 -- Signalintegritaet (SSOStorm) und Lasttransienten (LoadStep)
+ *
+ * Gemeinsame Musterbasis der beiden Tests. Jeder Test vor v0.8.0 schreibt
+ * xorshift-Zufallsdaten oder index-abgeleitete Muster - auf Bit-Ebene ist
+ * das der DURCHSCHNITTSFALL (im Mittel kippt die Haelfte der DQ-Leitungen
+ * je Beat), nie der elektrische Worst Case. Genau deshalb arbeiten
+ * TM5/anta777-Configs mit festen Mustern statt mit einem RNG: alles was
+ * VDDQ, VDDIO, Drive Strength und Termination betrifft, wird von
+ * Zufallsdaten nur zufaellig getroffen.
+ *
+ * DDR5-Geometrie, auf die die Muster ausgelegt sind: ein Sub-Channel ist
+ * 32 Bit breit, eine 64-Byte-Cacheline geht als BL16 ueber den Bus, also
+ * 16 Beats zu je 4 Byte. Ein uint64_t deckt damit exakt zwei
+ * aufeinanderfolgende Beats ab - auf Little-Endian sind die niederwertigen
+ * 32 Bit der zeitlich fruehere Beat. Ein Muster, das pro uint64_t zwischen
+ * unterer und oberer Haelfte wechselt, laesst also auf dem realen Bus jede
+ * DQ-Leitung bei JEDEM Beat kippen.
+ *
+ * BEWUSSTE EINSCHRAENKUNG: innerhalb einer Phase ist der geschriebene Wert
+ * (ausser in Phase 2) fuer alle Woerter identisch. Ein reiner
+ * ADRESS-Fehler (Zugriff landet in der falschen Zeile/Bank, Daten selbst
+ * intakt) faellt hier daher NICHT auf - dafuer sind BitReversal, TwoLane
+ * und DepChain da, deren Erwartungswert vom Index abhaengt. SSOStorm
+ * zielt ausschliesslich auf die elektrische Seite; das Muster dafuer
+ * index-abhaengig zu machen wuerde genau die Eigenschaft zerstoeren, um
+ * die es geht (gleichzeitiges Schalten ALLER Leitungen).
+ * ========================================================================= */
+
+#define SSO_PHASES 4
+
+static inline uint64_t sso_word(int phase, size_t line)
+{
+    switch (phase) {
+    case 0:
+        /* Solid: Beat n = 0x00000000, Beat n+1 = 0xFFFFFFFF. Alle 32 DQ
+         * kippen bei jedem Beat -> maximaler Schaltstrom (SSO/Ground
+         * Bounce), der elektrische Worst Case schlechthin. */
+        return 0xFFFFFFFF00000000ULL;
+    case 1:
+        /* Wie 0, aber um einen Beat versetzt: die Umschaltflanke liegt
+         * damit an der anderen Position relativ zum Burst-Start (Preamble/
+         * Postamble sehen ein anderes Bild). */
+        return 0x00000000FFFFFFFFULL;
+    case 2: {
+        /* Crosstalk-Opfer: EINE DQ-Leitung wird konstant auf 0 gehalten,
+         * die 31 Nachbarn schalten mit vollem Hub. Uebersprechen aus den
+         * Nachbarleitungen ist damit das einzige, was das Opfer-Bit
+         * kippen kann. Die Opfer-Leitung rotiert ueber den Line-Index,
+         * damit alle 32 Positionen drankommen - das ist zugleich die
+         * einzige Phase mit adressabhaengigem Erwartungswert. */
+        uint32_t victim = (uint32_t)(line & 31);
+        uint32_t hi     = 0xFFFFFFFFu & ~(1u << victim);
+        return ((uint64_t)hi << 32);
+    }
+    default:
+        /* Anti-DBI/Schachbrett: pro Beat sind exakt 16 der 32 Bit gesetzt,
+         * trotzdem kippen alle 32 zwischen den Beats. Write-DBI hat damit
+         * keine Mehrheit, an der es die Zahl der schaltenden Leitungen
+         * reduzieren koennte - die Invertierungslogik laeuft genau an
+         * ihrer Entscheidungsschwelle. Im Array ist es zugleich das
+         * klassische Schachbrettmuster (Zell-zu-Zell-Kopplung). */
+        return 0xAAAAAAAA55555555ULL;
+    }
+}
+
+static const char *sso_phase_name(int phase)
+{
+    switch (phase) {
+    case 0:  return "SSOSolid";
+    case 1:  return "SSOSolidInv";
+    case 2:  return "SSOVictim";
+    default: return "SSOCheck";
+    }
+}
+
+/* --- SSOStorm --------------------------------------------------------------
+ * Worst-Case-Schaltmuster auf dem DQ-Bus: NT-Store-Flut mit den vier
+ * sso_word()-Mustern, danach Read-Back-Verifikation. Aufbau bewusst
+ * identisch zu WriteStorm (gleicher Zugriffspfad, gleiche Fenstergroesse) -
+ * der einzige Unterschied ist das Bitmuster, damit ein Fehler hier
+ * eindeutig der Signalintegritaet zuzuordnen ist und nicht der
+ * Zugriffsart.
+ *
+ * NT-Stores statt normaler Stores, weil nur so garantiert ist, dass das
+ * Muster den Bus auch wirklich in dieser Form erreicht: ein normaler Store
+ * laeuft ueber RFO + Write-Back und mischt Lesetransfers dazwischen.
+ *
+ * Jede Iteration schreibt das Muster und anschliessend sein Komplement
+ * (inv-Schleife), damit jede Zelle beide Zustaende sieht.
+ * ---------------------------------------------------------------------- */
+static uint64_t test_ssostorm(ThreadCtx *ctx)
+{
+    uint64_t *p   = (uint64_t *)ctx->buf;
+    size_t    n   = ctx->size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+    if (n < CL_WORDS) { ctx->errors += err; return err; }
+
+    do {
+        int      phase      = (int)(iter % SSO_PHASES);
+        uint64_t bytes_iter = 0;
+        size_t   i;
+
+        for (int inv = 0; inv < 2 && !g_stop; inv++) {
+            /* Phase 1: NT-Store-Flut mit dem Worst-Case-Muster */
+            for (i = 0; i < n; i++) {
+                /* C-11-Muster: maskierter Mid-Loop-Deadline-Check. */
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto ssostorm_done;
+                }
+                uint64_t val = sso_word(phase, i / CL_WORDS);
+                if (inv) val = ~val;
+                _mm_stream_si64((long long *)(p + i), (long long)val);
+                bytes_iter += sizeof(uint64_t);
+            }
+            _mm_sfence();
+            _mm_mfence();
+
+            /* Phase 2: Read-Back. NT-Stores haben den Cache umgangen, die
+             * Lines kommen daher aus dem DRAM zurueck - kein Flush noetig. */
+            for (i = 0; i < n && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto ssostorm_done;
+                }
+                uint64_t exp = sso_word(phase, i / CL_WORDS);
+                if (inv) exp = ~exp;
+                uint64_t got = *(volatile uint64_t *)(p + i);
+                if (got != exp) {
+                    /* Phasenname statt "SSOStorm": die vier Muster zeigen
+                     * unterschiedliche Ursachen an (Schaltstrom vs.
+                     * Uebersprechen vs. DBI-Schwelle) und haben deshalb
+                     * eigene DIAGNOSIS[]-Eintraege - gleiches Vorgehen wie
+                     * bei TwoLaneHi/Lo und SeqStormInv. */
+                    log_error(ctx->thread_id, sso_phase_name(phase),
+                              (uint64_t)i * 8, exp, got);
+                    err++;
+                }
+                bytes_iter += sizeof(uint64_t);
+            }
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+ssostorm_done:;
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- LoadStep --------------------------------------------------------------
+ * Lastsprung-Test gegen das Power Delivery des Moduls.
+ *
+ * Jeder andere Test in RAMpage ist Steady-State: der PMIC auf dem DDR5-Modul
+ * hat sich nach wenigen Millisekunden auf die anliegende Last eingeregelt,
+ * VDD/VDDQ stehen dann stabil (wenn auch abgesenkt). Der Fehlermodus, den
+ * das nie trifft, ist der TRANSIENTE: springt die Last innerhalb weniger
+ * Mikrosekunden von 0 auf volle Schreiblast, folgt der Regler nicht schnell
+ * genug und die Spannung bricht kurzzeitig ein (Undershoot). Bei knapp
+ * eingestelltem VDDQ ist genau dieser Einbruch der Moment, in dem Daten
+ * kippen.
+ *
+ * Umsetzung: Rechteck-Lastprofil mit 50% Tastverhaeltnis, Periode pro
+ * Iteration durchgestimmt (50us..1ms = 20kHz..1kHz), um die Regelschleife
+ * des PMIC und die Resonanz der Modul-Entkopplung zu treffen statt nur eine
+ * einzelne Frequenz zu erwischen. Waehrend der Burst-Phase laeuft die
+ * NT-Store-Flut mit dem SSO-Worst-Case-Muster (maximaler Schaltstrom, siehe
+ * sso_word()), waehrend der Idle-Phase wird der Speicher NICHT angefasst.
+ *
+ * SYNCHRONISATION OHNE BARRIER -- wichtig: der Lastsprung wirkt nur, wenn
+ * ALLE Threads gleichzeitig springen; einzeln versetzt mitteln sie sich zu
+ * konstanter Last weg. Die naheliegende Loesung (pthread_barrier) ist hier
+ * bewusst NICHT verwendet: genau daran ist die alte ShareStorm-Version
+ * gescheitert (Teilnehmerzahl != tatsaechliche Worker-Zahl -> Threads
+ * verlassen die Barrier unsynchron -> False Positives, siehe ausfuehrlichen
+ * Kommentar bei test_sharingstorm()). Stattdessen leitet jeder Thread seine
+ * Phase aus der ABSOLUTEN Monotonic Clock ab: fmod(now, period) < period/2
+ * ist fuer alle Threads zur selben Zeit wahr, ganz ohne gemeinsamen
+ * Zustand, ohne Teilnehmerzahl und ohne Deadlock-Risiko beim
+ * Deadline-Ausstieg. Die Threads koennen sich dadurch prinzipbedingt nicht
+ * gegenseitig verklemmen, und da jeder Thread ausschliesslich in seinem
+ * eigenen, disjunkten ctx->buf arbeitet, kann eine Fehlsynchronisation
+ * hier auch keine False Positives erzeugen.
+ *
+ * Der Durchsatz liegt bauartbedingt bei etwa der Haelfte von SSOStorm
+ * (50% Tastverhaeltnis) - das ist erwartet und kein Bug.
+ * ---------------------------------------------------------------------- */
+
+/* Halbe Periode = Burst-Dauer. Untergrenze 50us bewusst nicht kleiner: bei
+ * kuerzeren Fenstern dominiert der Overhead des Chunk-Rhythmus (siehe
+ * LOADSTEP_CHUNK_WORDS) die Flanke, der Lastsprung wird dann weich statt
+ * steil. */
+static const long LOADSTEP_PERIODS_NS[] = {
+    50000L, 100000L, 200000L, 500000L, 1000000L
+};
+#define LOADSTEP_N_PERIODS ((int)(sizeof(LOADSTEP_PERIODS_NS)/sizeof(LOADSTEP_PERIODS_NS[0])))
+
+/* NT-Stores zwischen zwei Uhrzeit-Abfragen. 256 Woerter = 2 KiB, bei
+ * realistischer Schreibrate deutlich unter 1us - fein genug, um die
+ * 25us-Flanke der schnellsten Periode sauber zu treffen, grob genug, damit
+ * clock_gettime() nicht die Haelfte der Burst-Zeit frisst. */
+#define LOADSTEP_CHUNK_WORDS 256
+
+/* Dauer der Lastsprung-Phase je Iteration, danach wird verifiziert. */
+#define LOADSTEP_ITER_SECS   0.25
+
+static uint64_t test_loadstep(ThreadCtx *ctx)
+{
+    size_t win_off, win_size;
+    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
+    size_t    n   = win_size / sizeof(uint64_t);
+    uint64_t  err = 0, iter = 0;
+
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+    if (n < LOADSTEP_CHUNK_WORDS) { ctx->errors += err; return err; }
+
+    do {
+        long   period_ns = LOADSTEP_PERIODS_NS[iter % LOADSTEP_N_PERIODS];
+        double period    = (double)period_ns / 1e9;
+        double half      = period / 2.0;
+        int    phase     = (int)(iter % SSO_PHASES);
+
+        uint64_t bytes_iter = 0;
+        size_t   idx        = 0;   /* Schreibposition im Fenster           */
+        size_t   written    = 0;   /* insgesamt geschriebene Woerter        */
+        double   t_end      = now_secs() + LOADSTEP_ITER_SECS;
+        size_t   i;
+
+        /* --- Lastsprung-Phase ------------------------------------------ */
+        while (!g_stop) {
+            double now = now_secs();
+            if (now >= t_end) break;
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto loadstep_done;
+            }
+
+            if (fmod(now, period) < half) {
+                /* Burst: volle NT-Store-Last mit maximalem Schaltstrom */
+                for (size_t k = 0; k < LOADSTEP_CHUNK_WORDS; k++) {
+                    uint64_t val = sso_word(phase, idx / CL_WORDS);
+                    _mm_stream_si64((long long *)(p + idx), (long long)val);
+                    if (++idx >= n) idx = 0;
+                }
+                _mm_sfence();
+                written    += LOADSTEP_CHUNK_WORDS;
+                bytes_iter += LOADSTEP_CHUNK_WORDS * sizeof(uint64_t);
+            } else {
+                /* Idle: KEIN Speicherzugriff - das ist der halbe Test. */
+                _mm_pause();
+            }
+        }
+        _mm_sfence();
+        _mm_mfence();
+
+        /* --- Verifikation ---------------------------------------------- */
+        /* idx startet jede Iteration bei 0 und laeuft zyklisch weiter -
+         * beschrieben (ggf. mehrfach, aber immer mit demselben positions-
+         * abhaengigen Wert) ist damit genau das Praefix [0, min(written, n)). */
+        size_t vn = (written < n) ? written : n;
+
+        /* Die Verify-Reads der VORIGEN Iteration liegen noch im Cache; die
+         * NT-Stores oben haben sie zwar invalidiert, aber nur fuer die
+         * tatsaechlich beschriebenen Lines. Flush deshalb ueber den ganzen
+         * zu pruefenden Bereich, sonst liest die Verifikation ggf. eine
+         * Cache-Kopie statt der DRAM-Zelle. */
+        flush_buffer((const uint8_t *)p, vn * sizeof(uint64_t));
+
+        for (i = 0; i < vn && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto loadstep_done;
+            }
+            uint64_t exp = sso_word(phase, i / CL_WORDS);
+            uint64_t got = *(volatile uint64_t *)(p + i);
+            if (got != exp) {
+                log_error(ctx->thread_id, "LoadStep",
+                          (uint64_t)(win_off + i * 8), exp, got);
+                err++;
+            }
+            bytes_iter += sizeof(uint64_t);
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+loadstep_done:;
+
+    ctx->errors += err;
+    return err;
+}
+
+/* --- MaskWr ----------------------------------------------------------------
+ * Partielle Writes: der Pfad, den kein anderer Test betritt.
+ *
+ * Ein normaler Store aus dem Userspace erzeugt NIE einen partiellen
+ * DRAM-Write - er laedt die Line per RFO und schreibt sie spaeter komplett
+ * zurueck. Auch WriteStorm/SeqStorm erzeugen keine: deren NT-Stores laufen
+ * sequenziell durch den Speicher, der Write-Combining-Buffer fuellt sich
+ * dabei immer vollstaendig und wird als ganze 64-Byte-Line evakuiert.
+ *
+ * Hier wird pro Cacheline gezielt genau EIN Wort per NT-Store beschrieben
+ * und sofort mit sfence herausgedrueckt. Der WC-Buffer ist zu diesem
+ * Zeitpunkt nur teilbefuellt, der Transfer geht damit als partieller Write
+ * mit Byte-Enables auf den Bus. Fuer DDR5 ist das der teure Sonderfall:
+ * das On-Die-ECC schuetzt ein komplettes Codewort, ein Teil-Write zwingt
+ * den Baustein daher zu einem internen Read-Modify-Write, um das ECC-Wort
+ * neu zu berechnen. Das ist ein eigener, deutlich zeitkritischerer Pfad als
+ * jeder Voll-Line-Write.
+ *
+ * Die Verifikation prueft nicht nur das Zielwort, sondern ausdruecklich
+ * auch die sieben NICHT beschriebenen Woerter derselben Line: genau deren
+ * Beschaedigung waere das Symptom eines fehlgeschlagenen Byte-Maskierungs-
+ * bzw. ECC-RMW-Zyklus.
+ *
+ * Rotierend ueber die Iterationen: Zielwort-Position (0-7) und Maskenbreite
+ * (8 Byte per _mm_stream_si64 bzw. 4 Byte per _mm_stream_si32), damit alle
+ * Byte-Lane-Positionen drankommen.
+ *
+ * Das sfence je Line deckelt den Durchsatz hart (jeder Store wird einzeln
+ * herausgedrueckt statt kombiniert) - niedrige GB/s sind hier erwartet und
+ * kein Bug, analog zu RefreshStr.
+ *
+ * MASKWR_ROUNDS: die Teil-Write-Phase laeuft mehrfach je Setup. Ohne das
+ * dominieren Grundmuster-Pass (64 B/Line schreiben) und Verify-Pass
+ * (64 B/Line lesen) die Laufzeit voellig - im ersten Messlauf lag der Test
+ * dadurch bei 19 GB/s, also nahe an normaler Voll-Line-Bandbreite, und die
+ * partiellen Writes, um die es geht, waren nur eine Randerscheinung. Jede
+ * Runde schreibt einen anderen Wert (round-abhaengiger Salt), verifiziert
+ * wird gegen die zuletzt VOLLSTAENDIG geschriebene Runde.
+ * ---------------------------------------------------------------------- */
+#define MASKWR_ROUNDS 8
+static inline uint64_t maskwr_base(uint64_t key, size_t line, size_t word)
+{
+    uint64_t x = key ^ ((uint64_t)line * 0x9E3779B97F4A7C15ULL)
+                     ^ ((uint64_t)word * 0xBF58476D1CE4E5B9ULL);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    return x;
+}
+
+static inline uint64_t maskwr_over(uint64_t key, size_t line, int round)
+{
+    /* Deutlich anderes Bitbild als maskwr_base(), damit ein nicht
+     * ausgefuehrter oder an der falschen Stelle gelandeter Teil-Write
+     * garantiert auffaellt. `round` geht mit ein, damit jede der
+     * MASKWR_ROUNDS Runden einen anderen Wert an dieselbe Stelle schreibt -
+     * sonst waere ab Runde 2 nicht mehr unterscheidbar, ob der Teil-Write
+     * ueberhaupt noch ausgefuehrt wurde. */
+    uint64_t x = ~key ^ ((uint64_t)line * 0xD6E8FEB86659FD93ULL)
+                      ^ ((uint64_t)round * 0x94D049BB133111EBULL);
+    x ^= x >> 32; x *= 0xD6E8FEB86659FD93ULL;
+    x ^= x >> 29;
+    return x;
+}
+
+static uint64_t test_maskwrite(ThreadCtx *ctx)
+{
+    size_t win_off, win_size;
+    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
+    uint64_t  err = 0, iter = 0;
+
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+    size_t lines = win_size / CACHE_LINE;
+    if (lines < 2) { ctx->errors += err; return err; }
+
+    do {
+        uint64_t key    = ctx->seed ^ (iter * 0x4D3A5F1200BEEF00ULL)
+                                    ^ ((uint64_t)ctx->thread_id << 40);
+        size_t   tgt    = (size_t)(iter % CL_WORDS);        /* Zielwort in der Line */
+        int      narrow = (int)((iter / CL_WORDS) & 1);     /* 4-Byte- statt 8-Byte-Maske */
+        uint64_t bytes_iter = 0;
+        size_t   l, w;
+
+        /* --- Phase 1: Grundmuster in die komplette Line ----------------- */
+        for (l = 0; l < lines; l++) {
+            if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto maskwrite_done;
+            }
+            uint64_t *line = p + l * CL_WORDS;
+            for (w = 0; w < CL_WORDS; w++)
+                line[w] = maskwr_base(key, l, w);
+            bytes_iter += CACHE_LINE;
+        }
+        /* Alles ins DRAM zurueckschreiben und den Cache raeumen: der
+         * partielle Write unten wirkt nur, wenn die Line NICHT im Cache
+         * liegt - sonst faengt der Cache ihn ab und es entsteht am Bus
+         * ueberhaupt kein Teil-Transfer. */
+        flush_buffer((const uint8_t *)p, lines * CACHE_LINE);
+
+        /* --- Phase 2: je Line genau EIN Wort per NT-Store + sfence ------
+         * MASKWR_ROUNDS Durchgaenge, jeder mit eigenem Wert. `done_round`/
+         * `done_lines` halten fest, wie weit der letzte (ggf. durch die
+         * Deadline abgebrochene) Durchgang gekommen ist - die Verifikation
+         * unten braucht das, um pro Line den richtigen Erwartungswert zu
+         * bilden. Ohne diese Buchfuehrung meldete ein Abbruch mitten in
+         * einer Runde die noch nicht erreichten Lines faelschlich als
+         * Fehler (False Positives). */
+        int    done_round = -1;   /* letzte vollstaendig geschriebene Runde */
+        size_t done_lines = 0;    /* Lines mit Wert aus done_round + 1      */
+        int    aborted    = 0;
+
+        for (int round = 0; round < MASKWR_ROUNDS && !g_stop && !aborted; round++) {
+            for (l = 0; l < lines; l++) {
+                if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    done_lines = l;
+                    aborted    = 1;
+                    break;
+                }
+                uint64_t  val  = maskwr_over(key, l, round);
+                uint64_t *slot = p + l * CL_WORDS + tgt;
+
+                if (narrow)
+                    _mm_stream_si32((int *)slot, (int)(uint32_t)val);
+                else
+                    _mm_stream_si64((long long *)slot, (long long)val);
+
+                /* Erzwingt die Evakuierung des nur teilbefuellten
+                 * WC-Buffers - ohne das wuerden mehrere Teil-Stores
+                 * zusammengefasst und der Transfer waere am Ende doch
+                 * wieder (fast) vollstaendig. */
+                _mm_sfence();
+                bytes_iter += narrow ? 4 : 8;
+            }
+            if (!aborted) { done_round = round; done_lines = 0; }
+        }
+        _mm_mfence();
+
+        /* Nichts geschrieben (Abbruch in Runde 0 vor der ersten Line) ->
+         * es gibt keinen sinnvollen Erwartungswert fuer das Zielwort. */
+        if (done_round < 0 && done_lines == 0) {
+            __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+            goto maskwrite_done;
+        }
+
+        /* --- Phase 3: Zielwort UND unberuehrte Nachbarn pruefen --------- */
+        flush_buffer((const uint8_t *)p, lines * CACHE_LINE);
+        for (l = 0; l < lines && !g_stop; l++) {
+            if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto maskwrite_done;
+            }
+            uint64_t *line = p + l * CL_WORDS;
+            /* Lines vor done_lines tragen bereits den Wert der angefangenen
+             * Runde done_round+1, alle uebrigen den von done_round. */
+            int       vround = (l < done_lines) ? (done_round + 1) : done_round;
+            uint64_t  val    = maskwr_over(key, l, vround);
+
+            for (w = 0; w < CL_WORDS; w++) {
+                uint64_t exp = maskwr_base(key, l, w);
+                /* vround < 0: diese Line hat in Phase 2 nie einen Teil-Write
+                 * gesehen (Abbruch mitten in Runde 0) - dann steht auch im
+                 * Zielwort noch unveraendert das Grundmuster. */
+                if (w == tgt && vround >= 0) {
+                    if (narrow)
+                        /* Little-Endian: _mm_stream_si32 hat genau die
+                         * unteren 4 Byte des Wortes ersetzt, die oberen 4
+                         * muessen unveraendert das Grundmuster zeigen. */
+                        exp = (exp & 0xFFFFFFFF00000000ULL)
+                            | (uint64_t)(uint32_t)val;
+                    else
+                        exp = val;
+                }
+                uint64_t got = *(volatile uint64_t *)(line + w);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "MaskWr",
+                              (uint64_t)(win_off + (l * CL_WORDS + w) * 8),
+                              exp, got);
+                    err++;
+                }
+            }
+            bytes_iter += CACHE_LINE;
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+maskwrite_done:;
+
+    ctx->errors += err;
+    return err;
+}
 
 /* --- BusTurnaround ---------------------------------------------------------
  * Stresst tRDWR und tWRRD: den Switching-Delay zwischen Read- und Write-
@@ -4705,6 +5372,16 @@ static const struct {
     /* --- Hardest: full-path stress, dependent access, y-cruncher class --- */
     { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain     },
     { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase     },
+    /* --- v0.8.0: Signalintegritaet und Lasttransienten. Bewusst weit vorn:
+     * beide greifen die elektrische Seite an (Schaltstrom, Uebersprechen,
+     * Spannungseinbruch bei Lastsprung), die vor v0.8.0 von KEINEM Test
+     * gezielt getroffen wurde - alle anderen schreiben Zufalls- oder
+     * Indexmuster (Durchschnittsfall auf Bit-Ebene) und arbeiten im
+     * Steady-State. Die Einstufung als zweit-/dritthaertester Test ist
+     * zunaechst begruendet geschaetzt, nicht wie bei den FCLK-Tests per
+     * perf-Counter gemessen (siehe RAMpage_status.md). --- */
+    { "SSOStorm",   "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssostorm },
+    { "LoadStep",   "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)", test_loadstep },
     /* --- Mid: temperature-sensitive, refresh margin -- laut User-Temperatur-
      * Tracking liegt das thermische Peak direkt nach DepChain/PtrChase,
      * RefreshStr (Retention-Fehler sind temperaturabhaengig) daher hier
@@ -4716,7 +5393,7 @@ static const struct {
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict   },
     { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm   },
     /* --- Infinity Fabric / FCLK stress -- die 3 haertesten stehen vor
-     * BusTurn und liegen damit in Quick & Dirty (Index 0-11), die 2
+     * BusTurn und liegen damit in Quick & Dirty (jetzt Index 0-13), die 2
      * schwaecheren dahinter, damit Quick & Dirty nur 3 statt 5 FCLK-Tests
      * enthaelt.
      * v0.7.3: die urspruengliche Einstufung (FabChain/LLCThrash/ShareStorm
@@ -4729,11 +5406,10 @@ static const struct {
      * Store-Last, aber 98% davon loest der gemeinsame L3 auf, ohne den
      * Fabric je zu kreuzen). Positionen daher getauscht: FabChain<->
      * FabricFld, ShareStorm<->ProdCons (LLCThrash bleibt, war schon
-     * vorher der Staerkste). Die Test-INDIZES 8/9/10/12/13 als FCLK-Menge
-     * (is_fclk_test()) bleiben unveraendert -- es aendert sich nur, welcher
-     * Testname an welchem Index haengt. Bricht die Vergleichbarkeit mit
-     * Logs/CSVs von vor v0.7.3 (dort war Index 8 FabChain, jetzt
-     * FabricFld) -- auf ausdruecklichen Wunsch des Users. --- */
+     * vorher der Staerkste).
+     * v0.8.0: durch SSOStorm/LoadStep davor verschiebt sich die FCLK-Menge
+     * von {8,9,10,12,13} auf {10,11,12,14,15} (is_fclk_test()). Die
+     * relative Reihenfolge der fuenf untereinander bleibt unveraendert. --- */
     { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood  },
     { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash    },
     { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons     },
@@ -4741,6 +5417,13 @@ static const struct {
     { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround},
     { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain  },
     { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm },
+    /* --- v0.8.0: Aktivierungsrate und partielle Writes. FAWStorm vor den
+     * uebrigen Row-Tests (BankConfl/RowCross), weil er dieselben Timings
+     * mit einer um Faktor 64 hoeheren ACT-Rate je uebertragenem Byte
+     * angeht; MaskWr direkt dahinter, da er als einziger Test ueberhaupt
+     * partielle DRAM-Writes erzeugt. --- */
+    { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm     },
+    { "MaskWr",     "Partial-line writes — byte masking / on-die-ECC RMW path",   test_maskwrite    },
     { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress   },
     { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress   },
     { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict },
@@ -4752,6 +5435,7 @@ static const struct {
     { "Random",     "Pseudo-random data (new seed each iter)",                    test_random       },
     /* --- Lightest --- */
 };
+
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
 
 /* v5.4: Pro-Test-Zusammenfassung fuer die abschliessende Ergebnistabelle,
@@ -4864,7 +5548,7 @@ static void print_preset_line(const char *num, const char *name, int ntests,
     printf("\n");
 }
 
-/* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 23 aktiv
+/* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 27 aktiv
  * sind) oder eine Komma-Liste der aktiven Indizes -- als Default-Anzeige
  * im "Edit Settings"-Dialog, damit man sieht, was man gerade überschreibt. */
 static void format_test_mask(const int *mask, char *buf, size_t buflen)
@@ -4892,7 +5576,11 @@ static void format_test_mask(const int *mask, char *buf, size_t buflen)
  * uebereinstimmen. */
 static int is_fclk_test(int idx)
 {
-    static const int fclk[] = { 8, 9, 10, 12, 13 };
+    /* v0.8.0: von {8,9,10,12,13} auf {10,11,12,14,15} verschoben -- die
+     * fuenf Tests selbst sind unveraendert, davor stehen jetzt nur zwei
+     * weitere (SSOStorm, LoadStep). Weiterhin bewusst eine explizite,
+     * nicht zusammenhaengende Liste statt einer Bereichspruefung. */
+    static const int fclk[] = { 10, 11, 12, 14, 15 };
     for (size_t i = 0; i < sizeof(fclk) / sizeof(fclk[0]); i++)
         if (fclk[i] == idx) return 1;
     return 0;
@@ -5011,11 +5699,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
-        print_preset_line("1", "Quick & Dirty",        12, "0-11",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
-        print_preset_line("2", "Standard Test",     23, "0-22",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
-        print_preset_line("3", "Overnight Burn-In", 23, "0-22",     600,               3, strcmp(active_preset, "Overnight Burn-In") == 0);
-        print_preset_line("4", "FCLK Tests",         5, "8-10,12-13",  DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
-        print_preset_line("5", "Non-FCLK Tests",    18, "0-7,11,14-22",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
+        print_preset_line("1", "Quick & Dirty",     14, "0-13",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
+        print_preset_line("2", "Standard Test",     27, "0-26",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
+        print_preset_line("3", "Overnight Burn-In", 27, "0-26",     600,               3, strcmp(active_preset, "Overnight Burn-In") == 0);
+        print_preset_line("4", "FCLK Tests",         5, "10-12,14-15", DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
+        print_preset_line("5", "Non-FCLK Tests",    22, "0-9,13,16-26",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -5034,11 +5722,14 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = ungueltig */
 
         switch (choice) {
-        case 1: /* Quick & Dirty: die 12 härtesten Tests, Index 0-11, 120s, 2 Passes */
+        case 1: /* Quick & Dirty: die 14 härtesten Tests, Index 0-13, 120s, 2 Passes.
+                 * v0.8.0: war 0-11 (12 Tests) -- durch SSOStorm/LoadStep zwei
+                 * mehr, die Obergrenze wandert mit, damit weiterhin genau die
+                 * 3 haertesten FCLK-Tests enthalten sind (jetzt 10,11,12). */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 11);
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 13);
             active_preset = "Quick & Dirty";
             continue;
         case 2: /* Standard Test: alle Tests, Standard-Passes */
@@ -5055,7 +5746,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Overnight Burn-In";
             continue;
-        case 4: /* Die 5 FCLK-Tests (Index 8,9,10,12,13), 2 Passes */
+        case 4: /* Die 5 FCLK-Tests (Index 10,11,12,14,15), 2 Passes */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = DEFAULT_TEST_SECS;
