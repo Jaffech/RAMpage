@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.7.4"
+#define RAMPAGE_VERSION "0.7.5"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1470,109 +1470,104 @@ static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
  * wuerde. Sub-Varianten (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) sind deshalb
  * explizit mit aufgefuehrt statt ueber Prefix abgeleitet.
  *
- * Loesung ist in 4 Unterkategorien aufgeteilt:
+ * Loesung ist in 3 Unterkategorien aufgeteilt:
  *   timings    - welche Timing(s) ggf. Schuld sind
  *   voltages   - welche Spannungen ggf. angepasst werden koennen
  *   misc       - Sonstiges (FCLK, Kuehlung, etc.)
- *   resistance - welche Widerstaende (RTT/ProcODT etc.) ggf. angepasst werden koennen
  *
- * Aktueller Stand: nur "timings" ist befuellt (1:1 aus der bisherigen
- * einzelnen Loesungs-Spalte uebernommen). voltages/misc/resistance sind
- * bewusst noch leer ("") - Platzhalter, bis die detaillierte Tabelle
- * (Primary/Secondary Timings, Voltages, Drive Strength, Signal Conditioning,
- * Termination, Fabric, Cooling) final ist. Ein leeres Feld wird in der
- * Ausgabe als "-" dargestellt. */
+ * Eine vierte Kategorie "resistance" (RTT/ProcODT etc.) gab es zwischenzeitlich,
+ * wurde aber wieder entfernt -- zu individuell vom jeweiligen Board/IC
+ * abhaengig, um dafuer sinnvolle pauschale Vorschlaege zu machen. */
 typedef struct {
     const char *name;
     const char *cause;
     const char *timings;
     const char *voltages;
     const char *misc;
-    const char *resistance;
 } DiagEntry;
 
 static const DiagEntry DIAGNOSIS[] = {
     { "DepChain",     "Latency marginal",
                        "tCL +2 / tRCD +1",
-                       "", "", "" },
+                       "VDD(Q) +0.02V", "" },
     { "PtrChase",     "Latency marginal",
                        "tCL +2 / tRCD +1",
-                       "", "", "" },
+                       "VDD(Q) +0.02V", "" },
     { "BitReversal",  "Address-bit error, dual-channel interleave issue",
                        "tRRD_S/tRRD_L +2 and tFAW +8",
-                       "Slightly raise VDDIO/VDD(Q)", "", "" },
+                       "VDDIO +0.02V", "" },
     { "RMWStorm",     "Write-combining buffer error",
                        "tWR +6",
-                       "", "", "" },
+                       "", "" },
     { "HammerStorm",  "IMC command-queue overflow",
                        "tRRD_S/tRRD_L +2 and tFAW +8",
-                       "", "", "" },
+                       "", "" },
     { "CacheEvict",   "Write-back timing issue",
                        "tWTR_S +2 / tWTR_L +2",
-                       "", "", "" },
+                       "", "" },
     { "WriteStorm",   "IMC write-queue overflow under sustained write pressure",
                        "tWR +6",
-                       "", "", "" },
+                       "", "" },
     { "FabricFld",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
-                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
     { "ProdCons",     "FCLK marginal - Fabric unstable/in error correction",
                        "",
-                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
     { "FabChain",     "FCLK marginal - retry capacity exceeded",
                        "",
-                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
     { "LLCThrash",    "FCLK marginal - retry capacity exceeded",
                        "",
-                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
     { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
                        "",
-                       "Raise VDDCR_SOC", "Lower FCLK clock", "" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
     { "RefreshStr",   "Retention (temperature-dependent)",
                        "tREFI -5000",
-                       "", "Lower RAM temperature (airflow)", "" },
+                       "", "Lower RAM temperature (airflow)" },
     { "BusTurn",      "Bus collision on direction switch",
                        "tRDWR / tWRRD +2",
-                       "", "", "" },
+                       "", "" },
     { "RdRdStr",      "Bus collision on tightly consecutive reads (sub-channel/rank switch)",
                        "tRDRD_SC/SCL/SD/DD +1",
-                       "", "", "" },
+                       "", "" },
     { "WrWrStr",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
                        "tWRWR_SC/SCL/SD/DD +1",
-                       "", "", "" },
+                       "", "" },
     { "BankConfl",    "Precharge/activate cycle too short under repeated access to the same bank",
                        "tRP/tRAS +1 and tRC +1/2",
-                       "", "", "" },
+                       "", "" },
     { "TLBStress",    "General data corruption under combined page-walk + data access",
                        "tCL/tRCD/tRP +1",
-                       "Slightly raise VDD(Q)", "", "" },
+                       "VDD(Q) +0.02V", "" },
     { "SeqStorm",     "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
                        "tRFC +15",
-                       "", "", "" },
+                       "", "" },
     { "SeqStormInv",  "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
                        "tRFC +15",
-                       "", "", "" },
+                       "", "" },
     { "RowCross",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
                        "tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8",
-                       "", "", "" },
+                       "", "" },
     { "TwoLaneHi",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+                       "Slightly raise VDDQ/VDDIO_MEM", "" },
     { "TwoLaneLo",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+                       "Slightly raise VDDQ/VDDIO_MEM", "" },
     { "TwoLaneSwHi",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+                       "Slightly raise VDDQ/VDDIO_MEM", "" },
     { "TwoLaneSwLo",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "", "" },
+                       "Slightly raise VDDQ/VDDIO_MEM", "" },
     { "Hammer",       "Refresh marginal (retention) under isolated hammering",
                        "tREFI -5000",
-                       "", "Lower RAM temperature (airflow)", "" },
+                       "", "Lower RAM temperature (airflow)" },
     { "Random",       "General data corruption, broad timing spectrum",
                        "Loosen primary timings and retest individual tests",
-                       "Slightly raise VDD/VDDQ", "", "" },
+                       "Slightly raise VDD/VDDQ", "" },
 };
 #define NUM_DIAGNOSIS (sizeof(DIAGNOSIS) / sizeof(DIAGNOSIS[0]))
 
@@ -1647,7 +1642,6 @@ static void log_error(int tid, const char *name, uint64_t off,
         const char *timings    = diag ? dash_if_empty(diag->timings)    : "-";
         const char *voltages   = diag ? dash_if_empty(diag->voltages)   : "-";
         const char *misc       = diag ? dash_if_empty(diag->misc)       : "-";
-        const char *resistance = diag ? dash_if_empty(diag->resistance) : "-";
 
         /* v5.5: stdout explizit flushen, BEVOR wir auf stderr schreiben --
          * stellt sicher, dass ein evtl. noch unter dem Mutex haengender,
@@ -1680,10 +1674,9 @@ static void log_error(int tid, const char *name, uint64_t off,
                 "         Timings   : %s\n"
                 "         Voltages  : %s\n"
                 "         Misc      : %s\n"
-                "         Resistance: %s\n"
                 "       Log     : %s\n"
                 "\033[0m",
-                cause, timings, voltages, misc, resistance, g_logpath);
+                cause, timings, voltages, misc, g_logpath);
         fflush(stderr);
 
         if (g_logfile) {
@@ -1694,10 +1687,9 @@ static void log_error(int tid, const char *name, uint64_t off,
                     "       Possible fix:\n"
                     "         Timings   : %s\n"
                     "         Voltages  : %s\n"
-                    "         Misc      : %s\n"
-                    "         Resistance: %s\n",
+                    "         Misc      : %s\n",
                     tid, name, off, exp, got, ts, cause,
-                    timings, voltages, misc, resistance);
+                    timings, voltages, misc);
             fflush(g_logfile);
         }
         g_stop = 1;
@@ -4938,7 +4930,8 @@ static int parse_menu_choice(const char *line, int *out)
  * Konfiguration, [9] beendet das Programm ohne zu testen. */
 static int run_interactive_menu(int *mem_pct, int *passes,
                                  int *test_secs, int *test_mask,
-                                 int *ram_speed_mts_out, int *ram_trefi_out)
+                                 int *ram_speed_mts_out, int *ram_trefi_out,
+                                 const char **preset_name_out)
 {
     char cpu_model[256];
     ram_get_cpu_model(cpu_model, sizeof(cpu_model));
@@ -5237,6 +5230,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         case 0:
             *ram_speed_mts_out = ram_speed_mts;
             *ram_trefi_out     = ram_trefi;
+            *preset_name_out   = active_preset;
             return 1;
         case 9:
             return 0;
@@ -5262,6 +5256,8 @@ int main(int argc, char **argv)
     int ram_trefi     = 0; /* 0 = nicht eingegeben, sonst echter tREFI-Wert
                                (nCK) aus run_interactive_menu() ([7]) */
     int test_mask[NUM_TESTS];
+    const char *active_preset = "Standard Test"; /* v0.7.5: fuer den Log-Header,
+                                                      siehe Zuweisung unten */
 
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
 
@@ -5270,7 +5266,7 @@ int main(int argc, char **argv)
      * Terminal-Interaktion (z.B. aus einer Verknuepfung/einem Doppelklick
      * gestartet) landet man hier. */
     if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
-                               &ram_speed_mts, &ram_trefi)) {
+                               &ram_speed_mts, &ram_trefi, &active_preset)) {
         return 0;
     }
 
@@ -5346,6 +5342,11 @@ int main(int argc, char **argv)
                 g_logpath, strerror(errno));
     } else {
         time_t now = time(NULL);
+        /* v0.7.5: Preset/Modus (z.B. "Quick & Dirty") als erste Zeile -- ein
+         * spaeter betrachtetes Log ist sonst nicht ohne Zusatzwissen einem
+         * Testlauf zuzuordnen, wenn mehrere Logs mit unterschiedlichen
+         * Presets vorliegen. */
+        fprintf(g_logfile, "Mode: %s\n", active_preset);
         fprintf(g_logfile, "RAMpage started: %s", ctime(&now));
 
         /* v5.6: Systeminfo (CPU/RAM/Cache) an den Log-Anfang - dieselben

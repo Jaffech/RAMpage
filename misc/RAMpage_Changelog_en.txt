@@ -3,6 +3,21 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.7.5  -  Preset/mode in the error log header, diagnosis table reworked
+--------------------------------------------------------------------------------
+  - Error log now starts with "Mode: <Preset>" (e.g. "Quick & Dirty",
+    "Custom") as the very first line - with several logs from different
+    presets there was otherwise no way to tell which run produced which
+    log without extra context.
+  - Diagnosis table (DIAGNOSIS[]): "Resistance" column removed entirely -
+    too dependent on the specific board/IC for a sensible blanket
+    suggestion. DepChain/PtrChase/TLBStress now suggest "VDD(Q) +0.02V",
+    BitReversal suggests "VDDIO +0.02V". The 5 FCLK tests
+    (FabricFld/ProdCons/FabChain/LLCThrash/ShareStorm) now give concrete
+    values instead of the vague "Raise VDDCR_SOC"/"Lower FCLK clock"
+    hints: "SoC Voltage +/-0.02V" and "FCLK -33 MHz".
+
+--------------------------------------------------------------------------------
 v0.7.4  -  tREFI fallback ladder switched to real auto-OC values
 --------------------------------------------------------------------------------
   - RefreshStr's tREFI fallback ladder (used when the real tREFI isn't
