@@ -3,6 +3,42 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.2  -  Testreihenfolge auf Messung umgestellt
+--------------------------------------------------------------------------------
+  - Die Reihenfolge in TESTS[] stand bisher auf geschaetzter Haerte. Zwei
+    volle Messdurchgaenge (je 90 s pro Test, 9800X3D / 6000 MT/s) ergaben
+    eine Rangkorrelation von Spearman rho = -0,08 zwischen der bisherigen
+    Reihenfolge und der tatsaechlichen Last auf DRAM-Bus und CPU.
+  - Gemessen wurde mit Row-Activate-Zaehlern aus dem Speichercontroller
+    (amd_umc), einer Loaded-Latency-Sonde, MAB-Belegung, Store-Queue-
+    Saettigung und Uncore-Leistung. Bandbreite taugt als Kriterium nicht:
+    ein Test kann den Bus mit Kommandos saettigen und kaum Bytes bewegen.
+  - Neues Sortierkriterium: 0,6 * gemessene Haerte + 0,4 * Abdeckungs-
+    Einzigartigkeit. Ein Test, der einen Fehlermechanismus als einziger
+    abdeckt, steht damit vor dem vierten Test derselben Sorte.
+  - DepChain und PtrChase stehen auf 3/4 statt auf ihrem Messplatz 17/12.
+    Ihr Wert liegt in der Fehlerfortpflanzung - ein gekipptes Bit aendert
+    die naechste Adresse und verstaerkt sich. Das sieht keine Lastmetrik.
+  - SSOStorm bleibt weit vorn, obwohl er schwach misst: er ist bewusst
+    zugriffsidentisch zu WriteStorm gebaut und liegt gemessen auf jeder
+    Groesse innerhalb 1 %. Sein DQ-Schaltstrom wird in den Treibern des
+    DIMM verheizt, ausserhalb jeder auslesbaren Energiedomaene. Analytisch
+    kippen seine Muster 99,2 % aller DQ je Beat gegen 50 % bei Zufall.
+  - LoadStep ebenso: 1-20 kHz Lastwechsel liegen unter jeder erreichbaren
+    Abtastrate, gemessen wird nur das bauartbedingt niedrige Zeitmittel.
+  - Test-Indizes verschoben, praktisch jeder Index betroffen. FCLK-Menge
+    jetzt {12,14,15,21,25,28}. Quick & Dirty bleibt Index 0-14 (15 Tests,
+    exakt 60 Minuten), enthaelt aber eine andere Auswahl.
+  - Die Regel "genau die 3 haertesten FCLK-Tests in Quick & Dirty" ist
+    entfallen - sie sagte nie, woran "haertest" gemessen wird, und je nach
+    Achse kam sie zu verschiedenen Ergebnissen. Neu: mindestens zwei
+    FCLK-Tests (ShareStorm 12, ProdCons 14) plus ein tREFI-Test
+    (RefreshStr 13) innerhalb der ersten 15.
+  - Menue: die Testspalte der Preset-Zeilen ist breiter, weil die neue
+    FCLK-Indexliste laenger ist. Non-FCLK zeigt "all except FCLK" statt
+    einer 25-stelligen Indexliste, die die Zeile gesprengt haette.
+
+--------------------------------------------------------------------------------
 v0.8.1  -  Zwei neue Tests: SoakRetain, CCDCross
 --------------------------------------------------------------------------------
   - SoakRetain (Index 5): Muster schreiben, flushen, mehrere Sekunden nicht

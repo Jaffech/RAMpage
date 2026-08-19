@@ -3,6 +3,41 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.2  -  Test order rebuilt on measurement
+--------------------------------------------------------------------------------
+  - The order in TESTS[] was based on estimated severity. Two full
+    measurement passes (90 s per test, 9800X3D / 6000 MT/s) put the rank
+    correlation between that order and the actual load on DRAM bus and CPU
+    at Spearman rho = -0.08.
+  - Measured with row-activate counters from the memory controller
+    (amd_umc), a loaded-latency probe, MAB occupancy, store-queue
+    saturation and uncore power. Bandwidth is useless as a criterion: a
+    test can saturate the bus with commands while moving almost no bytes.
+  - New sort criterion: 0.6 * measured severity + 0.4 * coverage
+    uniqueness. A test that is the only one covering a failure mechanism
+    now ranks ahead of the fourth test of the same kind.
+  - DepChain and PtrChase sit at 3/4 instead of their measured 17/12.
+    Their value is error propagation - a flipped bit changes the next
+    address and amplifies itself. No load metric can see that.
+  - SSOStorm stays near the front despite weak numbers: it is built to be
+    access-identical to WriteStorm and measures within 1 % of it on every
+    metric. Its DQ switching current is dissipated in the DIMM drivers,
+    outside any readable energy domain. Analytically its patterns toggle
+    99.2 % of all DQ lines per beat against 50 % for random data.
+  - LoadStep likewise: 1-20 kHz load steps are below any reachable sample
+    rate, so only its inherently low time average gets measured.
+  - Test indices shifted, affecting nearly every index. FCLK set is now
+    {12,14,15,21,25,28}. Quick & Dirty stays at index 0-14 (15 tests,
+    exactly 60 minutes) but holds a different selection.
+  - The rule "exactly the 3 hardest FCLK tests in Quick & Dirty" is gone -
+    it never said what "hardest" was measured against, and different axes
+    gave different answers. New: at least two FCLK tests (ShareStorm 12,
+    ProdCons 14) plus one tREFI test (RefreshStr 13) within the first 15.
+  - Menu: the test column of the preset lines is wider because the new
+    FCLK index list is longer. Non-FCLK shows "all except FCLK" instead of
+    a 25-character index list that would have broken the line.
+
+--------------------------------------------------------------------------------
 v0.8.1  -  Two new tests: SoakRetain, CCDCross
 --------------------------------------------------------------------------------
   - SoakRetain (index 5): write a pattern, flush it, leave it untouched for

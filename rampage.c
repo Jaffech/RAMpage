@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.1"
+#define RAMPAGE_VERSION "0.8.2"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -5991,95 +5991,97 @@ static const struct {
     TestFn      fn;
     TestAvailFn avail;
 } TESTS[] = {
-    /* --- Hardest: full-path stress, dependent access, y-cruncher class --- */
-    { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain,     NULL },
-    { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase,     NULL },
-    /* --- v0.8.0: Signalintegritaet und Lasttransienten. Bewusst weit vorn:
-     * beide greifen die elektrische Seite an (Schaltstrom, Uebersprechen,
-     * Spannungseinbruch bei Lastsprung), die vor v0.8.0 von KEINEM Test
-     * gezielt getroffen wurde - alle anderen schreiben Zufalls- oder
-     * Indexmuster (Durchschnittsfall auf Bit-Ebene) und arbeiten im
-     * Steady-State. Die Einstufung als zweit-/dritthaertester Test ist
-     * zunaechst begruendet geschaetzt, nicht wie bei den FCLK-Tests per
-     * perf-Counter gemessen (siehe RAMpage_status.md). --- */
-    { "SSOStorm",   "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssostorm, NULL },
-    { "LoadStep",   "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)", test_loadstep, NULL },
-    /* --- Mid: temperature-sensitive, refresh margin -- laut User-Temperatur-
-     * Tracking liegt das thermische Peak direkt nach DepChain/PtrChase,
-     * RefreshStr (Retention-Fehler sind temperaturabhaengig) daher hier
-     * platziert statt wie zuvor in der Suiten-Mitte. --- */
-    { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress, NULL },
-    /* --- v0.8.1: SoakRetain direkt HINTER RefreshStr, nicht davor. Beide
-     * brauchen ein moeglichst heisses Modul (Retentionsfehler sind stark
-     * temperaturabhaengig), und RefreshStr haelt mit seiner Dauerlast die
-     * Temperatur oben -- SoakRetain erbt so das thermische Peak. Umgekehrt
-     * wuerde die Ruhephase von SoakRetain die Module vor RefreshStr
-     * abkuehlen lassen und beiden Tests Marge verschaffen, die sie gerade
-     * nicht haben sollen. --- */
-    { "SoakRetain", "Multi-second retention soak (tREFI margin, weak cells)",     test_soakretain,   NULL },
-    { "BitReversal","FFT bit-reversal pattern (addr-bit / interleave stress)",     test_bitreversal,  NULL },
-    { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm,     NULL },
-    { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm,  NULL },
+    /* --- Reihenfolge seit v0.8.2 auf MESSUNG gegruendet statt auf
+     * Schaetzung. Grundlage: zwei volle Durchgaenge a 90 s je Test auf
+     * 9800X3D / 6000 MT/s, mit Row-Activate-Zaehlern aus dem
+     * Speichercontroller (amd_umc), Loaded Latency, MAB-Belegung,
+     * Store-Queue-Saettigung und Uncore-Leistung. Sortiert nach
+     * 0,6 * gemessener Haerte + 0,4 * Abdeckungs-Einzigartigkeit
+     * (1 / Anzahl Tests, die denselben Mechanismus angreifen).
+     *
+     * Die Reihenfolge bis v0.8.1 korrelierte mit der gemessenen Last mit
+     * Spearman rho = -0,08, also praktisch gar nicht. Messwerte, Methode
+     * und Herleitung stehen in RAMpage_status.md.
+     *
+     * Zwei Positionen stehen bewusst NICHT auf ihrem Messplatz:
+     * - DepChain/PtrChase auf 3/4 statt auf 17/12. Ihr Wert liegt in der
+     *   Fehlerfortpflanzung - ein gekipptes Bit aendert die naechste
+     *   Adresse und verstaerkt sich. Das ist eine Erkennungsqualitaet,
+     *   die keine Lastmetrik sehen kann (y-cruncher-Klasse).
+     * - ShareStorm (12) und ProdCons (14) sichern zwei FCLK-Tests in
+     *   Quick & Dirty, RefreshStr (13) einen tREFI-Test.
+     *
+     * Drei Tests sind messtechnisch untererfasst und stehen hoeher, als
+     * ihre Zahlen allein hergeben:
+     * - SSOStorm (7): der DQ-Schaltstrom wird in den Treibern des DIMM
+     *   verheizt, ausserhalb jeder auslesbaren Energiedomaene. SSOStorm
+     *   und WriteStorm sind bewusst zugriffsidentisch gebaut und liegen
+     *   gemessen auf JEDER Groesse innerhalb 1 %. Analytisch kippen die
+     *   sso_word()-Muster im Mittel 99,2 % aller 32 DQ je Beat, gegen
+     *   50 % bei Zufallsdaten - der doppelte Schaltstrom.
+     * - LoadStep (18): 1-20 kHz Lastwechsel liegen unter jeder praktisch
+     *   erreichbaren Abtastrate. Gemessen wird nur das Zeitmittel, und
+     *   das ist bauartbedingt niedrig.
+     * - CCDCross (15): skippt auf Ein-CCD-CPUs und ist daher weiterhin
+     *   ungemessen. Bleibt direkt HINTER der Quick-&-Dirty-Grenze, damit
+     *   dort auf Ein-CCD-CPUs kein SKIP steht. Sobald eine Messung von
+     *   einer Mehr-CCD-CPU vorliegt, kann er ohne weitere Diskussion
+     *   nach vorn wandern.
+     *
+     * Bei kuenftigen Aenderungen: is_fclk_test(), die Q&D-Grenze in
+     * case 1 und die Index-Strings in den print_preset_line()-Aufrufen
+     * haengen an diesen Positionen und muessen mitwandern. --- */
+    /* --- Gemessene Spitze: hoechste Saettigung ihrer jeweiligen Achse.
+     * CacheEvict staut die Speicherpipeline am staerksten der ganzen
+     * Suite (Latenz 3,35x Leerlauf), MaskWr saettigt als einziger den
+     * Schreibpfad (0,97 Store-Queue), RdRdStr treibt die zweithoechste
+     * Aktivierungsrate. --- */
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict,   NULL },
-    { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm,   NULL },
-    /* --- Infinity Fabric / FCLK stress -- die 3 haertesten stehen vor
-     * BusTurn und liegen damit in Quick & Dirty (jetzt Index 0-14), die 2
-     * schwaecheren dahinter, damit Quick & Dirty nur 3 statt 5 FCLK-Tests
-     * enthaelt.
-     * v0.7.3: die urspruengliche Einstufung (FabChain/LLCThrash/ShareStorm
-     * = haertest, FabricFld/ProdCons = schwaecher) war nach dem Rework
-     * aller 5 Tests ueberholt -- ProdCons und FabricFld erzeugen seitdem
-     * DEUTLICH mehr echten Fabric-Traffic als FabChain und ShareStorm
-     * (gemessen per perf ls_dmnd_fills_from_sys, 9800X3D/16T, DRAM-Fills/s
-     * absteigend: LLCThrash 264M > FabricFld 231M > ProdCons 196M >
-     * FabChain 119M > ShareStorm 87M -- ShareStorm erzeugt zwar enorme
-     * Store-Last, aber 98% davon loest der gemeinsame L3 auf, ohne den
-     * Fabric je zu kreuzen). Positionen daher getauscht: FabChain<->
-     * FabricFld, ShareStorm<->ProdCons (LLCThrash bleibt, war schon
-     * vorher der Staerkste).
-     * v0.8.0: durch SSOStorm/LoadStep davor verschiebt sich die FCLK-Menge
-     * von {8,9,10,12,13} auf {10,11,12,14,15} (is_fclk_test()). Die
-     * relative Reihenfolge der fuenf untereinander bleibt unveraendert.
-     * v0.8.1: SoakRetain davor und CCDCross dahinter verschieben die Menge
-     * weiter auf {11,12,13,15,16,17} -- sechs statt fuenf. --- */
-    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood,  NULL },
-    { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash,    NULL },
-    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons,     NULL },
-    /* --- IMC scheduling / bus timing stress --- */
-    { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround, NULL },
-    /* --- v0.8.1: CCDCross an die Spitze des HINTEREN FCLK-Blocks, bewusst
-     * nicht vor FabricFld. Zwei Gruende:
-     * 1. Die Reihenfolge der uebrigen fuenf FCLK-Tests ist die einzige im
-     *    Array, die per perf-Counter GEMESSEN ist (siehe oben). Fuer
-     *    CCDCross fehlt diese Zahl -- sie laesst sich nur auf einer
-     *    Mehr-CCD-CPU erheben, nicht auf der Entwicklungshardware. Einen
-     *    ungemessenen Test an die Spitze einer gemessenen Reihenfolge zu
-     *    setzen, waere geraten.
-     * 2. Vor BusTurn laege er in Quick & Dirty und dieses Preset haette
-     *    dann 4 statt 3 FCLK-Tests -- die 3-von-5-Aufteilung ist oben
-     *    ausdruecklich beabsichtigt.
-     * Sobald eine Messung von einer 2-CCD-CPU vorliegt, kann er ohne
-     * weitere Diskussion nach vorn wandern. --- */
-    { "CCDCross",   "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",   test_ccdcross,     ccdcross_avail },
-    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain,  NULL },
-    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm, NULL },
-    /* --- v0.8.0: Aktivierungsrate und partielle Writes. FAWStorm vor den
-     * uebrigen Row-Tests (BankConfl/RowCross), weil er dieselben Timings
-     * mit einer um Faktor 64 hoeheren ACT-Rate je uebertragenem Byte
-     * angeht; MaskWr direkt dahinter, da er als einziger Test ueberhaupt
-     * partielle DRAM-Writes erzeugt. --- */
-    { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm,     NULL },
     { "MaskWr",     "Partial-line writes — byte masking / on-die-ECC RMW path",   test_maskwrite,    NULL },
     { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress,   NULL },
-    { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress,   NULL },
-    { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict, NULL },
+    /* --- Fehlerfortpflanzung, y-cruncher-Klasse (siehe Kopf) --- */
+    { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain,     NULL },
+    { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase,     NULL },
+    /* --- Starke Messwerte auf je eigenem Mechanismus --- */
     { "TLBStress",  "TLB thrash + page-walk IMC load (4K page stride)",           test_tlbstress,    NULL },
-    { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm,     NULL },
-    { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross,     NULL },
+    { "BitReversal","FFT bit-reversal pattern (addr-bit / interleave stress)",     test_bitreversal,  NULL },
+    { "SSOStorm",   "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssostorm, NULL },
+    { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm,     NULL },
     { "TwoLane",    "Dual-buffer interleave (DDR5 sub-channel IMC)",              test_twolane,      NULL },
-    { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer,    NULL },
+    /* --- Row- und Schreiblast: hohe Aktivierungsraten, aber ein
+     * Mechanismus, den sich mehrere Tests teilen --- */
+    { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress,   NULL },
+    { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm,     NULL },
+    /* --- Sichert die Vorgaben fuer Quick & Dirty ab: zwei FCLK-Tests
+     * und ein tREFI-Test innerhalb der Top 15 --- */
+    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm, NULL },
+    { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress, NULL },
+    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons,     NULL },
+    /* ===== Grenze Quick & Dirty (Index 0-14) ===== */
+    { "CCDCross",   "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",   test_ccdcross,     ccdcross_avail },
+    /* --- Mittelfeld --- */
+    { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict, NULL },
     { "Random",     "Pseudo-random data (new seed each iter)",                    test_random,       NULL },
-    /* --- Lightest --- */
+    { "LoadStep",   "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)", test_loadstep, NULL },
+    { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross,     NULL },
+    { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm,   NULL },
+    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood,  NULL },
+    /* --- Schwach gemessen, aber einziger Zugang zu ihrem Mechanismus:
+     * Hammer erzeugt kaum Buslast (Latenz und Uncore-Leistung auf
+     * Leerlaufniveau), was fuer einen gezielten Row-Hammer auf wenige
+     * Zeilen richtig ist - seine Wirkung liegt in Aktivierungen pro
+     * Zeile, nicht in Buslast. --- */
+    { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer,    NULL },
+    { "SoakRetain", "Multi-second retention soak (tREFI margin, weak cells)",     test_soakretain,   NULL },
+    { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm,  NULL },
+    /* --- Schwach UND redundant abgedeckt: Kandidaten, falls Standard
+     * und Overnight spaeter ausgeduennt werden. BusTurn ist auf jeder
+     * gemessenen Achse der schwaechste Test der Suite (Latenz 1,19x,
+     * Uncore-Leistung 0,8 W UNTER Leerlauf). --- */
+    { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash,    NULL },
+    { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround, NULL },
+    { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm,     NULL },
+    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain,  NULL },
 };
 
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
@@ -6188,7 +6190,7 @@ static void print_preset_line(const char *num, const char *name, int ntests,
     else                snprintf(est, sizeof(est), "%.1fh", total_min / 60.0);
 
     if (is_active) printf(COL_PRESET_HL);
-    printf("  [%s] %-18s Est. Time: %-6s Tests %-12s  Time/Test: %3ds  Iterations: %d",
+    printf("  [%s] %-18s Est. Time: %-6s Tests %-17s  Time/Test: %3ds  Iterations: %d",
            num, name, est, test_range, secs, passes);
     if (is_active) printf(COL_RESET);
     printf("\n");
@@ -6222,14 +6224,17 @@ static void format_test_mask(const int *mask, char *buf, size_t buflen)
  * uebereinstimmen. */
 static int is_fclk_test(int idx)
 {
-    /* v0.8.0: von {8,9,10,12,13} auf {10,11,12,14,15} verschoben -- die
-     * fuenf Tests selbst sind unveraendert, davor stehen jetzt nur zwei
-     * weitere (SSOStorm, LoadStep). Weiterhin bewusst eine explizite,
-     * nicht zusammenhaengende Liste statt einer Bereichspruefung.
-     * v0.8.1: SoakRetain (Index 5) schiebt alles dahinter um eins nach
-     * hinten, CCDCross kommt als sechster FCLK-Test auf Index 15 dazu --
-     * damit {11,12,13,15,16,17}. */
-    static const int fclk[] = { 11, 12, 13, 15, 16, 17 };
+    /* v0.8.2: durch die Umsortierung auf gemessener Grundlage von
+     * {11,12,13,15,16,17} auf {12,14,15,21,25,28}. Die sechs Tests selbst
+     * sind unveraendert, sie liegen nur nicht mehr beieinander -- die
+     * Fabric-Tests teilen sich einen Mechanismus und fallen dadurch in der
+     * Abdeckungs-Gewichtung weit auseinander. Weiterhin bewusst eine
+     * explizite Liste statt einer Bereichspruefung.
+     * In Quick & Dirty (0-14) liegen damit ShareStorm (12) und ProdCons
+     * (14) -- die frueher dokumentierte Regel "genau die 3 haertesten
+     * FCLK-Tests" ist entfallen, sie sagte nie, woran "haertest" gemessen
+     * wird. Neue Vorgabe: mindestens zwei. */
+    static const int fclk[] = { 12, 14, 15, 21, 25, 28 };
     for (size_t i = 0; i < sizeof(fclk) / sizeof(fclk[0]); i++)
         if (fclk[i] == idx) return 1;
     return 0;
@@ -6351,8 +6356,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         print_preset_line("1", "Quick & Dirty",     15, "0-14",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
         print_preset_line("2", "Standard Test",     29, "0-28",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
         print_preset_line("3", "Overnight Burn-In", 29, "0-28",     600,               3, strcmp(active_preset, "Overnight Burn-In") == 0);
-        print_preset_line("4", "FCLK Tests",         6, "11-13,15-17", DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
-        print_preset_line("5", "Non-FCLK Tests",    23, "0-10,14,18-28",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
+        print_preset_line("4", "FCLK Tests",         6, "12,14-15,21,25,28", DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
+        print_preset_line("5", "Non-FCLK Tests",    23, "all except FCLK",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -6372,13 +6377,14 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         switch (choice) {
         case 1: /* Quick & Dirty: die 15 härtesten Tests, Index 0-14, 120s, 2 Passes.
-                 * v0.8.0: war 0-11 (12 Tests) -- durch SSOStorm/LoadStep zwei
-                 * mehr, die Obergrenze wandert mit, damit weiterhin genau die
-                 * 3 haertesten FCLK-Tests enthalten sind.
-                 * v0.8.1: SoakRetain auf Index 5 schiebt die Grenze auf 14.
-                 * CCDCross (Index 15) bleibt bewusst DRAUSSEN -- sonst waeren
-                 * es 4 statt 3 FCLK-Tests, und auf Ein-CCD-CPUs stuende in
-                 * einem "Quick"-Preset ein Test, der sich nur abmeldet. */
+                 * 15 x 120 s x 2 Passes = exakt 60 Minuten -- die Grenze steht
+                 * seit v0.8.1 auf 14 und bleibt dort, v0.8.2 hat nur die
+                 * Belegung dieser 15 Plaetze auf Messung umgestellt.
+                 * Enthalten sind damit zwei FCLK-Tests (ShareStorm 12,
+                 * ProdCons 14) und ein tREFI-Test (RefreshStr 13).
+                 * CCDCross (Index 15) bleibt bewusst DRAUSSEN -- auf
+                 * Ein-CCD-CPUs stuende sonst in einem "Quick"-Preset ein Test,
+                 * der sich nur abmeldet. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
