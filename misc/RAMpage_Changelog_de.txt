@@ -3,6 +3,42 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.3  -  Fensterlage haengt jetzt wirklich am Seed
+--------------------------------------------------------------------------------
+  - Fensterlage der Stresstests haengt jetzt an mix64(seed) statt am rohen
+    Seed. Der Seed traegt die Passnummer in Bit 16, `seed % span` uebernahm
+    diese Naehe unveraendert: die 64-MiB-Fenster zweier Passes lagen 64 KiB
+    auseinander, ueberlappten sich also zu 99,90 %. Der in
+    compute_stress_window() beschriebene Mechanismus "neuer Seed -> neues
+    Fenster" war damit wirkungslos. Betrifft MaskWr, FAWStorm, RefreshStr,
+    Hammer, RowCross, BankConfl, LoadStep.
+  - Weil der Testindex in den untersten Seed-Bits von der 8-KiB-Row-
+    Ausrichtung weggerundet wurde, lagen MaskWr und FAWStorm sogar auf
+    exakt derselben Stelle. Alle sieben Fenstertests arbeiteten damit auf
+    denselben 64 MiB je Thread. Vereinigte Abdeckung eines 3,44-GiB-Chunks
+    bei 2x32 GiB, vorher jeweils 1,94 %: Quick & Dirty 7,50 %, Standard
+    19,23 %, Overnight 28,49 %. Der Hebel ist die Passzahl, nicht die
+    Testdauer - das Fenster steht je Aufruf fest, laengere test_secs kaufen
+    Wiederholungen auf denselben Zellen, ein weiterer Pass eine neue Lage.
+    Vorher war beides wirkungslos: Overnight prueft mit 21 Fensterbelegungen
+    exakt so viel Speicher wie Quick & Dirty mit 6. Je Testaufruf bleibt die Belastung
+    einer Zelle unveraendert (gleiche Fenstergroesse, gleiche
+    Iterationszahl); ueber den Lauf werden die Wiederholungen des zweiten
+    Passes gegen doppelte Abdeckung getauscht. Da beide Passes unabhaengige
+    Versuche sind - Disturb-Zustaende ueberdauern die 28 Minuten dazwischen
+    nicht - ist das nie schlechter und bis zu doppelt so treffsicher.
+  - DepChain, PtrChase und BitReversal starten ihr Sliding Window jetzt an
+    einer seed-abhaengigen Stelle. Der Startpunkt haengte nur an iter, das
+    in jedem Pass wieder bei 0 beginnt - Pass 2 lief exakt dieselbe
+    Fensterfolge ab wie Pass 1. Ab etwa 2x64 GiB blieb dadurch der Rest des
+    Thread-Chunks ueber den gesamten Lauf unberuehrt.
+  - Quick & Dirty bleibt bei 2 Passes a 120 s (nicht 1 Pass a 240 s, gleiche
+    Gesamtzeit). Gemessen auf 9800X3D: 13 der 15 Tests sind zwischen beiden
+    Varianten gleichwertig, die Fenstertests gewinnen mit dem zweiten Pass
+    eine zweite, jetzt wirklich andere Fensterlage, und ein Test, der in
+    Pass 1 kippt, bekommt in Pass 2 einen zweiten Versuch.
+
+--------------------------------------------------------------------------------
 v0.8.2  -  Testreihenfolge auf Messung umgestellt
 --------------------------------------------------------------------------------
   - Die Reihenfolge in TESTS[] stand bisher auf geschaetzter Haerte. Zwei

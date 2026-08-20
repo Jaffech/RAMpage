@@ -3,6 +3,41 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.3  -  Window placement now really depends on the seed
+--------------------------------------------------------------------------------
+  - Stress-window placement now derives from mix64(seed) instead of the raw
+    seed. The seed carries the pass number in bit 16, and `seed % span`
+    passed that proximity straight through: the 64 MiB windows of two
+    passes sat 64 KiB apart, overlapping by 99.90 %. The mechanism
+    described in compute_stress_window(), "new seed -> new window", never
+    worked. Affects MaskWr, FAWStorm, RefreshStr, Hammer, RowCross,
+    BankConfl, LoadStep.
+  - Because the test index sits in the lowest seed bits and was rounded
+    away by the 8 KiB row alignment, MaskWr and FAWStorm even landed on the
+    exact same spot. All seven window tests were working on the same 64 MiB
+    per thread. Union coverage of a 3.44 GiB chunk at 2x32 GiB, 1.94 %
+    before in every case: Quick & Dirty 7.50 %, Standard 19.23 %, Overnight
+    28.49 %. The lever is the pass count, not the test duration - the window
+    is fixed per call, so longer test_secs buys repetitions on the same
+    cells while another pass buys a new position. Before, neither helped:
+    Overnight covered exactly as much memory with 21 window placements as
+    Quick & Dirty did with 6. Per test call the stress on a cell is unchanged (same
+    window size, same iteration count); across the run the repetitions of
+    the second pass are traded for twice the coverage. Both passes are
+    independent trials - disturb states do not survive the 28 minutes in
+    between - so this is never worse and up to twice as likely to hit.
+  - DepChain, PtrChase and BitReversal now start their sliding window at a
+    seed-dependent position. The start depended on iter alone, which
+    restarts at 0 in every pass - pass 2 walked exactly the same window
+    sequence as pass 1. From roughly 2x64 GiB upwards this left the rest of
+    the thread chunk untouched for the whole run.
+  - Quick & Dirty stays at 2 passes of 120 s (rather than 1 pass of 240 s,
+    same total time). Measured on a 9800X3D: 13 of the 15 tests are
+    equivalent between the two, the window tests gain a second and now
+    genuinely different window from the second pass, and a test that fails
+    in pass 1 gets a second attempt in pass 2.
+
+--------------------------------------------------------------------------------
 v0.8.2  -  Test order rebuilt on measurement
 --------------------------------------------------------------------------------
   - The order in TESTS[] was based on estimated severity. Two full

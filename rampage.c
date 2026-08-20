@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.2"
+#define RAMPAGE_VERSION "0.8.3"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1543,6 +1543,27 @@ static uint64_t xorshift64(uint64_t *state)
     return x;
 }
 
+/* Splitmix64-Finalizer. Ueberall dort noetig, wo aus ctx->seed eine ADRESSE
+ * abgeleitet wird (Fensterlage): der Seed traegt die Passnummer in Bit 16
+ * und den Testindex in den untersten Bits (siehe main()), zwei
+ * aufeinanderfolgende Passes unterscheiden sich also nur um rund 196000.
+ * Ein direktes `seed % span` uebernimmt diese Naehe unveraendert -- gemessen
+ * lagen die Fenster zweier Passes keine 200 KiB auseinander und
+ * ueberlappten sich bei 64 MiB Fenstergroesse zu ueber 99 %. Der in
+ * compute_stress_window() beschriebene Mechanismus "neuer Seed -> neues
+ * Fenster" war damit wirkungslos. Nach dem Mixen schlaegt eine Aenderung in
+ * einem einzelnen Bit auf die volle Breite durch.
+ * NICHT fuer Nutzdaten verwenden -- dafuer bleibt xorshift64() zustaendig,
+ * dessen Sequenz die Tests zum Verifizieren nachrechnen. */
+static inline uint64_t mix64(uint64_t x)
+{
+    x += 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27; x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x;
+}
+
 /* -------------------------------------------------------------------------
  * Feistel-basierte Bijektion mit Cycle-Walking (v5.10)
  *
@@ -1665,7 +1686,10 @@ static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
     if (win > ctx->size) win = ctx->size;
 
     size_t max_start = ctx->size - win;
-    size_t offset = (max_start > 0) ? (size_t)(ctx->seed % max_start) : 0;
+    /* mix64() statt ctx->seed direkt: sonst liegen die Fenster zweier
+     * Passes nur rund 200 KiB auseinander (siehe mix64()-Kommentar). */
+    size_t offset = (max_start > 0)
+                  ? (size_t)(mix64(ctx->seed) % (uint64_t)max_start) : 0;
     offset -= offset % DRAM_ROW;
 
     *out_offset = offset;
@@ -3071,8 +3095,22 @@ static uint64_t test_depchain(ThreadCtx *ctx)
                                    * bei frühem break wegen Fehler) verbucht
                                    * unveraendert die volle 2*wn wie zuvor. */
 
-        /* Slide window each iteration */
-        size_t window_start = (n > wn) ? ((iter * (wn / 2)) % (n - wn)) : 0;
+        /* Slide window each iteration.
+         * Der Startpunkt haengt zusaetzlich am Seed, nicht nur an iter:
+         * iter faengt in JEDEM Pass wieder bei 0 an, die Fensterfolge war
+         * dadurch in allen Passes identisch -- Pass 2 lief auf grossen
+         * Puffern exakt dieselben Adressen ab wie Pass 1, nur mit anderem
+         * Datenmuster. Genau dort, wo der Chunk groesser ist als das, was
+         * ein Zeitfenster abschieben kann (ab etwa 2x32 GiB), blieb der
+         * Rest des Chunks damit ueber den kompletten Lauf unberuehrt.
+         * ctx->seed enthaelt die Passnummer (siehe main()), die ganze Folge
+         * verschiebt sich dadurch pro Pass. Gleiches Idiom wie
+         * compute_stress_window(); der iter-Slide selbst ist unveraendert. */
+        size_t span = (n > wn) ? (n - wn) : 1;
+        size_t window_start = (n > wn)
+            ? (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
+                       % (uint64_t)span)
+            : 0;
         uint64_t *wp = p + window_start;
 
         /* v5.10: perm(k) wird jetzt bei Bedarf ueber die Feistel-Bijektion
@@ -3162,8 +3200,13 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
         uint64_t permkey = seed ^ 0x3C3C3C3C3C3C3C3CULL;
         uint64_t bytes_iter = 0;
 
-        /* Slide window each iteration so full buffer is covered over time */
-        size_t window_start = (iter * (wn / 2)) % (n - wn + 1);
+        /* Slide window each iteration so full buffer is covered over time.
+         * Startpunkt zusaetzlich aus ctx->seed -- siehe die ausfuehrliche
+         * Begruendung im gleichlautenden Kommentar bei test_depchain(). */
+        size_t span = n - wn + 1;
+        size_t window_start =
+            (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
+                     % (uint64_t)span);
         uint64_t *wp = p + window_start;
 
         /* v5.10: perm(i) ueber Feistel-Bijektion statt Fisher-Yates-Array,
@@ -3268,8 +3311,12 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
          * gleitet jetzt pro Iteration durch [0, n) (gleiches Muster wie bei
          * DepChain/PtrChase), sodass ueber mehrere Iterationen der
          * komplette Chunk abgedeckt wird. */
+        /* Startpunkt zusaetzlich aus ctx->seed -- siehe die ausfuehrliche
+         * Begruendung im gleichlautenden Kommentar bei test_depchain(). */
+        size_t span = n - n_pow2 + 1;
         size_t window_start = (n > n_pow2)
-                             ? ((iter * (n_pow2 / 2)) % (n - n_pow2 + 1))
+                             ? (size_t)(((mix64(ctx->seed) % (uint64_t)span)
+                                         + iter * (n_pow2 / 2)) % (uint64_t)span)
                              : 0;
         uint64_t *q = p + window_start;
 
@@ -6384,7 +6431,31 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * ProdCons 14) und ein tREFI-Test (RefreshStr 13).
                  * CCDCross (Index 15) bleibt bewusst DRAUSSEN -- auf
                  * Ein-CCD-CPUs stuende sonst in einem "Quick"-Preset ein Test,
-                 * der sich nur abmeldet. */
+                 * der sich nur abmeldet.
+                 *
+                 * 2 Passes a 120 s und NICHT 1 Pass a 240 s -- beides ergibt
+                 * exakt 60 Minuten, entschieden wird es ueber die Abdeckung.
+                 * Gemessen (9800X3D, Puffer 19,3 und 7,3 GiB, daraus auf
+                 * 55 GiB hochgerechnet, siehe RAMpage_status.md):
+                 * - 13 der 15 Tests sind zwischen beiden Varianten
+                 *   gleichwertig. Voll-Sweep-Tests decken den Chunk je
+                 *   Iteration ohnehin komplett ab, ShareStorm/ProdCons
+                 *   arbeiten in einer festen Arena.
+                 * - Die Fenstertests (MaskWr, FAWStorm, RefreshStr) holen
+                 *   sich mit dem zweiten Pass eine zweite Fensterlage. Das
+                 *   wirkt allerdings erst, seit die Lage ueber mix64(seed)
+                 *   statt ueber seed % span bestimmt wird (siehe mix64()).
+                 * - Ein Test, der in Pass 1 kippt, bricht seine Restzeit ab
+                 *   und bekommt nur mit einem zweiten Pass einen weiteren,
+                 *   anders geseedeten Versuch. Fuer ein Screening-Preset der
+                 *   wichtigste Punkt.
+                 * - Nach 30 Minuten liegt ein Urteil ueber ALLE 15 Tests vor,
+                 *   bei 1 x 240 s nur ueber die ersten sieben. Q&D ist das
+                 *   Preset, das abgebrochen wird.
+                 * Dagegen steht nur, dass jeder Pass eine angebrochene,
+                 * unverifizierte Schlussiteration kostet. Das trifft bei
+                 * 2x32 GiB messbar nur BitReversal und WrWrStr und aendert
+                 * ueber den ganzen Lauf genau eine abgeschlossene Iteration. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
