@@ -16,8 +16,8 @@ v0.8.3  -  Fensterlage haengt jetzt wirklich am Seed
     Ausrichtung weggerundet wurde, lagen MaskWr und FAWStorm sogar auf
     exakt derselben Stelle. Alle sieben Fenstertests arbeiteten damit auf
     denselben 64 MiB je Thread. Vereinigte Abdeckung eines 3,44-GiB-Chunks
-    bei 2x32 GiB, vorher jeweils 1,94 %: Quick & Dirty 7,50 %, Standard
-    19,23 %, Overnight 28,49 %. Der Hebel ist die Passzahl, nicht die
+    bei 2x32 GiB, gemittelt ueber alle 16 Threads und vorher jeweils
+    1,94 %: Quick & Dirty 7,31 %, Standard 20,11 %, Overnight 28,15 %. Der Hebel ist die Passzahl, nicht die
     Testdauer - das Fenster steht je Aufruf fest, laengere test_secs kaufen
     Wiederholungen auf denselben Zellen, ein weiterer Pass eine neue Lage.
     Vorher war beides wirkungslos: Overnight prueft mit 21 Fensterbelegungen

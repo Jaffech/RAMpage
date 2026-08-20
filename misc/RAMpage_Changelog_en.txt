@@ -15,9 +15,9 @@ v0.8.3  -  Window placement now really depends on the seed
   - Because the test index sits in the lowest seed bits and was rounded
     away by the 8 KiB row alignment, MaskWr and FAWStorm even landed on the
     exact same spot. All seven window tests were working on the same 64 MiB
-    per thread. Union coverage of a 3.44 GiB chunk at 2x32 GiB, 1.94 %
-    before in every case: Quick & Dirty 7.50 %, Standard 19.23 %, Overnight
-    28.49 %. The lever is the pass count, not the test duration - the window
+    per thread. Union coverage of a 3.44 GiB chunk at 2x32 GiB, averaged
+    over all 16 threads and 1.94 % before in every case: Quick & Dirty
+    7.31 %, Standard 20.11 %, Overnight 28.15 %. The lever is the pass count, not the test duration - the window
     is fixed per call, so longer test_secs buys repetitions on the same
     cells while another pass buys a new position. Before, neither helped:
     Overnight covered exactly as much memory with 21 window placements as
