@@ -48,15 +48,14 @@ Sudoers-Konfiguration hängt der Prozess dann an einem
 Pseudo-Terminal-Relay statt am echten Terminal, was unter der hier
 typischen Extremlast die Live-Fortschrittszeile verunstalten kann.
 
-Eine Ausnahme: die automatische RAM-Frequenz-Erkennung (genutzt für
-RefreshStr's tREFI-Sondierung) braucht auf den meisten Linux-Distributionen
-root, um `/sys/firmware/dmi/tables/DMI` zu lesen. Ohne root fällt sie
-einfach auf einen Hedge über drei gängige Geschwindigkeiten zurück — keine
-Funktionseinbuße, nur weniger Präzision. So oder so lässt sich der Wert
-über `[7] Edit RAM Frequency + tREFI` manuell eingeben oder korrigieren —
-und optional zusätzlich der tatsächlich im BIOS programmierte tREFI-Wert
-(nCK): sind beide bekannt, sondiert RefreshStr nur noch genau diesen einen
-realen Punkt statt zu hedgen.
+Die RAM-Frequenz wird nicht mehr automatisch erkannt (in v0.8.5 entfernt —
+sowohl der Windows-SMBIOS- als auch der Linux-DMI-Reader lieferten auf
+manchen Systemen falsche Werte, z.B. durchgehend 5600 MT/s unabhängig von
+der echten Einstellung). Über `[7] Edit RAM Frequency + tREFI` lässt sich
+die Frequenz manuell eingeben, optional zusätzlich der tatsächlich im BIOS
+programmierte tREFI-Wert (nCK): sind beide bekannt, sondiert RefreshStr nur
+noch genau diesen einen realen Punkt; ohne sie hedged der Test stattdessen
+über drei gängige Geschwindigkeiten/tREFI-Werte.
 
 Das Menü zeigt System-Infos und die aktuellen Testeinstellungen, per
 Zifferntaste umschaltbar auf einen der vordefinierten Presets:
@@ -74,7 +73,7 @@ Actual Testsettings
 [2] Standard Test      Est. Time: 3.6h   Tests 0-28               Time/Test: 150s  Iterations: 3
 [3] Overnight Burn-In  Est. Time: 9.7h   Tests 0-28               Time/Test: 200s  Iterations: 6
 [4] FCLK Tests         Est. Time: 1.0h   Tests 12,14-15,21,25,28  Time/Test: 300s  Iterations: 2
-[5] Non-FCLK Tests     Est. Time: 3.8h   Tests all except FCLK    Time/Test: 300s  Iterations: 2
+[5] Non-FCLK Tests     Est. Time: 2.9h   Tests all except FCLK    Time/Test: 150s  Iterations: 3
 [6] List available tests
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
@@ -159,6 +158,16 @@ Anzeige. Die Zahl variiert stark zwischen Tests: latenzgebundene Tests
 (DepChain, PtrChase) zeigen bewusst niedrige Werte, da sie auf
 Zufallszugriffe statt Durchsatz optimiert sind; reine Bandbreiten-Tests
 (Random, WriteStorm) zeigen Werte nahe der tatsächlichen Speicherbandbreite.
+
+Die pro Test angezeigte Restzeit (`Xs left`) gilt nur für diesen einen Test.
+Nach jedem abgeschlossenen Test zeigt eine Zeile `Run remaining : Xh Ym
+(ETA HH:MM)`, wie viel vom GESAMTEN Lauf (alle verbleibenden Tests ×
+Passes) noch übrig ist und wann er voraussichtlich fertig sein wird;
+dieselbe Schätzung steht einmalig auch ganz am Anfang des Laufs als
+`Est. finish`. Beide sind eine grobe Schätzung auf Basis der konfigurierten
+Testanzahl/-dauer, kein Live-Fortschritt — ein übersprungener Test (z.B.
+CCDCross auf einer Single-CCD-CPU) macht den Lauf etwas früher fertig als
+angezeigt.
 
 ## Fehlerverhalten
 

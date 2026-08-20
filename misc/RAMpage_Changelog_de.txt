@@ -3,6 +3,26 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.5  -  Run-ETA, Frequenzerkennung entfernt, Non-FCLK neu verteilt
+--------------------------------------------------------------------------------
+  - Neue Zeile "Run remaining : Xh Ym (ETA HH:MM)" nach jedem abgeschlossenen
+    Test sowie "Est. finish" im Start-Banner: zeigt Restzeit/Zieluhrzeit fuer
+    den GESAMTEN Lauf, nicht nur fuer den aktuellen Einzeltest. Bisher liess
+    sich "mittendrin" nicht abschaetzen, wann ein Lauf fertig wird.
+  - RAM-Frequenz-Autoerkennung auf beiden Plattformen entfernt: der Windows-
+    SMBIOS-Reader lieferte teils Werte ueber 1 Mio. MT/s, der Linux-DMI-
+    Reader durchgehend einen falschen fixen Wert unabhaengig von der echten
+    Einstellung. [7] Edit RAM Frequency + tREFI bleibt die einzige
+    Eingabequelle, der 9-Punkte-Fallback-Hedge fuer RefreshStr ist
+    unveraendert.
+  - Anzeige bei unbekannter Frequenz umformuliert: "Mem Freq and tREFI not
+    known, use [7]. Otherwise default values are loaded" statt "Memory
+    Frequency not detected, use [7]".
+  - Non-FCLK-Preset auf 3 x 150 s statt 2 x 300 s umverteilt, analog zu
+    Standard/Overnight in v0.8.4: 2,9 h statt 3,8 h bei einer zusaetzlichen
+    Fensterlage. FCLK-Preset bleibt bewusst bei 2 x 300 s.
+
+--------------------------------------------------------------------------------
 v0.8.4  -  WrWrStr gefenstert, Standard und Overnight neu verteilt
 --------------------------------------------------------------------------------
   - WrWrStr laeuft nicht mehr ueber den kompletten Thread-Chunk, sondern

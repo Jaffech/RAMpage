@@ -48,14 +48,13 @@ config it can attach the process to a pseudo-terminal relay instead of the
 real terminal, which under this tool's extreme load can garble the live
 progress line.
 
-One exception: automatic RAM-frequency detection (used for RefreshStr's
-tREFI probing) needs root on most Linux distributions to read
-`/sys/firmware/dmi/tables/DMI`. Without it, detection just falls back to
-hedging across three common speeds — no functionality lost, only precision.
-Either way, `[7] Edit RAM Frequency + tREFI` lets you enter or correct the
-frequency manually, plus optionally your actual BIOS-programmed tREFI value
-(nCK) — with both known, RefreshStr probes exactly that one real interval
-instead of hedging.
+RAM frequency is not auto-detected (removed in v0.8.5 — both the Windows
+SMBIOS reader and the Linux DMI reader returned wrong values on some
+systems, e.g. a fixed 5600 MT/s regardless of the actual setting).
+`[7] Edit RAM Frequency + tREFI` lets you enter the frequency manually, plus
+optionally your actual BIOS-programmed tREFI value (nCK) — with both known,
+RefreshStr's tREFI probing hits exactly that one real interval; without
+them it hedges across three common speeds/tREFI values instead.
 
 The menu shows system info and the current test settings, switchable via
 number keys to one of the predefined presets:
@@ -73,7 +72,7 @@ Actual Testsettings
 [2] Standard Test      Est. Time: 3.6h   Tests 0-28               Time/Test: 150s  Iterations: 3
 [3] Overnight Burn-In  Est. Time: 9.7h   Tests 0-28               Time/Test: 200s  Iterations: 6
 [4] FCLK Tests         Est. Time: 1.0h   Tests 12,14-15,21,25,28  Time/Test: 300s  Iterations: 2
-[5] Non-FCLK Tests     Est. Time: 3.8h   Tests all except FCLK    Time/Test: 300s  Iterations: 2
+[5] Non-FCLK Tests     Est. Time: 2.9h   Tests all except FCLK    Time/Test: 150s  Iterations: 3
 [6] List available tests
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
@@ -156,6 +155,15 @@ the live number. Values vary a lot between tests: latency-bound tests
 (DepChain, PtrChase) are deliberately low, since they're optimized for
 random access rather than throughput; pure bandwidth tests (Random,
 WriteStorm) are close to actual memory bandwidth.
+
+The remaining time shown per test (`Xs left`) is only for that one test.
+After each finished test, a `Run remaining : Xh Ym  (ETA HH:MM)` line shows
+how much of the whole run (all remaining tests × passes) is left and the
+estimated wall-clock finish time; the same estimate also appears once at
+the very start of the run as `Est. finish`. Both are a rough estimate based
+on the configured test count/duration, not on actual progress — a skipped
+test (e.g. CCDCross on a single-CCD CPU) makes the real finish a little
+earlier than shown.
 
 ## Error Behavior
 

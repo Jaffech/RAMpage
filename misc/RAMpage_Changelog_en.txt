@@ -3,11 +3,32 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.5  -  Run ETA, frequency detection removed, Non-FCLK redistributed
+--------------------------------------------------------------------------------
+  - New line "Run remaining : Xh Ym (ETA HH:MM)" after every finished test,
+    plus "Est. finish" in the start banner: shows remaining time/target
+    clock time for the WHOLE run, not just the current test. Previously
+    there was no way to tell "mid-run" when a run would finish.
+  - RAM-frequency auto-detection removed on both platforms: the Windows
+    SMBIOS reader sometimes returned values above 1 million MT/s, the
+    Linux DMI reader a consistently wrong fixed value regardless of the
+    actual setting. [7] Edit RAM Frequency + tREFI remains the only input
+    source, RefreshStr's 9-point fallback hedge is unchanged.
+  - Message for unknown frequency reworded: "Mem Freq and tREFI not known,
+    use [7]. Otherwise default values are loaded" instead of "Memory
+    Frequency not detected, use [7]".
+  - Non-FCLK preset redistributed to 3 x 150 s instead of 2 x 300 s,
+    matching the Standard/Overnight change in v0.8.4: 2.9 h instead of
+    3.8 h with an extra window position. FCLK preset deliberately stays
+    at 2 x 300 s.
+
+--------------------------------------------------------------------------------
 v0.8.4  -  WrWrStr windowed, Standard and Overnight redistributed
 --------------------------------------------------------------------------------
   - WrWrStr no longer runs across the whole thread chunk but over a fixed
     256 MiB window. It was the only write test scattering (Feistel-permuted)
-    through the entire chunk: 56.7 s per iteration at 2x32 GiB, so 2
+    through the entire chunk: 56
+    .7 s per iteration at 2x32 GiB, so 2
     completed iterations per 120 s call, and none at all at 2x64 GiB
     (129 s) - it verified nothing there. Now 3.4 s per iteration, measured
     identical at 19.1 and 6.9 GiB buffer, so independent of RAM size.
