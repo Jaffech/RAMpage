@@ -3,6 +3,34 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.4  -  WrWrStr windowed, Standard and Overnight redistributed
+--------------------------------------------------------------------------------
+  - WrWrStr no longer runs across the whole thread chunk but over a fixed
+    256 MiB window. It was the only write test scattering (Feistel-permuted)
+    through the entire chunk: 56.7 s per iteration at 2x32 GiB, so 2
+    completed iterations per 120 s call, and none at all at 2x64 GiB
+    (129 s) - it verified nothing there. Now 3.4 s per iteration, measured
+    identical at 19.1 and 6.9 GiB buffer, so independent of RAM size.
+  - 256 MiB rather than the usual 64 MiB because the test lives off the
+    DISTANCE between its four regions (tWRWR_SC/SD/DD). At 64 MiB they
+    would sit 16 MiB apart, this way it stays 64 MiB. Access pattern,
+    region split and verification are unchanged.
+  - Standard Test is now 3 passes of 150 s instead of 2 of 300 s: 3.6 h
+    instead of 4.8 h runtime at 28.1 % instead of 20.1 % window-test
+    coverage. Overnight Burn-In 6 passes of 200 s instead of 3 of 600 s:
+    9.7 h instead of 14.5 h at 47.7 % instead of 28.1 %. No test dropped.
+  - Reason: coverage depends on the PASS COUNT, every pass takes a new
+    window position. Duration per call only buys repetitions on the same
+    cells, and those are long saturated at thousands of iterations per
+    call. Shorter calls only became possible through the WrWrStr window -
+    the floor used to be 283 s, it is now around 122 s (below that
+    BitReversal at 24 s per iteration drops under a fifth of the window).
+  - Quick & Dirty (2 x 120 s) and the FCLK / non-FCLK presets (2 x 300 s
+    each) are unchanged. DEFAULT_TEST_SECS/DEFAULT_PASSES still follow the
+    Standard preset because the menu's start configuration is exactly that;
+    case 4/5 therefore carry their 300 s explicitly now.
+
+--------------------------------------------------------------------------------
 v0.8.3  -  Window placement now really depends on the seed
 --------------------------------------------------------------------------------
   - Stress-window placement now derives from mix64(seed) instead of the raw

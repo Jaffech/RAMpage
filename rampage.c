@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.3"
+#define RAMPAGE_VERSION "0.8.4"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -932,8 +932,8 @@ static int ram_build_l3_map(RamL3Map *m)
  * ---------------------------------------------------------------------- */
 #define DEFAULT_MEM_PERCENT     90
 #define DEFAULT_THREADS         0
-#define DEFAULT_PASSES          2
-#define DEFAULT_TEST_SECS       300
+#define DEFAULT_PASSES          3
+#define DEFAULT_TEST_SECS       150
 #define MAX_ERRORS              1024
 #define HAMMER_REPS             500000
 #define MODULO_X                20
@@ -1004,6 +1004,20 @@ static int ram_build_l3_map(RamL3Map *m)
  * RefreshStable-Test hat keine explizite Blockgroesse (Test Block Size=0),
  * laeuft also nicht ueber einen extra grossen Bereich. */
 #define REFRESH_WINDOW_BYTES    (4UL * 1024 * 1024)
+
+/* WrWrStr braucht ein groesseres Fenster als die Row-Tests: der Test lebt vom
+ * ABSTAND seiner vier Regionen zueinander (tWRWR_SC/SD/DD unterscheiden sich
+ * danach, ob zwei aufeinanderfolgende Writes denselben Sub-Channel, dasselbe
+ * DIMM oder verschiedene treffen). Bei STRESS_WINDOW_BYTES laegen die vier
+ * Regionen nur 16 MiB auseinander, bei 256 MiB bleiben es 64 MiB.
+ * Ueberhaupt gefenstert wird er, weil er als einziger Schreibtest gestreut
+ * (Feistel-permutiert) ueber den GANZEN Chunk lief: gemessen 56,7 s je
+ * Iteration bei 2x32 GiB, also nur 2 abgeschlossene Iterationen je
+ * 120-s-Aufruf, und bei 2x64 GiB (129 s) keine einzige - dort verifizierte
+ * er gar nichts mehr. Mit Fenster rund 3 s je Iteration, und die
+ * Wiederholrate je Row steigt um etwa Faktor 19 (dieselbe Begruendung wie
+ * bei STRESS_WINDOW_BYTES). */
+#define WRWR_WINDOW_BYTES       (256UL * 1024 * 1024)
 
 /* -------------------------------------------------------------------------
  * ANSI colours
@@ -4742,8 +4756,13 @@ rdrdstress_done:;
  * ---------------------------------------------------------------------- */
 static uint64_t test_wrwrstress(ThreadCtx *ctx)
 {
-    uint64_t *p   = (uint64_t *)ctx->buf;
-    size_t    n   = ctx->size / sizeof(uint64_t);
+    /* Fenster statt ganzem Chunk, siehe WRWR_WINDOW_BYTES. Zugriffsmuster,
+     * Regionenaufteilung und Verifikation bleiben unveraendert - es
+     * schrumpft nur der Bereich, ueber den sie laufen. */
+    size_t win_off, win_size;
+    compute_stress_window(ctx, WRWR_WINDOW_BYTES, &win_off, &win_size);
+    uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
+    size_t    n   = win_size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
     size_t region = n / 4;
@@ -4788,7 +4807,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             bytes_iter += 4 * sizeof(uint64_t);
         }
         _mm_sfence();
-        flush_buffer(ctx->buf, ctx->size);
+        flush_buffer((const uint8_t *)p, win_size);
 
         /* Phase 2: verify - eigene, unabhaengige Permutation, damit die
          * Verify-Reihenfolge nicht zufaellig mit der Schreibreihenfolge
@@ -4811,10 +4830,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
             uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)idx*8, e0, g0); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
+            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3); err++; }
             bytes_iter += 4 * sizeof(uint64_t);
         }
 
@@ -4836,7 +4855,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 bytes_iter += 4 * sizeof(uint64_t);
             }
             _mm_sfence();
-            flush_buffer(ctx->buf, ctx->size);
+            flush_buffer((const uint8_t *)p, win_size);
 
             uint64_t permkey4 = permkey1 ^ 0xC3C3C3C3C3C3C3C3ULL;
             for (i = 0; i < region && !g_stop; i++) {
@@ -4856,10 +4875,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
                 uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)idx*8, e0, g0); err++; }
-                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
-                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
-                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
+                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0); err++; }
+                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1); err++; }
+                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2); err++; }
+                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3); err++; }
                 bytes_iter += 4 * sizeof(uint64_t);
             }
         }
@@ -6402,9 +6421,9 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         print_preset_line("1", "Quick & Dirty",     15, "0-14",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
         print_preset_line("2", "Standard Test",     29, "0-28",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
-        print_preset_line("3", "Overnight Burn-In", 29, "0-28",     600,               3, strcmp(active_preset, "Overnight Burn-In") == 0);
-        print_preset_line("4", "FCLK Tests",         6, "12,14-15,21,25,28", DEFAULT_TEST_SECS, 2, strcmp(active_preset, "FCLK Tests") == 0);
-        print_preset_line("5", "Non-FCLK Tests",    23, "all except FCLK",DEFAULT_TEST_SECS, 2, strcmp(active_preset, "Non-FCLK Tests") == 0);
+        print_preset_line("3", "Overnight Burn-In", 29, "0-28",     200,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
+        print_preset_line("4", "FCLK Tests",         6, "12,14-15,21,25,28", 300,               2, strcmp(active_preset, "FCLK Tests") == 0);
+        print_preset_line("5", "Non-FCLK Tests",    23, "all except FCLK",300,               2, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -6462,17 +6481,35 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 14);
             active_preset = "Quick & Dirty";
             continue;
-        case 2: /* Standard Test: alle Tests, Standard-Passes */
+        case 2: /* Standard Test: alle 29 Tests, 3 Passes a 150 s = 3,6 h.
+                 * Vorher 2 x 300 s (4,8 h). Gleiche Testmenge, nur anders
+                 * verteilt: die Abdeckung der Fenstertests haengt an der
+                 * PASSZAHL (jeder Pass eine neue Fensterlage), die Dauer je
+                 * Aufruf nur an der Wiederholrate - und die ist mit
+                 * Tausenden Iterationen je Aufruf laengst gesaettigt.
+                 * Gemessen bei 2x32 GiB: Abdeckung 20,1 % -> 28,1 % bei
+                 * gleichzeitig 1,2 h kuerzerer Laufzeit. Untergrenze fuer
+                 * test_secs sind rund 122 s (dann faellt BitReversal mit
+                 * 24 s je Iteration unter ein Fuenftel des Fensters);
+                 * moeglich wurde das erst, seit WrWrStr gefenstert ist,
+                 * davor lag die Grenze bei 283 s.
+                 * DEFAULT_PASSES/DEFAULT_TEST_SECS tragen diese Werte, weil
+                 * die Startkonfiguration des Menues genau dieses Preset ist
+                 * (siehe dort). Die FCLK-/Non-FCLK-Presets (case 4/5) haben
+                 * ihre 2 x 300 s deshalb seit v0.8.4 hart stehen. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = DEFAULT_PASSES;
             *test_secs = DEFAULT_TEST_SECS;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Standard Test";
             continue;
-        case 3: /* Overnight Burn-In: 3 Passes, 10 min/Test */
+        case 3: /* Overnight Burn-In: alle 29 Tests, 6 Passes a 200 s = 9,7 h.
+                 * Vorher 3 x 600 s (14,5 h) - dieselbe Ueberlegung wie bei
+                 * case 2, hier noch deutlicher: Abdeckung 28,1 % -> 47,7 %
+                 * bei 4,8 h weniger Laufzeit. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 3;
-            *test_secs = 600;
+            *passes    = 6;
+            *test_secs = 200;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Overnight Burn-In";
             continue;
@@ -6481,14 +6518,16 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * sich auf Ein-CCD-CPUs als SKIP ab. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
-            *test_secs = DEFAULT_TEST_SECS;
+            /* v0.8.4 fix statt DEFAULT_TEST_SECS: das folgt jetzt dem
+             * Standard-Preset (150 s), dieses Preset bleibt bei 300 s. */
+            *test_secs = 300;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = is_fclk_test(i);
             active_preset = "FCLK Tests";
             continue;
         case 5: /* Alle Tests AUSSER den 5 FCLK-Tests, 2 Passes */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
-            *test_secs = DEFAULT_TEST_SECS;
+            *test_secs = 300;   /* v0.8.4, siehe case 4 */
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = !is_fclk_test(i);
             active_preset = "Non-FCLK Tests";
             continue;

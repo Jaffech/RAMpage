@@ -65,14 +65,14 @@ Zifferntaste umschaltbar auf einen der vordefinierten Presets:
 Actual Testsettings
   Preset         : Standard Test
   RAM Usage      : 90%
-  Time/Test      : 300s
-  Iterations     : 2
+  Time/Test      : 150s
+  Iterations     : 3
   Tests selected : 29 / 29
-  Est. total     : ~290 min
+  Est. total     : ~217 min
 
 [1] Quick & Dirty      Est. Time: 1.0h   Tests 0-14               Time/Test: 120s  Iterations: 2
-[2] Standard Test      Est. Time: 4.8h   Tests 0-28               Time/Test: 300s  Iterations: 2
-[3] Overnight Burn-In  Est. Time: 14.5h  Tests 0-28               Time/Test: 600s  Iterations: 3
+[2] Standard Test      Est. Time: 3.6h   Tests 0-28               Time/Test: 150s  Iterations: 3
+[3] Overnight Burn-In  Est. Time: 9.7h   Tests 0-28               Time/Test: 200s  Iterations: 6
 [4] FCLK Tests         Est. Time: 1.0h   Tests 12,14-15,21,25,28  Time/Test: 300s  Iterations: 2
 [5] Non-FCLK Tests     Est. Time: 3.8h   Tests all except FCLK    Time/Test: 300s  Iterations: 2
 [6] List available tests
@@ -125,22 +125,27 @@ allein hergeben, weil ihre Belastung für keinen verfügbaren Zähler sichtbar i
 | 27 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
 | 28 | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
 
-Die 6 FCLK-Tests (11, 12, 13, 15, 16, 17) sind bewusst nicht zusammenhängend
-indiziert: die 3 mit der höchsten gemessenen Fabric-Last (FabricFld,
-LLCThrash, ProdCons) liegen innerhalb der Quick & Dirty-Auswahl (Tests
-0-14), die schwächeren (CCDCross, FabChain, ShareStorm) dahinter. CCDCross
-steht dort, weil seine Fabric-Last noch nicht gemessen ist — das geht nur auf
-einer Multi-CCD-CPU — und Quick & Dirty genau 3 FCLK-Tests enthalten soll.
+Die 6 FCLK-Tests (12, 14, 15, 21, 25, 28 — ShareStorm, ProdCons, CCDCross,
+FabricFld, LLCThrash, FabChain) liegen in der Reihenfolge weit auseinander:
+sie teilen sich einen einzigen Belastungsmechanismus, daher zieht die
+Abdeckungs-Einzigartigkeit sie trotz vergleichbarer gemessener Last
+auseinander. Zwei davon (ShareStorm, ProdCons) plus der tREFI-Test
+RefreshStr (13) liegen innerhalb der Quick & Dirty-Auswahl (Tests 0-14).
+Vorgabe seit v0.8.2: mindestens zwei FCLK-Tests plus ein tREFI-Test in den
+Top 15 — die ältere Regel ("genau die 3 härtesten FCLK-Tests") ist entfallen,
+sie sagte nie, an welcher Achse "härtest" gemessen wird.
 
 Auf Single-CCD-CPUs meldet sich CCDCross als SKIP ab; der Grund steht in der
 Ergebnistabelle, im Log und in der CSV. Er wird nicht stillschweigend durch
 einen schwächeren Test ersetzt.
 
 Hinweis beim Vergleich mit älteren Läufen: die Index-Zuordnung hat sich in
-v0.7.3, in v0.8.0 (SSOStorm/LoadStep auf 2/3) und in v0.8.1 (SoakRetain auf
-5, CCDCross auf 15) geändert. Logs und Ergebnis-CSVs führen den Test*namen*
-und bleiben damit versionsübergreifend vergleichbar — nur von Hand notierte
-Index-Auswahlen bezeichnen danach andere Tests.
+v0.7.3, in v0.8.0 (SSOStorm/LoadStep auf 2/3), in v0.8.1 (SoakRetain auf 5,
+CCDCross auf 15) und in v0.8.2 (Komplettumsortierung auf die oben
+beschriebene Messgrundlage — praktisch jeder Index betroffen) geändert.
+Logs und Ergebnis-CSVs führen den Test*namen* und bleiben damit
+versionsübergreifend vergleichbar — nur von Hand notierte Index-Auswahlen
+bezeichnen danach andere Tests.
 
 ## Live-Anzeige
 
@@ -170,7 +175,7 @@ Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test
 ```
 ==================================================
 Test       : DepChain
-Duration   : 300 s
+Duration   : 150 s
 Bandwidth  : 42.81 GB/s
 Errors     : 0
 ==================================================
@@ -225,15 +230,17 @@ Test bisher kein Vorschlag in dieser Kategorie.
 - **Programmsprache:** die sichtbare Ausgabe des Programms selbst (Menü,
   Fortschrittsanzeige, `[FAIL]`-Block) ist seit v0.5.7 durchgehend Englisch,
   unabhängig davon, welche Sprache dieses README verwendet
-- Reihenfolge: jeder Pass läuft Test 0–26 komplett durch, bevor der nächste
+- Reihenfolge: jeder Pass läuft Test 0–28 komplett durch, bevor der nächste
   beginnt — spätere Passes laufen auf warmen DIMMs
-- **Fixe Stress-Fenster:** Hammer, HammerStorm, BankConfl und RowCross
-  arbeiten in einem festen 64-MiB-Fenster (RefreshStr in 4 MiB) statt den
-  kompletten Puffer zu sweepen — die Wiederholrate auf denselben
-  physischen Zellen ist es, die Retention-/Timing-Marginal-Fehler überhaupt
-  sichtbar macht; Coverage über den gesamten Puffer entsteht stattdessen
-  über verschiedene Passes (neuer Seed → neues Fenster). Niedrige GB/s-Werte
-  bei diesen Tests sind dadurch normal, kein Bug.
+- **Fixe Stress-Fenster:** Hammer, HammerStorm, BankConfl, RowCross und
+  WrWrStr arbeiten in einem festen Fenster statt den kompletten Puffer zu
+  sweepen — 64 MiB (RefreshStr: 4 MiB; WrWrStr: 256 MiB, weil der Test vom
+  ABSTAND seiner vier Regionen zueinander lebt und dafür mehr Platz
+  braucht) — die Wiederholrate auf denselben physischen Zellen ist es, die
+  Retention-/Timing-Marginal-Fehler überhaupt sichtbar macht; Coverage über
+  den gesamten Puffer entsteht stattdessen über verschiedene Passes (neuer
+  Seed → neues Fenster). Niedrige GB/s-Werte bei diesen Tests sind dadurch
+  normal, kein Bug.
 - **Windows:** administrative Rechte werden empfohlen, aber nicht zwingend
   benötigt (größerer nutzbarer Puffer). Ohne Linux-typische Huge Pages gilt
   die Row-/Bank-Adjazenz-Annahme (`DRAM_ROW`), auf die Hammer/HammerStorm/

@@ -3,6 +3,36 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.4  -  WrWrStr gefenstert, Standard und Overnight neu verteilt
+--------------------------------------------------------------------------------
+  - WrWrStr laeuft nicht mehr ueber den kompletten Thread-Chunk, sondern
+    ueber ein festes 256-MiB-Fenster. Er war der einzige Schreibtest, der
+    gestreut (Feistel-permutiert) durch den ganzen Chunk lief: gemessen
+    56,7 s je Iteration bei 2x32 GiB, also 2 abgeschlossene Iterationen je
+    120-s-Aufruf, und bei 2x64 GiB (129 s) keine einzige - dort verifizierte
+    er gar nichts mehr. Jetzt 3,4 s je Iteration, nachgemessen identisch bei
+    19,1 und 6,9 GiB Puffer, also unabhaengig von der RAM-Menge.
+  - 256 MiB statt der ueblichen 64 MiB, weil der Test vom ABSTAND seiner
+    vier Regionen lebt (tWRWR_SC/SD/DD). Bei 64 MiB laegen sie 16 MiB
+    auseinander, so bleiben es 64 MiB. Zugriffsmuster, Regionenaufteilung
+    und Verifikation sind unveraendert.
+  - Standard Test jetzt 3 Passes a 150 s statt 2 a 300 s: 3,6 h statt 4,8 h
+    Laufzeit bei gleichzeitig 28,1 % statt 20,1 % Abdeckung der
+    Fenstertests. Overnight Burn-In 6 Passes a 200 s statt 3 a 600 s:
+    9,7 h statt 14,5 h bei 47,7 % statt 28,1 %. Kein Test gestrichen.
+  - Grund: die Abdeckung haengt an der PASSZAHL, jeder Pass belegt eine
+    neue Fensterlage. Die Dauer je Aufruf kauft nur Wiederholungen auf
+    denselben Zellen, und die sind mit Tausenden Iterationen je Aufruf
+    laengst gesaettigt. Kuerzere Aufrufe wurden ueberhaupt erst durch das
+    WrWrStr-Fenster moeglich - davor lag die Untergrenze bei 283 s, jetzt
+    bei rund 122 s (dann faellt BitReversal mit 24 s je Iteration unter ein
+    Fuenftel des Fensters).
+  - Quick & Dirty (2 x 120 s), FCLK- und Non-FCLK-Preset (je 2 x 300 s)
+    unveraendert. DEFAULT_TEST_SECS/DEFAULT_PASSES folgen weiterhin dem
+    Standard-Preset, da die Startkonfiguration des Menues genau dieses ist;
+    case 4/5 tragen ihre 300 s deshalb jetzt hart.
+
+--------------------------------------------------------------------------------
 v0.8.3  -  Fensterlage haengt jetzt wirklich am Seed
 --------------------------------------------------------------------------------
   - Fensterlage der Stresstests haengt jetzt an mix64(seed) statt am rohen
