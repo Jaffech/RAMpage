@@ -12,6 +12,7 @@ WIN_TARGET = rampage.exe
 SRC        = rampage.c
 RC         = assets/rampage.rc
 ICO        = assets/rampage.ico
+MANIFEST   = assets/rampage.manifest
 RES        = rampage_res.o
 
 .PHONY: all windows clean install
@@ -24,7 +25,7 @@ $(TARGET): $(SRC)
 
 windows: $(WIN_TARGET)
 
-$(RES): $(RC) $(ICO)
+$(RES): $(RC) $(ICO) $(MANIFEST)
 	$(WINDRES) $(RC) -O coff -o $@
 
 $(WIN_TARGET): $(SRC) $(RES)

@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.5"
+#define RAMPAGE_VERSION "0.8.6"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1689,7 +1689,8 @@ static const DiagEntry DIAGNOSIS[] = {
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
     { "LLCThrash",    "FCLK marginal - retry capacity exceeded",
                        "",
-                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
+                       "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
+                       "FCLK -33 MHz" },
     { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
@@ -6290,13 +6291,13 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("  CPU            : %s\n", cpu_model);
         printf("  Logical CPUs   : %d\n", ncpus);
         if (total > 0)
-            printf("  Installed RAM  : %.1f GB\n",
-                   (double)total / (1000.0 * 1000 * 1000));
+            printf("  Installed RAM  : %.1f GiB\n",
+                   (double)total / (1024.0 * 1024 * 1024));
         else
             printf("  Installed RAM  : unknown\n");
         if (freeb > 0)
-            printf("  Free RAM       : %.1f GB\n",
-                   (double)freeb / (1000.0 * 1000 * 1000));
+            printf("  Free RAM       : %.1f GiB\n",
+                   (double)freeb / (1024.0 * 1024 * 1024));
         else
             printf("  Free RAM       : unknown\n");
         if (ram_speed_mts > 0)
@@ -6728,8 +6729,8 @@ int main(int argc, char **argv)
 
         fprintf(g_logfile, "CPU : %s\n", log_cpu);
         if (log_ram_bytes > 0)
-            fprintf(g_logfile, "RAM : %.1f GB\n",
-                    (double)log_ram_bytes / (1000.0 * 1000 * 1000));
+            fprintf(g_logfile, "RAM : %.1f GiB\n",
+                    (double)log_ram_bytes / (1024.0 * 1024 * 1024));
         else
             fprintf(g_logfile, "RAM : unknown\n");
         if (log_l3_bytes > 0)
@@ -7035,11 +7036,26 @@ int main(int argc, char **argv)
     printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
            COL_RESET);
 
+    /* v0.8.6: dieselbe RESULTS-Box + Pro-Test-Tabelle zusaetzlich ans Ende
+     * der Log-Datei -- bisher stand dort nur die knappe RESULT: PASS/FAIL-
+     * Zeile, die vollstaendige Uebersicht gab es nur im Terminal. Ohne
+     * ANSI-Farbcodes, sonst textidentisch. */
+    if (g_logfile) {
+        fprintf(g_logfile, "\n══════════════════════ RESULTS ════════════════════════\n");
+        fprintf(g_logfile, "  Duration    : %.1f min  (%.0f s)\n",
+                total_elapsed/60.0, total_elapsed);
+        fprintf(g_logfile, "  Total errors: %" PRIu64 "  %s\n",
+                g_errors, g_errors == 0 ? "– PASS" : "– FAIL");
+        fprintf(g_logfile, "═══════════════════════════════════════════════════════\n");
+    }
+
     /* Pro-Test-Zusammenfassung: nur Tests auflisten, die tatsaechlich
      * gelaufen sind (test_mask kann einzelne Tests ausgeschlossen haben).
      * Speed = Gesamt-Bytes / Gesamt-Zeit ueber alle Passes hinweg (echter
      * Durchschnitt, keine Momentanmessung). */
     printf("\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
+    if (g_logfile)
+        fprintf(g_logfile, "\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
     for (int i = 0; i < NUM_TESTS; i++) {
         /* v0.8.1: uebersprungene Tests mit ausgewiesenem Grund auflisten
          * statt sie wegzulassen. Ein fehlender Eintrag waere von "nicht
@@ -7053,6 +7069,10 @@ int main(int argc, char **argv)
                    g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
             if (g_csvfile)
                 fprintf(g_csvfile, "%s;skip;%s\r\n", TESTS[i].name,
+                        g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
+            if (g_logfile)
+                fprintf(g_logfile, "  %-12s  %8s  %14s\n",
+                        TESTS[i].name, "skip",
                         g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
             continue;
         }
@@ -7071,6 +7091,9 @@ int main(int argc, char **argv)
             fprintf(g_csvfile, "%s;%" PRIu64 ";%s\r\n",
                     TESTS[i].name, g_summary[i].errors, speed_str);
         }
+        if (g_logfile)
+            fprintf(g_logfile, "  %-12s  %8" PRIu64 "  %9.1f GB/s\n",
+                    TESTS[i].name, g_summary[i].errors, gbps);
     }
     if (g_csvfile) {
         fflush(g_csvfile);
@@ -7125,8 +7148,12 @@ int main(int argc, char **argv)
      * die gerade gedruckten RESULTS (insbesondere die FAIL-Fehlertabelle)
      * waeren dadurch nicht mehr lesbar. Linux-Terminals bleiben nach
      * Prozessende ohnehin offen (Shell-Prompt kehrt zurueck), daher nur
-     * unter Windows noetig. */
-    printf("\nPress Enter to exit...");
+     * unter Windows noetig. v0.8.6: der sichtbare "Press Enter to exit..."-
+     * Hinweis ist weg (Enter war die einzige Taste, die tatsaechlich etwas
+     * bewirkte -- jede andere wurde von getchar() bis zum naechsten '\n'
+     * stillschweigend verschluckt, wirkte also wie "reagiert auf nichts").
+     * Das Warten selbst bleibt: ohne das wuerde das Fenster sofort
+     * verschwinden. */
     fflush(stdout);
     int c; while ((c = getchar()) != '\n' && c != EOF) {}
 #endif

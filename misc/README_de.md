@@ -222,7 +222,7 @@ Test bisher kein Vorschlag in dieser Kategorie.
 | 22 | Hammer      | Refresh-Marginal (Retention) unter isoliertem Hammering | tREFI -5000 | - | RAM-Temperatur senken (Airflow) |
 | 23 | SoakRetain  | Retention über Sekunden — tREFI zu weit gedehnt für die schwächsten Zellen | tREFI -10000 (oder zurück auf 32768) | VDD +0.02V | RAM-Temperatur senken (Airflow) |
 | 24 | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +2 und tFAW +8 | - | - |
-| 25 | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
+| 25 | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz |
 | 26 | BusTurn     | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - |
 | 27 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über | tRFC +15 | - | - |
 | 28 | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
@@ -250,8 +250,13 @@ Test bisher kein Vorschlag in dieser Kategorie.
   den gesamten Puffer entsteht stattdessen über verschiedene Passes (neuer
   Seed → neues Fenster). Niedrige GB/s-Werte bei diesen Tests sind dadurch
   normal, kein Bug.
-- **Windows:** administrative Rechte werden empfohlen, aber nicht zwingend
-  benötigt (größerer nutzbarer Puffer). Ohne Linux-typische Huge Pages gilt
-  die Row-/Bank-Adjazenz-Annahme (`DRAM_ROW`), auf die Hammer/HammerStorm/
-  BankConfl/RowCross setzen, nicht so zuverlässig wie unter Linux —
-  Testtiefe ist ansonsten identisch.
+- **Windows:** das Programm fordert automatisch per UAC-Prompt
+  Administratorrechte an (größerer nutzbarer Puffer). Ohne
+  Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-Annahme
+  (`DRAM_ROW`), auf die Hammer/HammerStorm/BankConfl/RowCross setzen,
+  nicht so zuverlässig wie unter Linux — Testtiefe ist ansonsten
+  identisch.
+
+---
+
+Entwickelt mit Unterstützung von Claude (Anthropic).

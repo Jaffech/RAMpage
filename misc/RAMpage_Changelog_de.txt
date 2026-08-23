@@ -3,62 +3,83 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.6  -  LLCThrash-VDDG-Hinweis, Windows-Admin-Autoanfrage, RAM in GiB
+--------------------------------------------------------------------------------
+  - LLCThrash-Diagnose um VDDG_CCD/VDDG_IOD +0,02V ergänzt, zusätzlich
+    zur bisherigen SoC-Voltage-Empfehlung.
+  - Windows-.exe fordert Administratorrechte jetzt automatisch per
+    UAC-Prompt an (eingebettetes Manifest), statt manuellem Rechtsklick
+    "Als Administrator ausführen".
+  - RAM-Anzeige ("Installed RAM", "Free RAM", Logfile) auf GiB (binär,
+    /1024^3) statt dezimale GB umgestellt, passend zur bereits
+    bestehenden Buffer-Anzeige in GiB.
+  - Log-Datei bekommt jetzt am Ende dieselbe RESULTS-Box und Pro-Test-
+    Tabelle wie das Terminal, statt nur der knappen RESULT: PASS/FAIL-
+    Zeile.
+  - Sichtbarer "Press Enter to exit..."-Hinweis unter Windows entfernt.
+    Enter war die einzige Taste, die wirklich etwas bewirkte -- jede
+    andere wurde von getchar() bis zum naechsten Zeilenumbruch
+    stillschweigend verschluckt, wirkte also wirkungslos. Das Warten
+    selbst bleibt (sonst schliesst sich das Konsolenfenster bei
+    Doppelklick-Start sofort und die RESULTS waeren nicht mehr lesbar).
+
+--------------------------------------------------------------------------------
 v0.8.5  -  Run-ETA, Frequenzerkennung entfernt, Non-FCLK neu verteilt
 --------------------------------------------------------------------------------
   - Neue Zeile "Run remaining : Xh Ym (ETA HH:MM)" nach jedem abgeschlossenen
-    Test sowie "Est. finish" im Start-Banner: zeigt Restzeit/Zieluhrzeit fuer
-    den GESAMTEN Lauf, nicht nur fuer den aktuellen Einzeltest. Bisher liess
-    sich "mittendrin" nicht abschaetzen, wann ein Lauf fertig wird.
+    Test sowie "Est. finish" im Start-Banner: zeigt Restzeit/Zieluhrzeit für
+    den GESAMTEN Lauf, nicht nur für den aktuellen Einzeltest. Bisher ließ
+    sich "mittendrin" nicht abschätzen, wann ein Lauf fertig wird.
   - RAM-Frequenz-Autoerkennung auf beiden Plattformen entfernt: der Windows-
-    SMBIOS-Reader lieferte teils Werte ueber 1 Mio. MT/s, der Linux-DMI-
-    Reader durchgehend einen falschen fixen Wert unabhaengig von der echten
+    SMBIOS-Reader lieferte teils Werte über 1 Mio. MT/s, der Linux-DMI-
+    Reader durchgehend einen falschen fixen Wert unabhängig von der echten
     Einstellung. [7] Edit RAM Frequency + tREFI bleibt die einzige
-    Eingabequelle, der 9-Punkte-Fallback-Hedge fuer RefreshStr ist
-    unveraendert.
+    Eingabequelle, der 9-Punkte-Fallback-Hedge für RefreshStr ist
+    unverändert.
   - Anzeige bei unbekannter Frequenz umformuliert: "Mem Freq and tREFI not
     known, use [7]. Otherwise default values are loaded" statt "Memory
     Frequency not detected, use [7]".
   - Non-FCLK-Preset auf 3 x 150 s statt 2 x 300 s umverteilt, analog zu
-    Standard/Overnight in v0.8.4: 2,9 h statt 3,8 h bei einer zusaetzlichen
+    Standard/Overnight in v0.8.4: 2,9 h statt 3,8 h bei einer zusätzlichen
     Fensterlage. FCLK-Preset bleibt bewusst bei 2 x 300 s.
 
 --------------------------------------------------------------------------------
 v0.8.4  -  WrWrStr gefenstert, Standard und Overnight neu verteilt
 --------------------------------------------------------------------------------
-  - WrWrStr laeuft nicht mehr ueber den kompletten Thread-Chunk, sondern
-    ueber ein festes 256-MiB-Fenster. Er war der einzige Schreibtest, der
+  - WrWrStr läuft nicht mehr über den kompletten Thread-Chunk, sondern
+    über ein festes 256-MiB-Fenster. Er war der einzige Schreibtest, der
     gestreut (Feistel-permutiert) durch den ganzen Chunk lief: gemessen
     56,7 s je Iteration bei 2x32 GiB, also 2 abgeschlossene Iterationen je
     120-s-Aufruf, und bei 2x64 GiB (129 s) keine einzige - dort verifizierte
     er gar nichts mehr. Jetzt 3,4 s je Iteration, nachgemessen identisch bei
-    19,1 und 6,9 GiB Puffer, also unabhaengig von der RAM-Menge.
-  - 256 MiB statt der ueblichen 64 MiB, weil der Test vom ABSTAND seiner
-    vier Regionen lebt (tWRWR_SC/SD/DD). Bei 64 MiB laegen sie 16 MiB
+    19,1 und 6,9 GiB Puffer, also unabhängig von der RAM-Menge.
+  - 256 MiB statt der üblichen 64 MiB, weil der Test vom ABSTAND seiner
+    vier Regionen lebt (tWRWR_SC/SD/DD). Bei 64 MiB lägen sie 16 MiB
     auseinander, so bleiben es 64 MiB. Zugriffsmuster, Regionenaufteilung
-    und Verifikation sind unveraendert.
+    und Verifikation sind unverändert.
   - Standard Test jetzt 3 Passes a 150 s statt 2 a 300 s: 3,6 h statt 4,8 h
     Laufzeit bei gleichzeitig 28,1 % statt 20,1 % Abdeckung der
     Fenstertests. Overnight Burn-In 6 Passes a 200 s statt 3 a 600 s:
     9,7 h statt 14,5 h bei 47,7 % statt 28,1 %. Kein Test gestrichen.
-  - Grund: die Abdeckung haengt an der PASSZAHL, jeder Pass belegt eine
+  - Grund: die Abdeckung hängt an der PASSZAHL, jeder Pass belegt eine
     neue Fensterlage. Die Dauer je Aufruf kauft nur Wiederholungen auf
     denselben Zellen, und die sind mit Tausenden Iterationen je Aufruf
-    laengst gesaettigt. Kuerzere Aufrufe wurden ueberhaupt erst durch das
-    WrWrStr-Fenster moeglich - davor lag die Untergrenze bei 283 s, jetzt
-    bei rund 122 s (dann faellt BitReversal mit 24 s je Iteration unter ein
-    Fuenftel des Fensters).
+    längst gesättigt. Kürzere Aufrufe wurden überhaupt erst durch das
+    WrWrStr-Fenster möglich - davor lag die Untergrenze bei 283 s, jetzt
+    bei rund 122 s (dann fällt BitReversal mit 24 s je Iteration unter ein
+    Fünftel des Fensters).
   - Quick & Dirty (2 x 120 s), FCLK- und Non-FCLK-Preset (je 2 x 300 s)
-    unveraendert. DEFAULT_TEST_SECS/DEFAULT_PASSES folgen weiterhin dem
-    Standard-Preset, da die Startkonfiguration des Menues genau dieses ist;
+    unverändert. DEFAULT_TEST_SECS/DEFAULT_PASSES folgen weiterhin dem
+    Standard-Preset, da die Startkonfiguration des Menüs genau dieses ist;
     case 4/5 tragen ihre 300 s deshalb jetzt hart.
 
 --------------------------------------------------------------------------------
-v0.8.3  -  Fensterlage haengt jetzt wirklich am Seed
+v0.8.3  -  Fensterlage hängt jetzt wirklich am Seed
 --------------------------------------------------------------------------------
-  - Fensterlage der Stresstests haengt jetzt an mix64(seed) statt am rohen
-    Seed. Der Seed traegt die Passnummer in Bit 16, `seed % span` uebernahm
-    diese Naehe unveraendert: die 64-MiB-Fenster zweier Passes lagen 64 KiB
-    auseinander, ueberlappten sich also zu 99,90 %. Der in
+  - Fensterlage der Stresstests hängt jetzt an mix64(seed) statt am rohen
+    Seed. Der Seed trägt die Passnummer in Bit 16, `seed % span` übernahm
+    diese Nähe unverändert: die 64-MiB-Fenster zweier Passes lagen 64 KiB
+    auseinander, überlappten sich also zu 99,90 %. Der in
     compute_stress_window() beschriebene Mechanismus "neuer Seed -> neues
     Fenster" war damit wirkungslos. Betrifft MaskWr, FAWStorm, RefreshStr,
     Hammer, RowCross, BankConfl, LoadStep.
@@ -66,22 +87,22 @@ v0.8.3  -  Fensterlage haengt jetzt wirklich am Seed
     Ausrichtung weggerundet wurde, lagen MaskWr und FAWStorm sogar auf
     exakt derselben Stelle. Alle sieben Fenstertests arbeiteten damit auf
     denselben 64 MiB je Thread. Vereinigte Abdeckung eines 3,44-GiB-Chunks
-    bei 2x32 GiB, gemittelt ueber alle 16 Threads und vorher jeweils
+    bei 2x32 GiB, gemittelt über alle 16 Threads und vorher jeweils
     1,94 %: Quick & Dirty 7,31 %, Standard 20,11 %, Overnight 28,15 %. Der Hebel ist die Passzahl, nicht die
-    Testdauer - das Fenster steht je Aufruf fest, laengere test_secs kaufen
+    Testdauer - das Fenster steht je Aufruf fest, längere test_secs kaufen
     Wiederholungen auf denselben Zellen, ein weiterer Pass eine neue Lage.
-    Vorher war beides wirkungslos: Overnight prueft mit 21 Fensterbelegungen
+    Vorher war beides wirkungslos: Overnight prüft mit 21 Fensterbelegungen
     exakt so viel Speicher wie Quick & Dirty mit 6. Je Testaufruf bleibt die Belastung
-    einer Zelle unveraendert (gleiche Fenstergroesse, gleiche
-    Iterationszahl); ueber den Lauf werden die Wiederholungen des zweiten
-    Passes gegen doppelte Abdeckung getauscht. Da beide Passes unabhaengige
-    Versuche sind - Disturb-Zustaende ueberdauern die 28 Minuten dazwischen
+    einer Zelle unverändert (gleiche Fenstergröße, gleiche
+    Iterationszahl); über den Lauf werden die Wiederholungen des zweiten
+    Passes gegen doppelte Abdeckung getauscht. Da beide Passes unabhängige
+    Versuche sind - Disturb-Zustände überdauern die 28 Minuten dazwischen
     nicht - ist das nie schlechter und bis zu doppelt so treffsicher.
   - DepChain, PtrChase und BitReversal starten ihr Sliding Window jetzt an
-    einer seed-abhaengigen Stelle. Der Startpunkt haengte nur an iter, das
+    einer seed-abhängigen Stelle. Der Startpunkt hängte nur an iter, das
     in jedem Pass wieder bei 0 beginnt - Pass 2 lief exakt dieselbe
     Fensterfolge ab wie Pass 1. Ab etwa 2x64 GiB blieb dadurch der Rest des
-    Thread-Chunks ueber den gesamten Lauf unberuehrt.
+    Thread-Chunks über den gesamten Lauf unberührt.
   - Quick & Dirty bleibt bei 2 Passes a 120 s (nicht 1 Pass a 240 s, gleiche
     Gesamtzeit). Gemessen auf 9800X3D: 13 der 15 Tests sind zwischen beiden
     Varianten gleichwertig, die Fenstertests gewinnen mit dem zweiten Pass
@@ -91,38 +112,38 @@ v0.8.3  -  Fensterlage haengt jetzt wirklich am Seed
 --------------------------------------------------------------------------------
 v0.8.2  -  Testreihenfolge auf Messung umgestellt
 --------------------------------------------------------------------------------
-  - Die Reihenfolge in TESTS[] stand bisher auf geschaetzter Haerte. Zwei
-    volle Messdurchgaenge (je 90 s pro Test, 9800X3D / 6000 MT/s) ergaben
+  - Die Reihenfolge in TESTS[] stand bisher auf geschätzter Härte. Zwei
+    volle Messdurchgänge (je 90 s pro Test, 9800X3D / 6000 MT/s) ergaben
     eine Rangkorrelation von Spearman rho = -0,08 zwischen der bisherigen
-    Reihenfolge und der tatsaechlichen Last auf DRAM-Bus und CPU.
-  - Gemessen wurde mit Row-Activate-Zaehlern aus dem Speichercontroller
+    Reihenfolge und der tatsächlichen Last auf DRAM-Bus und CPU.
+  - Gemessen wurde mit Row-Activate-Zählern aus dem Speichercontroller
     (amd_umc), einer Loaded-Latency-Sonde, MAB-Belegung, Store-Queue-
-    Saettigung und Uncore-Leistung. Bandbreite taugt als Kriterium nicht:
-    ein Test kann den Bus mit Kommandos saettigen und kaum Bytes bewegen.
-  - Neues Sortierkriterium: 0,6 * gemessene Haerte + 0,4 * Abdeckungs-
+    Sättigung und Uncore-Leistung. Bandbreite taugt als Kriterium nicht:
+    ein Test kann den Bus mit Kommandos sättigen und kaum Bytes bewegen.
+  - Neues Sortierkriterium: 0,6 * gemessene Härte + 0,4 * Abdeckungs-
     Einzigartigkeit. Ein Test, der einen Fehlermechanismus als einziger
     abdeckt, steht damit vor dem vierten Test derselben Sorte.
   - DepChain und PtrChase stehen auf 3/4 statt auf ihrem Messplatz 17/12.
-    Ihr Wert liegt in der Fehlerfortpflanzung - ein gekipptes Bit aendert
-    die naechste Adresse und verstaerkt sich. Das sieht keine Lastmetrik.
+    Ihr Wert liegt in der Fehlerfortpflanzung - ein gekipptes Bit ändert
+    die nächste Adresse und verstärkt sich. Das sieht keine Lastmetrik.
   - SSOStorm bleibt weit vorn, obwohl er schwach misst: er ist bewusst
     zugriffsidentisch zu WriteStorm gebaut und liegt gemessen auf jeder
-    Groesse innerhalb 1 %. Sein DQ-Schaltstrom wird in den Treibern des
-    DIMM verheizt, ausserhalb jeder auslesbaren Energiedomaene. Analytisch
+    Größe innerhalb 1 %. Sein DQ-Schaltstrom wird in den Treibern des
+    DIMM verheizt, außerhalb jeder auslesbaren Energiedomäne. Analytisch
     kippen seine Muster 99,2 % aller DQ je Beat gegen 50 % bei Zufall.
   - LoadStep ebenso: 1-20 kHz Lastwechsel liegen unter jeder erreichbaren
     Abtastrate, gemessen wird nur das bauartbedingt niedrige Zeitmittel.
   - Test-Indizes verschoben, praktisch jeder Index betroffen. FCLK-Menge
     jetzt {12,14,15,21,25,28}. Quick & Dirty bleibt Index 0-14 (15 Tests,
-    exakt 60 Minuten), enthaelt aber eine andere Auswahl.
-  - Die Regel "genau die 3 haertesten FCLK-Tests in Quick & Dirty" ist
-    entfallen - sie sagte nie, woran "haertest" gemessen wird, und je nach
+    exakt 60 Minuten), enthält aber eine andere Auswahl.
+  - Die Regel "genau die 3 härtesten FCLK-Tests in Quick & Dirty" ist
+    entfallen - sie sagte nie, woran "härtest" gemessen wird, und je nach
     Achse kam sie zu verschiedenen Ergebnissen. Neu: mindestens zwei
     FCLK-Tests (ShareStorm 12, ProdCons 14) plus ein tREFI-Test
     (RefreshStr 13) innerhalb der ersten 15.
-  - Menue: die Testspalte der Preset-Zeilen ist breiter, weil die neue
-    FCLK-Indexliste laenger ist. Non-FCLK zeigt "all except FCLK" statt
-    einer 25-stelligen Indexliste, die die Zeile gesprengt haette.
+  - Menü: die Testspalte der Preset-Zeilen ist breiter, weil die neue
+    FCLK-Indexliste länger ist. Non-FCLK zeigt "all except FCLK" statt
+    einer 25-stelligen Indexliste, die die Zeile gesprengt hätte.
 
 --------------------------------------------------------------------------------
 v0.8.1  -  Zwei neue Tests: SoakRetain, CCDCross
@@ -131,27 +152,27 @@ v0.8.1  -  Zwei neue Tests: SoakRetain, CCDCross
     anfassen, verifizieren. RefreshStr wartet nur an tREFI-Schwellen (unter
     30 us) und sieht eine Zelle nie, die erst nach hunderten Millisekunden
     kippt.
-  - Waehrend die Soaker ruhen, halten die uebrigen Threads die Module mit
-    NT-Store-Last warm; die Rollen wechseln pro Iteration. Ohne das wuerde
+  - Während die Soaker ruhen, halten die übrigen Threads die Module mit
+    NT-Store-Last warm; die Rollen wechseln pro Iteration. Ohne das würde
     der Test den Speicher stilllegen und sich seine eigene Fehlerbedingung
-    wegkuehlen - Retention ist stark temperaturabhaengig.
-  - CCDCross (Index 15): Producer und Consumer strikt nach L3-Domaene
-    getrennt, jeder Transfer laeuft damit zwangslaeufig ueber IOD und
+    wegkühlen - Retention ist stark temperaturabhängig.
+  - CCDCross (Index 15): Producer und Consumer strikt nach L3-Domäne
+    getrennt, jeder Transfer läuft damit zwangsläufig über IOD und
     Fabric. ProdCons garantiert nur verschiedene Kerne, nicht verschiedene
-    CCDs. Nur auf Mehr-CCD-CPUs durchfuehrbar.
+    CCDs. Nur auf Mehr-CCD-CPUs durchführbar.
   - Neuer SKIP-Pfad: ein Test kann sich vor dem Thread-Start als auf dieser
-    Maschine nicht durchfuehrbar melden. Der Treiber wartet sonst
-    unabhaengig von den Threads bis test_secs - CCDCross haette auf
+    Maschine nicht durchführbar melden. Der Treiber wartet sonst
+    unabhängig von den Threads bis test_secs - CCDCross hätte auf
     Ein-CCD-CPUs jede Testdauer im Leerlauf verbracht. Grund steht in
     Ergebnistabelle, Log und CSV.
   - L3-Topologie wird zur Laufzeit beim OS erfragt (sysfs cache/index*
     bzw. GetLogicalProcessorInformationEx/RelationCache) statt aus
     CPU-Nummern geraten.
   - Test-Indizes verschoben: FCLK-Menge jetzt {11,12,13,15,16,17} (sechs
-    statt fuenf), Quick & Dirty Index 0-14. CCDCross bleibt bewusst
-    ausserhalb von Quick & Dirty.
+    statt fünf), Quick & Dirty Index 0-14. CCDCross bleibt bewusst
+    außerhalb von Quick & Dirty.
   - Korrektur zu v0.8.0: Logs und CSVs sind entgegen der dortigen Angabe
-    versionsuebergreifend vergleichbar - beide fuehren den Testnamen, nicht
+    versionsübergreifend vergleichbar - beide führen den Testnamen, nicht
     den Index. Betroffen sind nur von Hand notierte Index-Auswahlen.
 
 --------------------------------------------------------------------------------
@@ -161,18 +182,18 @@ v0.8.0  -  Vier neue Tests: SSOStorm, LoadStep, FAWStorm, MaskWr
     Zufallsdaten (alle Leitungen kippend, versetzt, Crosstalk-Opferleitung,
     Write-DBI-Schwelle). Zufallsdaten sind auf Bit-Ebene der
     Durchschnittsfall und treffen den elektrischen Grenzfall nie.
-  - LoadStep (Index 3): getaktete Lastspruenge, Periode je Iteration von
-    1 kHz bis 20 kHz durchgestimmt. Alle uebrigen Tests laufen im
+  - LoadStep (Index 3): getaktete Lastsprünge, Periode je Iteration von
+    1 kHz bis 20 kHz durchgestimmt. Alle übrigen Tests laufen im
     Steady-State, in dem die Spannungsregelung eingeschwungen ist - der
     Einbruch beim Lastsprung wird dort nie sichtbar.
   - FAWStorm (Index 16): genau eine Cache-Line je Row, dann sofort die
-    naechste. RowCross/BankConfl schreiben volle 4-KiB-Rows und sind
-    datenverkehrs- statt aktivierungsdominiert; hier ist das Verhaeltnis ACT
-    je Byte um Faktor 64 hoeher (tFAW, tRRD, VPP-Stromspitzen).
+    nächste. RowCross/BankConfl schreiben volle 4-KiB-Rows und sind
+    datenverkehrs- statt aktivierungsdominiert; hier ist das Verhältnis ACT
+    je Byte um Faktor 64 höher (tFAW, tRRD, VPP-Stromspitzen).
   - MaskWr (Index 17): ein NT-Store je Cache-Line mit sofortigem sfence -
-    der teilbefuellte Write-Combining-Buffer geht als Teil-Transfer mit
+    der teilbefüllte Write-Combining-Buffer geht als Teil-Transfer mit
     Byte-Enables auf den Bus, wo das On-Die-ECC einen internen
-    Read-Modify-Write erzwingt. Die sieben unberuehrten Woerter der Line
+    Read-Modify-Write erzwingt. Die sieben unberührten Wörter der Line
     werden mitverifiziert.
   - Test-Indizes verschoben: FCLK-Menge jetzt {10,11,12,14,15} statt
     {8,9,10,12,13}, Quick & Dirty Index 0-13 statt 0-11 (weiterhin genau 3
@@ -183,15 +204,15 @@ v0.8.0  -  Vier neue Tests: SSOStorm, LoadStep, FAWStorm, MaskWr
     README.md wieder synchron.
 
 --------------------------------------------------------------------------------
-v0.7.5  -  Preset/Modus im Error-Log-Header, Diagnose-Tabelle ueberarbeitet
+v0.7.5  -  Preset/Modus im Error-Log-Header, Diagnose-Tabelle überarbeitet
 --------------------------------------------------------------------------------
   - Error-Log beginnt jetzt mit "Mode: <Preset>" (z.B. "Quick & Dirty",
     "Custom") als allererster Zeile - bei mehreren Logs aus verschiedenen
     Presets ist sonst ohne Zusatzwissen nicht nachvollziehbar, welcher
     Testlauf welches Log erzeugt hat.
   - Diagnose-Tabelle (DIAGNOSIS[]): "Resistance"-Spalte komplett entfernt -
-    zu individuell vom jeweiligen Board/IC abhaengig fuer pauschale
-    Vorschlaege. DepChain/PtrChase/TLBStress jetzt mit "VDD(Q) +0.02V",
+    zu individuell vom jeweiligen Board/IC abhängig für pauschale
+    Vorschläge. DepChain/PtrChase/TLBStress jetzt mit "VDD(Q) +0.02V",
     BitReversal mit "VDDIO +0.02V" als Voltages-Vorschlag. Die 5 FCLK-Tests
     (FabricFld/ProdCons/FabChain/LLCThrash/ShareStorm) haben statt der
     vagen "Raise VDDCR_SOC"/"Lower FCLK clock"-Hinweise jetzt konkrete
@@ -201,116 +222,116 @@ v0.7.5  -  Preset/Modus im Error-Log-Header, Diagnose-Tabelle ueberarbeitet
 v0.7.4  -  tREFI-Fallback-Ladder auf Auto-OC-Realwerte umgestellt
 --------------------------------------------------------------------------------
   - RefreshStr's tREFI-Fallback-Ladder (greift, wenn der echte tREFI nicht
-    ueber [7] eingegeben wird) von 30000/40000/50000/55000/65535 auf
+    über [7] eingegeben wird) von 30000/40000/50000/55000/65535 auf
     32768/46707/65535 nCK umgestellt - bei MSI-Auto-OC beobachtete Werte
-    statt erfundener OC-Zielwerte, da wer den echten Wert kennt eh ueber [7]
+    statt erfundener OC-Zielwerte, da wer den echten Wert kennt eh über [7]
     eintippt.
 
 --------------------------------------------------------------------------------
-v0.7.3  -  Manuelle tREFI-Eingabe, alle 5 FCLK-Tests ueberarbeitet
+v0.7.3  -  Manuelle tREFI-Eingabe, alle 5 FCLK-Tests überarbeitet
 --------------------------------------------------------------------------------
-  - [7] fragt jetzt zusaetzlich zur RAM-Frequenz nach dem tatsaechlich im
+  - [7] fragt jetzt zusätzlich zur RAM-Frequenz nach dem tatsächlich im
     BIOS programmierten tREFI-Wert (nCK, optional). Sind Frequenz UND tREFI
     bekannt, sondiert RefreshStr nur noch diesen einen Punkt statt der
     bisherigen 5-Punkte-Ladder (30000/40000/50000/55000/65535 nCK), die nur
     existierte, um den unbekannten realen Wert zu hedgen. Fallback bei
-    unbekannter Frequenz (9 Punkte) unveraendert.
-  - ProdCons konnte KEINEN EINZIGEN Fehler melden: der Consumer pruefte nur
-    `seq_got == 0`, was echte Korruption praktisch nie erfuellt (nachgewiesen:
+    unbekannter Frequenz (9 Punkte) unverändert.
+  - ProdCons konnte KEINEN EINZIGEN Fehler melden: der Consumer prüfte nur
+    `seq_got == 0`, was echte Korruption praktisch nie erfüllt (nachgewiesen:
     selbst mit jedem Slot korrumpiert 0 Fehler/PASS). Fix: selbstvalidierender
-    Payload (Sequenznummer + abgeleitetes Prueffeld), von jedem Consumer
-    unabhaengig vom schreibenden Producer nachrechenbar - erkennt Bitflips
-    mit 1-2^-32. Arena zusaetzlich an L3 gekoppelt statt fix 4 MiB, im
-    Hauptpuffer statt eigener Grossallokation.
-  - ShareStorm haemmerte nachweislich nur den eigenen L1 (179,8 Mrd. Stores,
+    Payload (Sequenznummer + abgeleitetes Prüffeld), von jedem Consumer
+    unabhängig vom schreibenden Producer nachrechenbar - erkennt Bitflips
+    mit 1-2^-32. Arena zusätzlich an L3 gekoppelt statt fix 4 MiB, im
+    Hauptpuffer statt eigener Großallokation.
+  - ShareStorm hämmerte nachweislich nur den eigenen L1 (179,8 Mrd. Stores,
     nur 458 Mio. Fills): die Annahme "chunk ist kein Vielfaches von
     CACHE_LINE" ist bei 8/16/32 Threads ausnahmslos falsch, es gab also nie
     echtes False Sharing. Fix: gemeinsame Arena mit fester Lane je Thread
     (Wort pos%8 jeder Line) - echtes False Sharing per Konstruktion, bei
-    weiterhin exklusivem Byte-Besitz und damit unveraendert race-freier
+    weiterhin exklusivem Byte-Besitz und damit unverändert race-freier
     Verifikation ohne Barrier.
   - FabChain: perm[]-Array (128 MiB, ganze Prozesslaufzeit gehalten) durch
-    feistel_permute() ersetzt, Bijektivitaet ueber die vollstaendigen
-    Domaenen nachgewiesen. Zusaetzlich eigener Ketteneinstiegspunkt je
-    Thread statt F(0) fuer alle - vorher liefen alle 16 Threads im
+    feistel_permute() ersetzt, Bijektivität über die vollständigen
+    Domänen nachgewiesen. Zusätzlich eigener Ketteneinstiegspunkt je
+    Thread statt F(0) für alle - vorher liefen alle 16 Threads im
     Gleichschritt und erzeugten zusammen nur die Miss-Last eines einzigen.
-  - LLCThrash: Reader-Haelfte verifizierte bisher nichts (checksum wurde per
-    `(void)` verworfen, keine Fehlererkennung durch die Haelfte aller
+  - LLCThrash: Reader-Hälfte verifizierte bisher nichts (checksum wurde per
+    `(void)` verworfen, keine Fehlererkennung durch die Hälfte aller
     Threads). FabricFld: toter erster Schreibdurchlauf entfernt (~ein
-    Drittel der Testzeit fuer nie verifizierte Werte).
-  - Wirkung, gemessen ueber Demand-Cache-Fills aus DRAM/IO (perf,
+    Drittel der Testzeit für nie verifizierte Werte).
+  - Wirkung, gemessen über Demand-Cache-Fills aus DRAM/IO (perf,
     9800X3D/16T) - DRAM-Anteil vorher -> nachher: FabChain 10,8%->71,8%,
     ProdCons 6,3%->51,7%, FabricFld 81,1%->91,9%, ShareStorm 1 Fill/392
     Stores -> 1/1,8. LLCThrash blieb bei bereits hohem Anteil (95,1%->91,8%),
-    jetzt zusaetzlich mit Reader-Verifikation.
-  - FCLK-Testreihenfolge angepasst: "3 haertesten in Quick & Dirty" war nach
-    obigem Rework nicht mehr erfuellt (neue Rangfolge LLCThrash > FabricFld
+    jetzt zusätzlich mit Reader-Verifikation.
+  - FCLK-Testreihenfolge angepasst: "3 härtesten in Quick & Dirty" war nach
+    obigem Rework nicht mehr erfüllt (neue Rangfolge LLCThrash > FabricFld
     > ProdCons > FabChain > ShareStorm statt der alten v0.7.0-Annahme).
     FabChain<->FabricFld und ShareStorm<->ProdCons in TESTS[] getauscht
-    (LLCThrash bleibt Index 9); FCLK-Indexmenge {8,9,10,12,13} unveraendert.
+    (LLCThrash bleibt Index 9); FCLK-Indexmenge {8,9,10,12,13} unverändert.
     BREAKING CHANGE: Ergebnis-CSVs/Logs von vor v0.7.3 sind mit Index
     8/10/12/13 nicht mehr vergleichbar.
-  - Verifiziert: alle Aenderungen einzeln per Fehlerinjektion (FAIL
-    bestaetigt, danach restlos entfernt), voller 23-Test-Regressionslauf
+  - Verifiziert: alle Änderungen einzeln per Fehlerinjektion (FAIL
+    bestätigt, danach restlos entfernt), voller 23-Test-Regressionslauf
     0 Fehler, Windows-Cross-Build 0 Warnings, Wine-Spotcheck 0 Fehler.
 
 --------------------------------------------------------------------------------
 v0.7.2  -  Deadline-Overshoot behoben (C-11), 20 von 21 betroffenen Tests
 --------------------------------------------------------------------------------
-  - Bisher pruefte nur Hammer die Deadline zwischen einzelnen Zeilen/Reihen;
-    alle anderen Tests erst zwischen kompletten Iterationen. Bei grossem
-    Chunk (grosses RAM%/wenige Threads) konnte eine einzelne Iteration
+  - Bisher prüfte nur Hammer die Deadline zwischen einzelnen Zeilen/Reihen;
+    alle anderen Tests erst zwischen kompletten Iterationen. Bei großem
+    Chunk (großes RAM%/wenige Threads) konnte eine einzelne Iteration
     zweistellige Sekunden dauern - besonders bei BitReversal und RMWStorm,
-    seit v0.6.0 (korrigierte Flushes) verschaerft auch bei BankConfl und
+    seit v0.6.0 (korrigierte Flushes) verschärft auch bei BankConfl und
     RowCross.
   - Fix: Mid-Loop-Deadline-Check nach dem Muster von test_rowhammer in den
-    20 betroffenen Testfunktionen ergaenzt. Check maskiert (alle 65536
-    Elemente) bei Tests mit reiner Wort-fuer-Wort-Schleife, sonst waere der
+    20 betroffenen Testfunktionen ergänzt. Check maskiert (alle 65536
+    Elemente) bei Tests mit reiner Wort-für-Wort-Schleife, sonst wäre der
     clock_gettime()-Overhead selbst dominant; ungemaskert (jedes Element)
     bei Tests mit bereits substanzieller Arbeit pro Schritt (volle
     DRAM-Row/Page), analog zum Vorbild.
-  - Zwingend bei jedem neu eingefuegten Ausstieg: bis dahin geleistete
+  - Zwingend bei jedem neu eingefügten Ausstieg: bis dahin geleistete
     bytes_iter vor dem Abbruch in g_bytes_done verbuchen - genau dieses
-    Versaeumnis war der Hammer-Bandbreiten-Bug in v0.5.15. Bei DepChain und
-    FabChain bewusst nur fuer den neuen Deadline-Pfad umgesetzt; der
-    bestehende Error-break verbucht unveraendert weiter die volle Formel
-    wie vorher (kein Verhaltenswechsel ausserhalb des neuen Pfads).
-  - ProdCons und SharingStorm bewusst OHNE Aenderung: ihre Schleifenlaengen
+    Versäumnis war der Hammer-Bandbreiten-Bug in v0.5.15. Bei DepChain und
+    FabChain bewusst nur für den neuen Deadline-Pfad umgesetzt; der
+    bestehende Error-break verbucht unverändert weiter die volle Formel
+    wie vorher (kein Verhaltenswechsel außerhalb des neuen Pfads).
+  - ProdCons und SharingStorm bewusst OHNE Änderung: ihre Schleifenlängen
     sind feste kleine Konstanten (64K Slots bzw. 8 Cache-Lines x 64 Runden),
-    nicht von ctx->size/RAM% abhaengig - das Overshoot-Risiko besteht dort
-    strukturell nicht, mit Begruendung im Code dokumentiert.
+    nicht von ctx->size/RAM% abhängig - das Overshoot-Risiko besteht dort
+    strukturell nicht, mit Begründung im Code dokumentiert.
   - Verifiziert: voller 23-Test-Regressionslauf (Standard-Sandbox-Parameter)
-    0 Fehler. Zusaetzlich gezielt mit grossem Puffer (60% RAM) und knapper
-    Deadline (1s/Test) reproduziert und per temporaerer Debug-Ausgabe
-    bestaetigt, dass Teilarbeit korrekt verbucht wird (Beispiel BankConfl:
-    746200 Byte bei fruehem Ausstieg statt 0).
+    0 Fehler. Zusätzlich gezielt mit großem Puffer (60% RAM) und knapper
+    Deadline (1s/Test) reproduziert und per temporärer Debug-Ausgabe
+    bestätigt, dass Teilarbeit korrekt verbucht wird (Beispiel BankConfl:
+    746200 Byte bei frühem Ausstieg statt 0).
 
 --------------------------------------------------------------------------------
 v0.7.1  -  Sechs Dokumentationsfehler korrigiert (D-06/07/08/09/10/19)
 --------------------------------------------------------------------------------
   - HammerStorm: Kommentar behauptete Disturbance-/Bitflip-Erkennung.
     Aggressor- und Victim-Zone liegen in oberen 25% bzw. unteren 75% des
-    Buffers, physisch zu weit auseinander fuer Row-Disturbance. Test ist
+    Buffers, physisch zu weit auseinander für Row-Disturbance. Test ist
     Bus-/Command-Queue-Stress, Disturbance deckt Hammer (Test 21) ab.
   - WriteStorm: Kommentar behauptete Thread-Interleaving auf gemeinsamen
     Cache-Lines und tWTR-Stress. Jeder Thread arbeitet auf einem eigenen,
     disjunkten Chunk; Schreib- und Lesephase sind pro Iteration komplett
     getrennt, das stresst tWR, nicht tWTR. DIAGNOSIS[]-Eintrag entsprechend
     korrigiert (tWTR_S/tWTR_L entfernt).
-  - CacheEvict: LLC-Groessen-Annahme ("jedes Fenster > LLC") war ungeprueft
+  - CacheEvict: LLC-Größen-Annahme ("jedes Fenster > LLC") war ungeprüft
     vorausgesetzt, jetzt explizit als Voraussetzung dokumentiert statt
     stillschweigend angenommen.
-  - PtrChase: TESTS[]-Beschreibung "max IMC latency" war irrefuehrend - idx
-    wird lokal berechnet, die Loads sind unabhaengig (hohe MLP), keine
-    Datenabhaengigkeitskette wie bei DepChain. Auf "scattered reads, high
+  - PtrChase: TESTS[]-Beschreibung "max IMC latency" war irreführend - idx
+    wird lokal berechnet, die Loads sind unabhängig (hohe MLP), keine
+    Datenabhängigkeitskette wie bei DepChain. Auf "scattered reads, high
     MLP" korrigiert.
   - Windows: DRAM_ROW-basierte Row-/Bank-Adjazenz (Hammer, HammerStorm,
     BankConfl, RowCross) setzt physisch benachbarte Zellen bei benachbarten
     virtuellen Adressen voraus - gilt ohne Huge Pages nicht. Windows nutzt
     bewusst keine Huge Pages (SeLockMemoryPrivilege), diese vier Tests
-    treffen dort folglich nicht zuverlaessig dieselben physischen Row-/
+    treffen dort folglich nicht zuverlässig dieselben physischen Row-/
     Bank-Grenzen wie unter Linux. Dokumentiert in README und Code.
-  - Hammer: Bandbreitenzaehlung setzte Hammer-Pulse mit 8 statt 64 Byte an
+  - Hammer: Bandbreitenzählung setzte Hammer-Pulse mit 8 statt 64 Byte an
     (clflush+Read holt eine volle Cacheline), Faktor 8 zu niedrig. Rein
     kosmetisch, nur Anzeige/CSV betroffen.
 
@@ -318,30 +339,30 @@ v0.7.1  -  Sechs Dokumentationsfehler korrigiert (D-06/07/08/09/10/19)
 v0.7.0  -  Vier Tests strukturell nachgebessert (C-13/C-15/C-17/C-05)
 --------------------------------------------------------------------------------
   - BusTurn erreichte den Speicherbus nicht: der 1-MiB-Chunk (Write-Burst,
-    dann Read-Burst) passt vollstaendig in die L3 jeder realistischen
+    dann Read-Burst) passt vollständig in die L3 jeder realistischen
     AM5-CPU, der Read traf nachweislich den Cache statt DRAM (gemessen
     4,74 ns/Line, exakt auf L3-Referenzniveau 4,96, gegen 11,24 ns/Line
     DRAM-Referenz). Fix: Cacheline-granulare Alternation - NT-Store auf
     Line l, sfence, dann clflush + Read der direkt zuvor beschriebenen
-    Nachbar-Line, in enger Schleife. Chunk-Groesse damit zweitrangig.
+    Nachbar-Line, in enger Schleife. Chunk-Größe damit zweitrangig.
   - TLBStress stresste den TLB kaum: Phase 2 las nach jedem Seitenwechsel
-    alle 512 Woerter der Page sequentiell, der TLB-Miss amortisierte sich
-    dadurch ueber 512 Zugriffe (gemessen 1,21 ns/Zugriff). Zusaetzlich liess
-    die LCG-Ziehung mit Zuruecklegen rund 37% der Pages pro Durchlauf aus.
-    Fix: Feistel-Bijektion ueber alle Pages (wie bei DepChain/PtrChase,
-    garantiert vollstaendige, gestreute Abdeckung) plus nur noch ein Wort
+    alle 512 Wörter der Page sequentiell, der TLB-Miss amortisierte sich
+    dadurch über 512 Zugriffe (gemessen 1,21 ns/Zugriff). Zusätzlich ließ
+    die LCG-Ziehung mit Zurücklegen rund 37% der Pages pro Durchlauf aus.
+    Fix: Feistel-Bijektion über alle Pages (wie bei DepChain/PtrChase,
+    garantiert vollständige, gestreute Abdeckung) plus nur noch ein Wort
     pro besuchter Page (gemessen 79,51 ns/Zugriff, Faktor 66). Wortposition
-    rotiert pro Iteration, damit die Page ueber mehrere Durchlaeufe dennoch
+    rotiert pro Iteration, damit die Page über mehrere Durchläufe dennoch
     komplett abgedeckt wird.
   - RdRdStr/WrWrStr: der Index innerhalb der 4 Regionen lief streng
     sequentiell, der Hardware-Prefetcher bediente das Muster (gemessen
     0,57 ns/Zugriff, L1-Niveau, gegen 5,84 ns bei gestreutem Zugriff auf
     dieselben Adressen, Faktor 10,3). Fix: Index je Region per
     Feistel-Bijektion statt sequentiell, Aufteilung in 4 Regionen und
-    Zugriffsmuster (ein Wort je Region pro Schritt) unveraendert.
-  - BitReversal: n_pow2 ist die groesste Zweierpotenz <= n, bei n knapp
-    oberhalb einer Potenz blieb bis zu fast die Haelfte des Thread-Chunks
-    dauerhaft unberuehrt. Fix: Fenster gleitet pro Iteration durch den
+    Zugriffsmuster (ein Wort je Region pro Schritt) unverändert.
+  - BitReversal: n_pow2 ist die größte Zweierpotenz <= n, bei n knapp
+    oberhalb einer Potenz blieb bis zu fast die Hälfte des Thread-Chunks
+    dauerhaft unberührt. Fix: Fenster gleitet pro Iteration durch den
     gesamten Chunk (gleiches Muster wie DepChain/PtrChase). Phase 1/3
     flushen jetzt beide konsistent nur noch das n_pow2-Fenster (vorher
     flushte Phase 1 den kompletten Chunk, Phase 3 nur das Fenster).
@@ -351,20 +372,20 @@ v0.6.2  -  RefreshStr: reale tREFI-Werte statt geratener Zeitkonstanten
 --------------------------------------------------------------------------------
   - RefreshStr testete bisher vier feste Zeitwerte (7.8-62.4us) ohne Bezug
     zur realen tREFI-Zeitachse - tREFI wird in der Hardware als nCK
-    (Memory-Takt-Zyklen) programmiert, die reale Dauer haengt also von der
-    tatsaechlich laufenden Speicherfrequenz ab (tCK = 2000/MT/s). Der obere
-    Testwert lag ausserhalb dessen, was das tREFI-Register auf AM5 (max.
-    65535) ueberhaupt abbilden kann, der untere unterschritt die
-    tatsaechliche Gefahrenzone.
+    (Memory-Takt-Zyklen) programmiert, die reale Dauer hängt also von der
+    tatsächlich laufenden Speicherfrequenz ab (tCK = 2000/MT/s). Der obere
+    Testwert lag außerhalb dessen, was das tREFI-Register auf AM5 (max.
+    65535) überhaupt abbilden kann, der untere unterschritt die
+    tatsächliche Gefahrenzone.
   - Fix: Speicherfrequenz wird beim Programmstart per SMBIOS erkannt
-    (Windows: GetSystemFirmwareTable, keine erhoehten Rechte noetig; Linux:
-    /sys/firmware/dmi/tables/DMI, dort meist nur mit Root lesbar - schlaegt
-    ohne Root erwartungsgemaess fehl, kein Fehlerfall). Bei bekannter
-    Frequenz sondiert RefreshStr fuenf reale nCK-Schwellwerte
+    (Windows: GetSystemFirmwareTable, keine erhöhten Rechte nötig; Linux:
+    /sys/firmware/dmi/tables/DMI, dort meist nur mit Root lesbar - schlägt
+    ohne Root erwartungsgemäß fehl, kein Fehlerfall). Bei bekannter
+    Frequenz sondiert RefreshStr fünf reale nCK-Schwellwerte
     (30000/40000/50000/55000/65535), bei fehlgeschlagener Erkennung neun
     (drei Geschwindigkeiten x drei tREFI-Werte als Hedge).
-  - Neuer Menuepunkt [7] Edit RAM Frequency (immer verfuegbar, auch um
-    einen falsch erkannten Wert zu ueberschreiben) - vorheriges [7] Edit
+  - Neuer Menüpunkt [7] Edit RAM Frequency (immer verfügbar, auch um
+    einen falsch erkannten Wert zu überschreiben) - vorheriges [7] Edit
     Settings ist jetzt [8]. [8] Help ist komplett entfallen (Inhalt deckte
     sich mit README).
   - nanosleep() durch Busy-Wait auf clock_gettime(CLOCK_MONOTONIC) ersetzt:
@@ -378,26 +399,26 @@ v0.6.1  -  Entbremsung: vier CPU-seitige Deckel auf die Speicher-Requestrate
 --------------------------------------------------------------------------------
   - SeqStorm: die Verify-Schleife im normalen Durchgang flushte per
     _mm_clflush() in 8-Byte- statt Cacheline-Schritten - 8x so viele
-    Instruktionen wie noetig, 7 von 8 auf eine bereits geflushte Line
-    (gemessen 3274 statt 415 ms ueber 256 MiB, Faktor 7,9). Die Daten wurden
+    Instruktionen wie nötig, 7 von 8 auf eine bereits geflushte Line
+    (gemessen 3274 statt 415 ms über 256 MiB, Faktor 7,9). Die Daten wurden
     per NT-Store geschrieben und haben den Cache ohnehin schon umgangen; der
     invertierte zweite Durchgang kam konsequenterweise ohne die Schleife
     aus. Fix: Schleife ersatzlos gestrichen.
   - bit_reverse(): Schleifenimplementierung (bits Iterationen, 11-16 ns pro
     Aufruf) durch Masken+bswap ersetzt (konstant 2,0 ns, Faktor 6-8).
-    Bitgenaue Aequivalenz zur alten Implementierung verifiziert (erschoepfend
-    fuer bits<=22, 96 Mio. Stichproben fuer bits bis 48).
-  - DepChain/PtrChase: MAX_WINDOW von 32M auf 48M erhoeht. Die
-    Feistel-Domaene wird von feistel_half_bits_for() auf gerade Bitbreiten
-    aufgerundet: bei 32M (=2^25) traf das die Domaene exakt auf das Doppelte
+    Bitgenaue Äquivalenz zur alten Implementierung verifiziert (erschöpfend
+    für bits<=22, 96 Mio. Stichproben für bits bis 48).
+  - DepChain/PtrChase: MAX_WINDOW von 32M auf 48M erhöht. Die
+    Feistel-Domäne wird von feistel_half_bits_for() auf gerade Bitbreiten
+    aufgerundet: bei 32M (=2^25) traf das die Domäne exakt auf das Doppelte
     des Wertebereichs, also 50% Cycle-Walking-Verwurf - bei genau 50% ist
     der Verwerfungs-Branch nicht vorhersagbar (Pipeline-Flush bei jedem
     zweiten Aufruf, gemessen 54,6 ns/Aufruf). Bei 48M (=3*2^24) bleibt die
-    Domaene 2^26, der Verwurf sinkt aber auf 25% (25,3 ns/Aufruf). Feistel-
-    Architektur unveraendert (keine Rueckkehr zu malloc'ter Permutation).
-    Bijektivitaet ueber die vollstaendigen 32M- und 48M-Domaenen verifiziert.
-  - RMWStorm: Kommentar und Menuebeschreibung korrigiert. Der Test
-    modifiziert keine ueberlappenden Speicherbereiche und stresst kein
+    Domäne 2^26, der Verwurf sinkt aber auf 25% (25,3 ns/Aufruf). Feistel-
+    Architektur unverändert (keine Rückkehr zu malloc'ter Permutation).
+    Bijektivität über die vollständigen 32M- und 48M-Domänen verifiziert.
+  - RMWStorm: Kommentar und Menübeschreibung korrigiert. Der Test
+    modifiziert keine überlappenden Speicherbereiche und stresst kein
     Cache-Coherency-Protokoll - jeder Thread arbeitet auf einem eigenen,
     disjunkten Chunk (siehe main(): ctxs[t].buf = buf + t*chunk). Der Test
     ist ein RMW-Durchsatztest: 8 locked Operationen pro Cacheline deckeln
@@ -408,143 +429,143 @@ v0.6.1  -  Entbremsung: vier CPU-seitige Deckel auf die Speicher-Requestrate
 v0.6.0  -  Bugfix: vier Tests verifizierten aus dem Cache statt aus dem DRAM
 --------------------------------------------------------------------------------
   - Bugfix Hammer: die Victim-Row wurde nach dem Schreiben nur per mfence
-    geordnet, nie geflusht. mfence verdraengt nichts aus dem Cache - die
-    4 KiB blieben waehrend des gesamten Hammerings als dirty lines im L1/L2
-    liegen, das Hammering selbst beruehrt nur die zwei Aggressor-Lines und
-    verdraengt sie nicht. Die Verifikation las die Cache-Kopie zurueck statt
-    der DRAM-Zelle - ein echter Rowhammer-Bitflip waere unsichtbar
+    geordnet, nie geflusht. mfence verdrängt nichts aus dem Cache - die
+    4 KiB blieben während des gesamten Hammerings als dirty lines im L1/L2
+    liegen, das Hammering selbst berührt nur die zwei Aggressor-Lines und
+    verdrängt sie nicht. Die Verifikation las die Cache-Kopie zurück statt
+    der DRAM-Zelle - ein echter Rowhammer-Bitflip wäre unsichtbar
     geblieben. Fix: flush_buffer() auf die Victim-Row vor dem Hammering.
   - Bugfix BankConfl: _mm_clflush(rowA)/_mm_clflush(rowB) leerten nur die
     eine Cacheline am Zeiger, nicht die komplette 4-KiB-Row (63 von 64
     Cachelines blieben dirty im Cache). Die beabsichtigte
     Precharge/Activate-Alternation zwischen den Rows fand dadurch
-    hoechstens einmal pro 8 KiB geschriebener Daten statt, nicht pro
+    höchstens einmal pro 8 KiB geschriebener Daten statt, nicht pro
     Zugriff. Fix: flush_buffer() auf beide Rows.
   - Bugfix RowCross: die Write-Row wurde nach dem Beschreiben nie geflusht,
-    nur die anschliessend gelesene Row. Row-Wechsel entstand dadurch nur
+    nur die anschließend gelesene Row. Row-Wechsel entstand dadurch nur
     einmal pro 4 KiB statt in dichter Folge. Fix: flush_buffer() auf die
     Write-Row vor dem Read der Nachbar-Row. Kommentar zur gap-Rotation
-    korrigiert (galt nur fuer gap=1, nicht fuer 2/4/8).
+    korrigiert (galt nur für gap=1, nicht für 2/4/8).
   - Bugfix RefreshStr Phase 1: die invertierten Daten wurden vor der
     Verifikation nur per mfence geordnet, nicht geflusht.
     REFRESH_WINDOW_BYTES ist 4 MiB pro Thread - das Gesamtarbeitsset mehrerer
-    Threads passt auf Systemen mit grossem L3 komplett in den Cache. Ein
-    Retention-Fehler waere dort unsichtbar geblieben. Phase 2 war bereits
+    Threads passt auf Systemen mit großem L3 komplett in den Cache. Ein
+    Retention-Fehler wäre dort unsichtbar geblieben. Phase 2 war bereits
     korrekt. Fix: flush_buffer() vor dem Verify in Phase 1.
 
 --------------------------------------------------------------------------------
 v0.5.15  -  Bugfix: Hammer-Bandbreite verworfen, Ergebnis-CSV
 --------------------------------------------------------------------------------
   - Bugfix Hammer: der Deadline-Check sitzt als einziger Test mitten in der
-    Row-Schleife (statt wie bei allen anderen nur zwischen vollstaendigen
-    Iterationen), um bei grossen Fenstern nicht um Minuten ueber die Zeit zu
-    schiessen. Der fruehe Ausstieg per goto ueberspringt dabei aber die
-    Zeile, die bytes_iter in g_bytes_done eintraegt - bereits real
+    Row-Schleife (statt wie bei allen anderen nur zwischen vollständigen
+    Iterationen), um bei großen Fenstern nicht um Minuten über die Zeit zu
+    schießen. Der frühe Ausstieg per goto überspringt dabei aber die
+    Zeile, die bytes_iter in g_bytes_done einträgt - bereits real
     gelesene/geschriebene Bytes eines abgebrochenen Sweeps gingen komplett
-    verloren. Bei kurzer Testzeit (kein vollstaendiger Sweep durchs
-    Stress-Fenster moeglich) blieb g_bytes_done bei exakt 0 -> Hammer zeigte
+    verloren. Bei kurzer Testzeit (kein vollständiger Sweep durchs
+    Stress-Fenster möglich) blieb g_bytes_done bei exakt 0 -> Hammer zeigte
     0.0 GB/s statt der real erreichten Bandbreite. Fix: bytes_iter wird vor
     dem goto noch in g_bytes_done addiert.
   - Ergebnis-CSV: eigene Datei neben dem .log (gleicher Zeitstempel/Ordner,
-    Endung .csv statt .log), enthaelt die Pro-Test-Zusammenfassung
+    Endung .csv statt .log), enthält die Pro-Test-Zusammenfassung
     (Test;Errors;Speed). Separator ';', Dezimaltrennzeichen ',' statt '.',
-    CRLF-Zeilenenden - oeffnet damit direkt in einem deutsch lokalisierten
-    Excel ohne Import-Assistent. Datei wird im Binaermodus geschrieben, da
-    die Windows-CRT im Textmodus jedes '\n' zusaetzlich in '\r\n'
-    uebersetzt und aus dem explizit geschriebenen "\r\n" sonst "\r\r\n"
-    wuerde (unter Wine verifiziert).
+    CRLF-Zeilenenden - öffnet damit direkt in einem deutsch lokalisierten
+    Excel ohne Import-Assistent. Datei wird im Binärmodus geschrieben, da
+    die Windows-CRT im Textmodus jedes '\n' zusätzlich in '\r\n'
+    übersetzt und aus dem explizit geschriebenen "\r\n" sonst "\r\r\n"
+    würde (unter Wine verifiziert).
 
 --------------------------------------------------------------------------------
 v0.5.14  -  Bugfix: ProdCons und HammerStorm-Aggressor auf eine CPU eingesperrt
 --------------------------------------------------------------------------------
   - Bugfix ProdCons: lastete nur eine einzige logische CPU aus (6,25%
-    Gesamtlast bei 8C/16T), Coherency-Verkehr blieb im L1/L2 statt ueber den
+    Gesamtlast bei 8C/16T), Coherency-Verkehr blieb im L1/L2 statt über den
     Fabric zu laufen. Ursache: thread_worker() pinnt jeden Framework-Thread
     vor dem Testlauf auf eine CPU, ProdCons erzeugt seine Producer/Consumer-
     Threads aber erst danach - die erben unter Linux per pthread_create()
     die Ein-CPU-Maske ihres Erzeugers. Fix: jeder Worker setzt seine
-    Affinitaet in pc_worker() selbst.
-  - ProdCons zusaetzlich: Rollen alternieren jetzt ueber eine zur Laufzeit
+    Affinität in pc_worker() selbst.
+  - ProdCons zusätzlich: Rollen alternieren jetzt über eine zur Laufzeit
     vom OS ermittelte, topologiebewusste CPU-Reihenfolge
     (ram_build_cpu_order(), Windows: GetLogicalProcessorInformationEx,
-    Linux: core_id/physical_package_id aus sysfs, sonst Identitaets-
+    Linux: core_id/physical_package_id aus sysfs, sonst Identitäts-
     Reihenfolge), damit Producer/Consumer nie denselben physischen Kern
     teilen - SMT-Geschwister werden nicht geraten, da Linux, Windows und
     BIOS unterschiedlich nummerieren.
-  - Bugfix HammerStorm: derselbe Vererbungsmechanismus liess den Aggressor-
+  - Bugfix HammerStorm: derselbe Vererbungsmechanismus ließ den Aggressor-
     Subthread zeitgeteilt statt parallel zum Parent laufen, halbierte die
     Hammer-Rate. Fix: neue Funktion ram_clear_thread_affinity() setzt die
-    Maske auf alle erlaubten CPUs zurueck, geholt per
+    Maske auf alle erlaubten CPUs zurück, geholt per
     sched_getaffinity(getpid()) vom nie gepinnten Haupt-Thread statt manuell
-    zusammengebaut (Luecken in der CPU-Nummerierung fuehrten sonst zu
+    zusammengebaut (Lücken in der CPU-Nummerierung führten sonst zu
     EINVAL).
 
 --------------------------------------------------------------------------------
-v0.5.13  -  Offset/Expected/Got standardmaessig ausgeblendet, Expert Mode
+v0.5.13  -  Offset/Expected/Got standardmäßig ausgeblendet, Expert Mode
 --------------------------------------------------------------------------------
   - Die rohen Hex-Werte (Offset/Expected/Got) in der Live-[FAIL]-Ausgabe und
-    der End-Fehlertabelle sind fuer den durchschnittlichen Nutzer ohne
+    der End-Fehlertabelle sind für den durchschnittlichen Nutzer ohne
     direkten Nutzen und lenken vom eigentlich verwertbaren Cause/Fix-Block
-    ab. Standardmaessig jetzt ausgeblendet, Cause/Fix bleiben unveraendert
+    ab. Standardmäßig jetzt ausgeblendet, Cause/Fix bleiben unverändert
     immer sichtbar.
-  - Ueber die Zahlenkombination "1337" im Menue laesst sich ein Expert Mode
+  - Über die Zahlenkombination "1337" im Menü lässt sich ein Expert Mode
     ein-/ausschalten, der die Hex-Werte wieder einblendet (Laufzeit-only,
     kein Persistieren zwischen Programmstarts). Die Log-Datei bleibt davon
-    unberuehrt immer vollstaendig, da sie als forensisches Artefakt keine
+    unberührt immer vollständig, da sie als forensisches Artefakt keine
     Daten verlieren soll, nur weil Expert Mode beim Lauf selbst aus war.
 
 --------------------------------------------------------------------------------
 v0.5.12  -  Bugfix: Live-Fortschrittszeile unter sudo (CachyOS)
 --------------------------------------------------------------------------------
   - Bugfix: Live-Fortschrittszeile zeigte unter CachyOS via "sudo ./rampage"
-    mehrere \r-Updates nebeneinander statt sich zu ueberschreiben.
+    mehrere \r-Updates nebeneinander statt sich zu überschreiben.
     print_progress() selbst war bereits korrekt per g_mutex
     serialisiert, einziger Schreiber ist der Main-Thread - kein Race im Code.
-    Vermuteter Ausloeser: sudo (Sudoers-Default use_pty) haengt den Prozess an
+    Vermuteter Auslöser: sudo (Sudoers-Default use_pty) hängt den Prozess an
     ein eigenes Pseudo-Terminal-Relay statt direkt ans TTY; unter der hier
     typischen Extremlast (32 Threads, ~90% RAM) kann dieses Relay kurzzeitig
-    ausgehungert werden, mehrere Updates stauen sich und werden verzoegert
+    ausgehungert werden, mehrere Updates stauen sich und werden verzögert
     ausgeliefert. Fix: \033[K (erase-to-end-of-line) nach jedem \r-Update statt
-    der bisherigen, rein auf Verdacht angehaengten drei Leerzeichen - loescht
-    zuverlaessig alles ab der Cursorposition bis Zeilenende, unabhaengig von
-    Laengenunterschieden zwischen zwei Updates. Zusaetzlich README/README_en
+    der bisherigen, rein auf Verdacht angehängten drei Leerzeichen - löscht
+    zuverlässig alles ab der Cursorposition bis Zeilenende, unabhängig von
+    Längenunterschieden zwischen zwei Updates. Zusätzlich README/README_en
     korrigiert: RAMpage braucht kein root/Administrator (nur normale
     mmap/VirtualAlloc-Seiten), sudo auf Linux wird nicht mehr empfohlen.
 
 --------------------------------------------------------------------------------
 v0.5.11  -  Bugfix: Spaltenausrichtung bei 11-Zeichen-Testnamen
 --------------------------------------------------------------------------------
-  - Live-Fortschrittszeile nutzte %-10s fuer den Testnamen, die beiden
-    laengsten Namen (BitReversal, HammerStorm, je 11 Zeichen) ueberschritten
+  - Live-Fortschrittszeile nutzte %-10s für den Testnamen, die beiden
+    längsten Namen (BitReversal, HammerStorm, je 11 Zeichen) überschritten
     dieses Feld um 1 Zeichen - bei genau diesen zwei Tests rutschte alles ab
-    "Errors:" um eine Spalte nach rechts, waehrend alle anderen (<=10 Zeichen)
-    sauber auf 10 aufgefuellt wurden.
-  - Fix: Feldbreite auf %-11s erweitert (passt exakt zum laengsten Namen).
+    "Errors:" um eine Spalte nach rechts, während alle anderen (<=10 Zeichen)
+    sauber auf 10 aufgefüllt wurden.
+  - Fix: Feldbreite auf %-11s erweitert (passt exakt zum längsten Namen).
     "Errors:" steht jetzt bei allen 23 Tests an identischer Spalte (Spalte 31,
-    unabhaengig ob 6- oder 11-Zeichen-Name). Die Endergebnis-Tabelle
+    unabhängig ob 6- oder 11-Zeichen-Name). Die Endergebnis-Tabelle
     nutzte bereits %-12s und war nicht betroffen.
 
 --------------------------------------------------------------------------------
 v0.5.10  -  DepChain/PtrChase: kein malloc mehr, Root Cause des Overnight-Freeze
 --------------------------------------------------------------------------------
-  - Root Cause fuer einen System-Freeze bei einem Overnight-Lauf (3. Iteration
-    nie fertig, Hard-Reset noetig): DepChain/PtrChase brauchten
-    als einzige Tests zusaetzlich zum ~90%-RAM-Hauptpuffer ein malloc()-Array
-    (bis zu 256 MiB/Thread fuer die Fisher-Yates-Permutation) - bei vielen
+  - Root Cause für einen System-Freeze bei einem Overnight-Lauf (3. Iteration
+    nie fertig, Hard-Reset nötig): DepChain/PtrChase brauchten
+    als einzige Tests zusätzlich zum ~90%-RAM-Hauptpuffer ein malloc()-Array
+    (bis zu 256 MiB/Thread für die Fisher-Yates-Permutation) - bei vielen
     Threads committet der erste Schreibzugriff darauf mehrere GiB frischer
-    Seiten gleichzeitig, waehrend praktisch der ganze restliche RAM aktiv
-    genutzt ist. Klassischer Trigger fuer ein Reclaim-Livelock. Bereits sichtbar
+    Seiten gleichzeitig, während praktisch der ganze restliche RAM aktiv
+    genutzt ist. Klassischer Trigger für ein Reclaim-Livelock. Bereits sichtbar
     in Iteration 2: DepChain brauchte 1323s statt 600s (0.01 statt 3.36 GB/s),
-    0 gemeldete Fehler - ein reiner Deadline-Check haette nichts gebracht, da
-    bei festhaengendem Kernel auch kein Anwendungscode mehr geschedult wird.
-  - Fix: perm[] durch eine geschluesselte, bijektive Feistel-Funktion mit
+    0 gemeldete Fehler - ein reiner Deadline-Check hätte nichts gebracht, da
+    bei festhängendem Kernel auch kein Anwendungscode mehr geschedult wird.
+  - Fix: perm[] durch eine geschlüsselte, bijektive Feistel-Funktion mit
     Cycle-Walking ersetzt (Format-Preserving-Encryption-Technik) - Permutation
     wird bei Bedarf berechnet statt materialisiert, 0 Byte Zusatzspeicher.
-    Aendert nachweislich nur, WIE die Werte erzeugt werden: die eigentliche
-    Haerte (naechste Adresse haengt bei DepChain weiterhin ausschliesslich vom
+    Ändert nachweislich nur, WIE die Werte erzeugt werden: die eigentliche
+    Härte (nächste Adresse hängt bei DepChain weiterhin ausschließlich vom
     Speicherwert ab, nicht von der neuen Funktion) bleibt unangetastet.
-    Bijektivitaet empirisch verifiziert (27 Domaenengroessen x 4 Seeds, plus
-    Unabhaengigkeitscheck zwischen Iterations-Seeds).
+    Bijektivität empirisch verifiziert (27 Domänengrößen x 4 Seeds, plus
+    Unabhängigkeitscheck zwischen Iterations-Seeds).
 
 --------------------------------------------------------------------------------
 v0.5.9  -  Fehleranzeige zählt jetzt pro Test statt über den ganzen Lauf
@@ -571,7 +592,7 @@ v0.5.8  -  Fehlendes Windows-Icon behoben, Error-Logs in eigenem Unterordner
     aus dem Community-Logo erzeugt, per windres eingebunden, Icon aus der
     fertigen .exe zur Kontrolle wieder extrahiert und visuell verifiziert.
   - Error-Logs liegen jetzt in einem eigenen Unterordner "Errorlogs" statt
-    lose im Arbeitsverzeichnis, fuer bessere Uebersicht. Neue Plattformfunktion
+    lose im Arbeitsverzeichnis, für bessere Übersicht. Neue Plattformfunktion
     ram_ensure_dir() (Windows: CreateDirectoryA, Linux: mkdir(0755)) legt
     den Ordner beim Start an, falls er noch nicht existiert - bereits
     vorhandener Ordner (EEXIST/ERROR_ALREADY_EXISTS) ist dabei kein

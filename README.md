@@ -219,7 +219,7 @@ category yet for this test.
 | 22 | Hammer      | Refresh marginal (retention) under isolated hammering | tREFI -5000 | - | Lower RAM temperature (airflow) |
 | 23 | SoakRetain  | Retention over seconds — tREFI stretched too far for the weakest cells | tREFI -10000 (or back to 32768) | VDD +0.02V | Lower RAM temperature (airflow) |
 | 24 | HammerStorm | IMC command-queue overflow | tRRD_S/tRRD_L +2 and tFAW +8 | - | - |
-| 25 | LLCThrash   | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
+| 25 | LLCThrash   | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz |
 | 26 | BusTurn     | Bus collision on direction switch | tRDWR / tWRRD +2 | - | - |
 | 27 | SeqStorm    | Refresh cycle too short — IMC write buffer overflows during the refresh pause | tRFC +15 | - | - |
 | 28 | FabChain    | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
@@ -246,8 +246,12 @@ category yet for this test.
   retention/timing-marginal errors visible in the first place; full-buffer
   coverage happens across passes (new seed → new window) instead. Low GB/s
   values for these tests are expected, not a bug.
-- **Windows:** administrative privileges are recommended but not required
-  (larger usable buffer). Without Linux-style huge pages, the row/bank
-  adjacency assumption (`DRAM_ROW`) that Hammer/HammerStorm/BankConfl/
-  RowCross rely on doesn't hold as reliably as on Linux — test depth is
-  otherwise identical.
+- **Windows:** the program requests administrative privileges
+  automatically via a UAC prompt (larger usable buffer). Without
+  Linux-style huge pages, the row/bank adjacency assumption (`DRAM_ROW`)
+  that Hammer/HammerStorm/BankConfl/RowCross rely on doesn't hold as
+  reliably as on Linux — test depth is otherwise identical.
+
+---
+
+Developed with the support of Claude (Anthropic).

@@ -3,6 +3,27 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.6  -  LLCThrash VDDG hint, Windows admin auto-request, RAM in GiB
+--------------------------------------------------------------------------------
+  - LLCThrash diagnosis now also recommends VDDG_CCD/VDDG_IOD +0.02V,
+    in addition to the existing SoC voltage hint.
+  - Windows .exe now requests administrative privileges automatically
+    via a UAC prompt (embedded manifest) instead of requiring manual
+    right-click "Run as administrator".
+  - RAM display ("Installed RAM", "Free RAM", log file) switched from
+    decimal GB to GiB (binary, /1024^3), matching the existing buffer
+    display which was already in GiB.
+  - Log file now gets the same RESULTS box and per-test table as the
+    terminal at the end, instead of just the terse RESULT: PASS/FAIL
+    line.
+  - Removed the visible "Press Enter to exit..." prompt on Windows. Enter
+    was the only key that actually did anything -- any other key was
+    silently swallowed by getchar() until the next newline, so it looked
+    like it did nothing. The wait itself stays (otherwise the console
+    window closes immediately on double-click launch and the RESULTS
+    become unreadable).
+
+--------------------------------------------------------------------------------
 v0.8.5  -  Run ETA, frequency detection removed, Non-FCLK redistributed
 --------------------------------------------------------------------------------
   - New line "Run remaining : Xh Ym (ETA HH:MM)" after every finished test,
