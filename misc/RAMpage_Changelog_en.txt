@@ -3,6 +3,13 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.7  -  Run ETA now printed once per pass
+--------------------------------------------------------------------------------
+  - The "Run remaining" line (v0.8.5) used to print after EVERY single
+    test -- too much output between tests. Now prints once, right under
+    the "Pass X/Y" header, covering the whole pass.
+
+--------------------------------------------------------------------------------
 v0.8.6  -  LLCThrash VDDG hint, Windows admin auto-request, RAM in GiB
 --------------------------------------------------------------------------------
   - LLCThrash diagnosis now also recommends VDDG_CCD/VDDG_IOD +0.02V,

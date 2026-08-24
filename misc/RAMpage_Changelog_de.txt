@@ -3,6 +3,13 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.7  -  Run-ETA nur noch einmal je Pass
+--------------------------------------------------------------------------------
+  - "Run remaining"-Zeile (v0.8.5) stand bisher nach JEDEM einzelnen Test
+    -- zu viel Output zwischen zwei Tests. Steht jetzt nur noch einmal
+    direkt unter der "Pass X/Y"-Kopfzeile, für den gesamten Pass gültig.
+
+--------------------------------------------------------------------------------
 v0.8.6  -  LLCThrash-VDDG-Hinweis, Windows-Admin-Autoanfrage, RAM in GiB
 --------------------------------------------------------------------------------
   - LLCThrash-Diagnose um VDDG_CCD/VDDG_IOD +0,02V ergänzt, zusätzlich

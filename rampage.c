@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.6"
+#define RAMPAGE_VERSION "0.8.7"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -6820,6 +6820,25 @@ int main(int argc, char **argv)
     for (int pass = 1; pass <= passes && !g_interrupted; pass++) {
         printf(COL_BOLD "  Pass %d / %d\n" COL_RESET, pass, passes);
 
+        /* v0.8.6: Restzeit/ETA fuer den GESAMTEN Lauf, einmal je Pass statt
+         * (wie in v0.8.5) einmal je Test -- bei vielen Tests/Pass stand
+         * darunter eine Restzeit-Zeile pro Test, laut User-Feedback zu viel
+         * Output fuer wenig neue Information zwischen zwei Tests. Auf Basis
+         * der Wanduhr bei Pass-Start, daher fuer alle Tests dieses Passes
+         * identisch. Bekannte Naeherung: planned_total_secs geht von ALLEN
+         * ausgewaehlten Tests aus, auch wenn z.B. CCDCross auf
+         * Single-CCD-CPUs jede Pass als SKIP ueberspringt -- der Lauf wird
+         * dadurch etwas frueher fertig als hier angezeigt. */
+        {
+            double planned_remaining =
+                planned_total_secs - (now_secs() - ts_start);
+            if (planned_remaining < 0) planned_remaining = 0;
+            char remain_buf[16], eta_buf[8];
+            format_duration_hm(planned_remaining, remain_buf, sizeof(remain_buf));
+            format_clock_eta(planned_remaining, eta_buf, sizeof(eta_buf));
+            printf("  Remaining        : %s  (ETA %s)\n", remain_buf, eta_buf);
+        }
+
         for (int ti = 0; ti < NUM_TESTS && !g_interrupted; ti++) {
             if (!test_mask[ti]) continue;
 
@@ -6965,28 +6984,6 @@ int main(int argc, char **argv)
              * daher nur noch im regulaeren Fall noetig, sonst gaebe es
              * eine leere Zusatzzeile. */
             if (!stopped_early) printf("\n");
-
-            /* v0.8.5: Restzeit/ETA fuer den GESAMTEN Lauf, einmal je Test
-             * (nicht live pro Tick wie print_progress() -- bei ~150s/Test
-             * granular genug fuer eine "ungefaehre" Zielzeit, ohne die
-             * riskantere Mehrzeilen-Neuzeichnung der \r-Live-Zeile
-             * anzufassen). Nur im Nicht-Abbruch-Fall: bei einem echten
-             * Fehler beendet sich das Programm ohnehin sofort (siehe
-             * README "stops immediately on first error"), eine Rest-ETA
-             * waere dort sinnlos.
-             * Bekannte Naeherung: planned_total_secs geht von ALLEN
-             * ausgewaehlten Tests aus, auch wenn z.B. CCDCross auf
-             * Single-CCD-CPUs jede Pass als SKIP ueberspringt -- der Lauf
-             * wird dadurch etwas frueher fertig als hier angezeigt. */
-            if (!stopped_early) {
-                double planned_remaining =
-                    planned_total_secs - (now_secs() - ts_start);
-                if (planned_remaining < 0) planned_remaining = 0;
-                char remain_buf[16], eta_buf[8];
-                format_duration_hm(planned_remaining, remain_buf, sizeof(remain_buf));
-                format_clock_eta(planned_remaining, eta_buf, sizeof(eta_buf));
-                printf("  Run remaining    : %s  (ETA %s)\n", remain_buf, eta_buf);
-            }
 
             /* Pro-Test-Block ins Log, auf User-/Kollegen-Wunsch: bisher
              * stand im Log NUR die STATUS-Tabelle (nur bei Fehlern befuellt)
