@@ -70,8 +70,8 @@ Actual Testsettings
   Est. total     : ~217 min
 
 [1] Quick & Dirty      Est. Time: 1.0h   Tests 0-14               Time/Test: 120s  Iterations: 2
-[2] Standard Test      Est. Time: 3.6h   Tests 0-28               Time/Test: 150s  Iterations: 3
-[3] Overnight Burn-In  Est. Time: 9.7h   Tests 0-28               Time/Test: 200s  Iterations: 6
+[2] Standard Test      Est. Time: 3.8h   Tests 0-29               Time/Test: 150s  Iterations: 3
+[3] Overnight Burn-In  Est. Time: 10.0h  Tests 0-29               Time/Test: 200s  Iterations: 6
 [4] FCLK Tests         Est. Time: 1.0h   Tests 12,14-15,21,25,28  Time/Test: 300s  Iterations: 2
 [5] Non-FCLK Tests     Est. Time: 2.9h   Tests all except FCLK    Time/Test: 150s  Iterations: 3
 [6] List available tests
@@ -81,7 +81,7 @@ Actual Testsettings
 [9] Exit
 ```
 
-## Tests (Index 0–28, sortiert nach Härtegrad)
+## Tests (Index 0–29, sortiert nach Härtegrad)
 
 Seit v0.8.2 beruht die Reihenfolge auf Messung statt auf Schätzung: zwei volle
 Durchgänge à 90 s je Test, mit Row-Activate-Zählern aus dem Speichercontroller,
@@ -123,6 +123,7 @@ allein hergeben, weil ihre Belastung für keinen verfügbaren Zähler sichtbar i
 | 26 | BusTurn     | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
 | 27 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
 | 28 | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
+| 29 | RowCycle    | Row-Konflikte innerhalb EINER Bank — tRP / tRAS / tRC auf **gemessenen** Same-Bank-Adressen |
 
 Die 6 FCLK-Tests (12, 14, 15, 21, 25, 28 — ShareStorm, ProdCons, CCDCross,
 FabricFld, LLCThrash, FabChain) liegen in der Reihenfolge weit auseinander:
@@ -226,6 +227,7 @@ Test bisher kein Vorschlag in dieser Kategorie.
 | 26 | BusTurn     | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - |
 | 27 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über | tRFC +15 | - | - |
 | 28 | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
+| 29 | RowCycle    | Row-Zyklus innerhalb einer Bank zu kurz — Precharge/Activate auf gemessenen Same-Bank-Adressen | tRP +2, tRAS +2 (tRC folgt), tRCD +2 | VDD +0.02V, VPP +0.02V | RAM-Temperatur senken (Airflow) |
 
 ## Exit-Codes
 
@@ -239,7 +241,7 @@ Test bisher kein Vorschlag in dieser Kategorie.
 - **Programmsprache:** die sichtbare Ausgabe des Programms selbst (Menü,
   Fortschrittsanzeige, `[FAIL]`-Block) ist seit v0.5.7 durchgehend Englisch,
   unabhängig davon, welche Sprache dieses README verwendet
-- Reihenfolge: jeder Pass läuft Test 0–28 komplett durch, bevor der nächste
+- Reihenfolge: jeder Pass läuft Test 0–29 komplett durch, bevor der nächste
   beginnt — spätere Passes laufen auf warmen DIMMs
 - **Fixe Stress-Fenster:** Hammer, HammerStorm, BankConfl, RowCross und
   WrWrStr arbeiten in einem festen Fenster statt den kompletten Puffer zu
@@ -255,7 +257,10 @@ Test bisher kein Vorschlag in dieser Kategorie.
   Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-Annahme
   (`DRAM_ROW`), auf die Hammer/HammerStorm/BankConfl/RowCross setzen,
   nicht so zuverlässig wie unter Linux — Testtiefe ist ansonsten
-  identisch.
+  identisch. RowCycle (29) ist davon nicht betroffen: er nimmt kein
+  Adress-Mapping an, sondern misst, welche Adressen tatsächlich dieselbe
+  Bank treffen (Row-Conflict-Latenzkanal), und arbeitet auf beiden
+  Plattformen gleich.
 
 ---
 

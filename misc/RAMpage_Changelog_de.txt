@@ -3,6 +3,28 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.8  -  RowCycle: Row-Konflikte innerhalb einer Bank
+--------------------------------------------------------------------------------
+  - Neuer Test RowCycle (Index 29): erzeugt als einziger Test der Suite
+    dauerhafte Row-Konflikte INNERHALB einer Bank und trifft damit
+    tRP/tRAS/tRC. FAWStorm faehrt zwar die hoechste Aktivierungsrate,
+    aber bank-parallel -- Same-Bank-Timings blieben bisher unbelastet.
+  - RowCycle ermittelt die Adressmenge per Row-Conflict-Latenzkanal statt
+    ueber einen geratenen Row-Abstand. Der traegt nicht: ohne Huge Pages
+    (Windows) endet physische Adjazenz bei 4 KiB, Zen 4/5 hasht die
+    Bank-Bits, und DRAM_ROW ist die Row-Groesse EINES Subchannels.
+  - BankConfl und RowCross verifizieren spaltenweise statt zeilenweise.
+    Vorher folgte nur 1 von 64 gelesenen Cachelines auf ein Activate, der
+    Rest waren prefetch-gedeckte Row-Hits -- ein transienter tRCD-Fehler
+    hatte damit 1/64 der Gelegenheiten. Lesevolumen unveraendert.
+  - BankConfl schreibt in rowB das bitweise Inverse von rowA. Vorher
+    unterschieden sich die beiden Konflikt-Rows in genau EINEM Bit, dem
+    guenstigsten denkbaren Fall fuer den Sense-Amp.
+  - RowCross: Abstaende gerade (2/4/6/8) und Schreibrichtung absteigend,
+    sonst zeigte die Precharge-Sonde auf eine nie beschriebene Row.
+    Muster rotieren zusaetzlich ueber Solid-Paare mit Row-Inversion.
+
+--------------------------------------------------------------------------------
 v0.8.7  -  Run-ETA nur noch einmal je Pass
 --------------------------------------------------------------------------------
   - "Run remaining"-Zeile (v0.8.5) stand bisher nach JEDEM einzelnen Test

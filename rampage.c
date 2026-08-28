@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.7"
+#define RAMPAGE_VERSION "0.8.8"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1760,6 +1760,9 @@ static const DiagEntry DIAGNOSIS[] = {
     { "Random",       "General data corruption, broad timing spectrum",
                        "Loosen primary timings and retest individual tests",
                        "Slightly raise VDD/VDDQ", "" },
+    { "RowCycle",     "Row cycle within one bank too short - precharge/activate on measured same-bank addresses",
+                       "tRP +2, tRAS +2 (tRC follows), tRCD +2",
+                       "VDD +0.02V, VPP +0.02V", "Lower RAM temperature (airflow)" },
 };
 #define NUM_DIAGNOSIS (sizeof(DIAGNOSIS) / sizeof(DIAGNOSIS[0]))
 
@@ -2096,7 +2099,38 @@ hammer_done:;
  * Schreibt in Row A, liest sofort aus Row B — maximiert Row-Aktivierungen
  * (tRAS, tRC, tRRD). Wechselt Pattern und Abstände zwischen Iterationen.
  * Besonders effektiv bei engen tRRD_S/tRRD_L Timings.
+ *
+ * Drei Korrekturen in dieser Fassung:
+ *   - Abstände jetzt gerade (2/4/6/8 statt 1/2/4/8). Die Schreibschleife
+ *     läuft in Zweierschritten, ungerade Abstände zeigten damit auf eine
+ *     Row, die in diesem Durchgang nie beschrieben wurde -- die
+ *     Precharge-Sonde traf Datenmüll statt eines definierten Musters.
+ *   - Schreibrichtung absteigend. Bei aufsteigender Richtung war die
+ *     Sonden-Row r+gap zum Zeitpunkt der Sonde noch gar nicht geschrieben;
+ *     absteigend liegt dort das Muster dieses Durchgangs, und das
+ *     Konfliktpaar hat damit ein definiertes Verhältnis zueinander.
+ *   - Muster rotieren zwischen Solid-Paaren mit zeilenweiser Inversion
+ *     (Worst Case für tRP: die Bitlines sind nach zu kurzem Precharge noch
+ *     in Richtung der zuletzt aktivierten Row vorgespannt) und dem
+ *     bisherigen Adressmuster, das reine Adressierungsfehler abdeckt.
  * ---------------------------------------------------------------------- */
+
+/* phase 0-2: Solid-Muster, je nach Row-Parität invertiert -> benachbarte
+ * geschriebene Rows tragen zueinander das Inverse. phase 3: das frühere
+ * Adressmuster. */
+static inline uint64_t rowcross_word(uint64_t seed, size_t r, size_t i,
+                                     int phase)
+{
+    uint64_t v;
+    switch (phase & 3) {
+    case 0:  v = 0x0000000000000000ULL; break;
+    case 1:  v = 0xAAAAAAAAAAAAAAAAULL; break;
+    case 2:  v = 0xCCCCCCCCCCCCCCCCULL; break;
+    default: return (seed ^ ((uint64_t)r * 0x1234567890ABCDEFULL))
+                    ^ (uint64_t)i;
+    }
+    return ((r >> 1) & 1) ? ~v : v;
+}
 static uint64_t test_rowcross(ThreadCtx *ctx)
 {
     /* v5.0: fixes Fenster statt Sweep durch ctx->size, siehe
@@ -2113,17 +2147,29 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
     size_t    words_per_row = DRAM_ROW / sizeof(uint64_t);
 
     do {
-        /* Wähle Abstände: 1, 2, 4 Rows zwischen Write- und Read-Row */
-        size_t gap = (size_t[]){1, 2, 4, 8}[iter % 4];
-        if (gap >= rows) gap = 1;
+        /* Wähle Abstände: 2, 4, 6, 8 Rows zwischen Write- und Read-Row.
+         * Gerade Werte, damit r+gap ebenfalls eine geschriebene Row ist
+         * (die Schleife schreitet in Zweierschritten). */
+        size_t gap = (size_t[]){2, 4, 6, 8}[iter % 4];
+        if (gap >= rows) gap = 2;
 
         uint64_t seed = ctx->seed ^ (iter * 0xFEDCBA9876543210ULL);
         uint64_t bytes_iter = 0;
+        /* Nicht iter % 4: sonst wäre das Muster fest an den Abstand
+         * gekoppelt und es gäbe nur 4 statt 16 Kombinationen. */
+        int      phase = (int)((iter / 4) & 3);
+
+        /* Größter gerader Startindex mit r + gap < rows. */
+        size_t r_max = rows - gap - 1;
+        r_max -= (r_max & 1);
 
         /* Phase 1: Write every second row, immediately read the row at
          * distance `gap` (1/2/4/8, rotierend pro Iteration)
          * → zwingt den IMC zu häufigen Row-Precharge/Activate-Zyklen */
-        for (size_t r = 0; r + gap < rows && !g_stop; r += 2) {
+        /* Absteigend (rr zählt hoch, r zählt herunter) -- size_t-sicher,
+         * ohne Unterlauf am unteren Ende. */
+        for (size_t rr = 0; rr <= r_max && !g_stop; rr += 2) {
+            size_t r = r_max - rr;
             /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer) -
              * pro Row bereits substanzielle Arbeit (voller Row-Write +
              * Precharge-Probe), daher ungemaskert wie beim Vorbild. */
@@ -2133,11 +2179,10 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
             }
             uint64_t *wr = p + r       * words_per_row;
             uint64_t *rd = p + (r+gap) * words_per_row;
-            uint64_t  pat = seed ^ ((uint64_t)r * 0x1234567890ABCDEFULL);
 
             /* Write row r */
             for (size_t i = 0; i < words_per_row; i++)
-                wr[i] = pat ^ (uint64_t)i;
+                wr[i] = rowcross_word(seed, r, i, phase);
             _mm_mfence();
             /* Write-Row ebenfalls raeumen: ohne das bleiben die 4 KiB im
              * Cache, die Row wird real gar nicht geschlossen und der
@@ -2154,24 +2199,42 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
         }
         flush_buffer(wbuf, win_size);
 
-        /* Phase 2: Verify what was written */
-        for (size_t r = 0; r + gap < rows && !g_stop; r += 2) {
-            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto rowcross_done;
-            }
-            uint64_t *wr  = p + r * words_per_row;
-            uint64_t  pat = seed ^ ((uint64_t)r * 0x1234567890ABCDEFULL);
-            for (size_t i = 0; i < words_per_row && !g_stop; i++) {
-                uint64_t exp = pat ^ (uint64_t)i;
-                if (wr[i] != exp) {
-                    log_error(ctx->thread_id, "RowCross",
-                              (uint64_t)((uint8_t*)(wr + i) - ctx->buf),
-                              exp, wr[i]);
-                    err++;
+        /* Phase 2: Verify what was written -- SPALTENWEISE.
+         *
+         * Dieselbe Begründung wie bei BankConfl: zeilenweise sequentiell
+         * folgte nur 1 von 64 gelesenen Cachelines auf ein Activate, der
+         * Rest waren prefetch-gedeckte Row-Hits. Ein transienter
+         * tRCD-Lesefehler hatte damit nur 1/64 der Gelegenheiten. In
+         * Spaltenreihenfolge ist jeder Zugriff ein Row-Miss, bei
+         * unverändertem Lesevolumen. */
+        {
+            static const size_t LINES_PER_ROW = DRAM_ROW / CACHE_LINE;
+            static const size_t CL_WORDS      = CACHE_LINE / sizeof(uint64_t);
+            size_t chk = 0;
+
+            for (size_t ln = 0; ln < LINES_PER_ROW && !g_stop; ln++) {
+                for (size_t rr = 0; rr <= r_max && !g_stop; rr += 2) {
+                    size_t r = r_max - rr;
+                    if ((chk++ & 0x3F) == 0 && ctx->use_deadline &&
+                        deadline_passed(&ctx->deadline)) {
+                        __atomic_fetch_add(&g_bytes_done, bytes_iter,
+                                           __ATOMIC_RELAXED);
+                        goto rowcross_done;
+                    }
+                    uint64_t *wr = p + r * words_per_row + ln * CL_WORDS;
+                    for (size_t w = 0; w < CL_WORDS; w++) {
+                        size_t   i   = ln * CL_WORDS + w;
+                        uint64_t exp = rowcross_word(seed, r, i, phase);
+                        if (wr[w] != exp) {
+                            log_error(ctx->thread_id, "RowCross",
+                                      (uint64_t)((uint8_t*)(wr + w) - ctx->buf),
+                                      exp, wr[w]);
+                            err++;
+                        }
+                    }
+                    bytes_iter += CACHE_LINE; /* Verify-Read */
                 }
             }
-            bytes_iter += DRAM_ROW; /* Verify-Read */
         }
 
         iter++;
@@ -3466,6 +3529,344 @@ rmwstorm_done:;
 }
 
 
+
+/* --- Bank-Set-Ermittlung per Latenz-Seitenkanal ----------------------------
+ * Alle bisherigen Row-/Bank-Tests raten, welche Adressen dieselbe Bank
+ * treffen: sie nehmen einen festen Vielfachen-Abstand von DRAM_ROW an. Diese
+ * Annahme haelt auf einem realen AM5-System aus drei unabhaengigen Gruenden
+ * nicht:
+ *   - Ohne Huge Pages (unter Windows gibt es sie ohne SeLockMemoryPrivilege
+ *     gar nicht, siehe ram_alloc_buffer()) ist physische Adjazenz nur
+ *     innerhalb einer 4-KiB-Page garantiert. Jeder Abstand >= 4 KiB landet
+ *     in einem beliebigen Physical Frame.
+ *   - Zen 4/5 XOR-hasht die CS-/Bank-Bits ueber viele Adressbits. Ein fester
+ *     Zweierpotenz-Abstand trifft dadurch auch MIT Huge Pages nicht
+ *     zuverlaessig dieselbe Bank -- das Hashing ist genau dafuer da.
+ *   - DRAM_ROW (4096) ist die Row-Groesse EINES Subchannels. Bei zwei
+ *     interleavten Subchannels spannt eine Row 8 KiB physischen Adressraum,
+ *     bei vier (zwei bestueckte Channels) 16 KiB.
+ * Folge: die Zugriffe verteilen sich praktisch gleichverteilt ueber alle
+ * Bank-Instanzen. Bei 1x32 GiB Dual-Rank (2 Subchannels x 2 Ranks x 32 Banks
+ * = 128 Instanzen) treffen zwei aufeinanderfolgende Zugriffe mit ~1/128
+ * dieselbe Bank. tRP, tRAS und tRC sind aber ausnahmslos Same-Bank-Timings --
+ * sie werden so nie belastet.
+ *
+ * Diese Funktionen ermitteln stattdessen zur Laufzeit, WELCHE Adressen
+ * tatsaechlich dieselbe Bank treffen, ueber den Row-Conflict-Latenzkanal
+ * (Standardverfahren aus der Rowhammer-Literatur, u.a. Drammer/TRRespass):
+ * zwei Cachelines werden geraeumt und unmittelbar hintereinander gelesen.
+ * Liegen sie in verschiedenen Banks, ueberlappen sich beide Activates und
+ * die Gesamtlatenz entspricht ungefaehr einem einzelnen Zugriff. Liegen sie
+ * in DERSELBEN Bank bei verschiedenen Rows, muss der Controller
+ * serialisieren: ACT/RD/PRE/ACT/RD. Die Differenz ist per rdtsc messbar,
+ * ohne jede Kenntnis des Adress-Mappings und ohne Huge Pages.
+ *
+ * Zwei bewusste Entscheidungen gegen Messrauschen (alle Threads messen
+ * gleichzeitig, die Konkurrenz auf demselben Kanal ist erheblich):
+ *   - Je Kandidat zaehlt das MINIMUM ueber mehrere Runden, nicht der
+ *     Mittelwert. Fremdlast verlaengert eine Messung, sie verkuerzt sie nie.
+ *   - Ausgewaehlt wird nach RANG (die langsamsten Kandidaten), nicht ueber
+ *     einen absoluten Schwellwert. Ein absoluter Wert haengt an Takt,
+ *     Speed-Grade und Fremdlast; der Rang ueberlebt eine gleichmaessige
+ *     Verschiebung aller Messwerte.
+ * Findet die Messung nichts Brauchbares (Emulation, VM, extreme Fremdlast),
+ * liefert die Auswahl schlimmstenfalls eine zufaellige Adressmenge -- also
+ * genau das, was der geratene Stride vorher schon lieferte. Ein
+ * Rueckschritt ist damit ausgeschlossen, ein False Positive ebenfalls: die
+ * Fehlererkennung haengt allein am Datenvergleich, nie an der Latenz. */
+
+/* OS-Page-Granularitaet. Bewusst NICHT DRAM_ROW: das ist die (angenommene)
+ * DRAM-Row-Groesse, dies hier ist die einzige Groesse, innerhalb derer ohne
+ * Huge Pages physische Zusammenhaengigkeit ueberhaupt garantiert ist. Dass
+ * beide zurzeit 4096 sind, ist Zufall. */
+#define PAGE_BYTES              4096
+
+#define BANKSET_PROBE_PAGES     768   /* Kandidaten je Suchlauf              */
+#define BANKSET_ROUNDS          24    /* Messrunden je Kandidat (Min zaehlt) */
+#define BANKSET_MAX             32    /* Adressen je Bank-Set                */
+
+/* Misst die Latenz eines geraeumten Zugriffspaars a/b. Rueckgabe in
+ * TSC-Ticks, Minimum ueber BANKSET_ROUNDS Runden. */
+static uint64_t bankset_probe(const volatile uint64_t *a,
+                              const volatile uint64_t *b)
+{
+    uint64_t best = UINT64_MAX;
+    for (int i = 0; i < BANKSET_ROUNDS; i++) {
+        _mm_clflush((const void *)a);
+        _mm_clflush((const void *)b);
+        _mm_mfence();
+        /* lfence vor und nach rdtsc: rdtsc ist auf x86 nicht
+         * serialisierend, ohne die Zaeune wandert es aus dem Messfenster. */
+        _mm_lfence();
+        uint64_t t0 = __rdtsc();
+        _mm_lfence();
+        /* volatile: beide Ladungen duerfen weder wegoptimiert noch
+         * umgeordnet werden. Sie werden bewusst NICHT durch einen Zaun
+         * getrennt -- in verschiedenen Banks sollen sich die beiden
+         * Activates ueberlappen duerfen, genau das ist das Messsignal. */
+        (void)*a;
+        (void)*b;
+        _mm_lfence();
+        uint64_t t1 = __rdtsc();
+        _mm_lfence();
+        uint64_t dt = t1 - t0;
+        if (dt < best) best = dt;
+    }
+    return best;
+}
+
+/* Sucht bis zu out_max Cachelines, die mit base dieselbe Bank und eine
+ * andere Row treffen. Kandidaten liegen jeweils an DERSELBEN Position
+ * innerhalb einer anderen 4-KiB-Page: der Page-interne Offset bestimmt
+ * einen Teil der Bank-Bits, und den halten wir damit fest, sodass nur die
+ * (unter Windows beliebige) Frame-Nummer variiert.
+ * Rueckgabe: Anzahl der in out[] abgelegten Zeiger. */
+static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
+                            uint8_t **out, int out_max, uint64_t seed,
+                            ThreadCtx *ctx, uint64_t *bytes_iter)
+{
+    size_t pages = win_size / PAGE_BYTES;
+    if (pages < 8 || out_max < 1) return 0;
+
+    size_t   page_off = (size_t)(base - win) % PAGE_BYTES;
+    size_t   base_page = (size_t)(base - win) / PAGE_BYTES;
+    int      ncand = BANKSET_PROBE_PAGES;
+    if ((size_t)ncand > pages - 1) ncand = (int)(pages - 1);
+
+    /* Feste Groesse statt VLA: `static const int` ist in C keine
+     * Integer-Konstante, ein davon abgeleitetes Array waere ein VLA. */
+    uint64_t lat[BANKSET_PROBE_PAGES];
+    uint32_t pg [BANKSET_PROBE_PAGES];
+    int      n = 0;
+
+    /* Kandidaten-Pages gestreut ueber das Fenster waehlen (nicht die ersten
+     * ncand), aber GARANTIERT DOPPELUNGSFREI, ueber dieselbe
+     * Feistel-Bijektion wie DepChain/PtrChase.
+     *
+     * Eine simple Streuung per mix64() % pages war hier ein echter Bug und
+     * kein Schoenheitsfehler: bei 768 Ziehungen aus einigen tausend Pages
+     * kommen Doppelungen nach dem Geburtstagsproblem praktisch sicher vor.
+     * Landen zwei davon im selben Set, beschreibt die Setup-Schleife
+     * DIESELBE Adresse einmal mit dem Muster und einmal mit dessen
+     * Inversem -- der zweite Schreibzugriff gewinnt, und die Verifikation
+     * meldet den ersten als Fehler. Genau so gesehen: exp=0xFF..FF,
+     * got=0x00..00 auf 65 Adressen im ersten Regressionslauf, ausnahmslos
+     * exakte Inverse. Eine Bijektion schliesst das strukturell aus. */
+    int      half_bits = feistel_half_bits_for((uint64_t)pages);
+    uint64_t permkey   = mix64(seed ^ 0xB4E5E7C0DEULL);
+    for (int i = 0; i < ncand; i++) {
+        if ((i & 0x3F) == 0 && ctx->use_deadline &&
+            deadline_passed(&ctx->deadline))
+            break;
+        size_t p = (size_t)feistel_permute((uint64_t)i, permkey, half_bits,
+                                           (uint64_t)pages);
+        if (p == base_page) continue;
+        uint8_t *cand = win + p * PAGE_BYTES + page_off;
+        lat[n] = bankset_probe((const volatile uint64_t *)base,
+                               (const volatile uint64_t *)cand);
+        pg [n] = (uint32_t)p;
+        n++;
+        /* 2 Cachelines je Runde, BANKSET_ROUNDS Runden */
+        *bytes_iter += (uint64_t)BANKSET_ROUNDS * 2 * CACHE_LINE;
+    }
+    if (n < 2) return 0;
+
+    /* Partielle Selektionssortierung: die out_max langsamsten Kandidaten.
+     * Vollsortierung waere unnoetig, out_max ist klein gegen n. */
+    int take = (n < out_max) ? n : out_max;
+    for (int i = 0; i < take; i++) {
+        int bestj = i;
+        for (int j = i + 1; j < n; j++)
+            if (lat[j] > lat[bestj]) bestj = j;
+        uint64_t tl = lat[i]; lat[i] = lat[bestj]; lat[bestj] = tl;
+        uint32_t tp = pg [i]; pg [i] = pg [bestj]; pg [bestj] = tp;
+        out[i] = win + (size_t)pg[i] * PAGE_BYTES + page_off;
+    }
+    return take;
+}
+
+/* --- RowCycle --------------------------------------------------------------
+ * Der Test, den die Suite bis v0.8.7 nicht hatte: dauerhafte
+ * Row-Konflikte INNERHALB einer Bank.
+ *
+ * Abgrenzung zu den bestehenden Row-Tests:
+ *   - FAWStorm faehrt die hoechste Aktivierungsrate der Suite, aber bewusst
+ *     bank-parallel (aufsteigender Scan ueber viele Pages). Das ist fuer
+ *     tFAW/tRRD_S/tRRD_L genau richtig und fuer tRP/tRAS/tRC genau falsch:
+ *     eine Bank wird erst wieder angefasst, wenn alle anderen dran waren.
+ *   - BankConfl/RowCross/Hammer nehmen den Bankkonflikt ueber einen
+ *     geratenen Adressabstand an (siehe bankset_discover()-Kommentar, warum
+ *     das nicht traegt) und schreiben ausserdem volle 4-KiB-Rows -- pro
+ *     Aktivierung laufen 64 Cachelines ueber den Bus, die Konfliktrate je
+ *     Zeiteinheit bleibt niedrig.
+ * Hier ist beides umgedreht: die Adressmenge ist GEMESSEN statt geraten,
+ * und je Row wird genau eine Cacheline angefasst. Aufeinanderfolgende
+ * Zugriffe liegen damit in derselben Bank und verschiedenen Rows -- jeder
+ * einzelne erzwingt Precharge + Activate.
+ *
+ * Datenmuster: benachbarte Set-Eintraege tragen zueinander INVERSE Muster.
+ * Das ist der Worst Case fuer knappes tRP: nach zu kurzem Precharge sind
+ * die Bitlines noch in Richtung der zuletzt aktivierten Row vorgespannt,
+ * und der Sense-Amp muss gegen diese Restspannung in die Gegenrichtung
+ * aufloesen. Solid-Muster (0x00/0xFF) maximieren zusaetzlich den
+ * ACT-Strom aus VPP, weil alle Zellen der Row gleichzeitig in dieselbe
+ * Richtung restauriert werden.
+ *
+ * Der Durchsatz ist bauartbedingt sehr niedrig (64 Byte je Aktivierung,
+ * dazu die Messphase) -- erwartet und kein Bug, wie bei FAWStorm und
+ * RefreshStr.
+ * ---------------------------------------------------------------------- */
+
+/* Lese-Sturm-Runden je ermitteltem Bank-Set.
+ *
+ * Der Wert balanciert Mess- gegen Sturmphase. Die Suche kostet
+ * BANKSET_PROBE_PAGES * BANKSET_ROUNDS * 2 ~ 37000 DRAM-Zugriffe, eine
+ * Sturmrunde 32 * 2 (Flush + Read) = 64. Bei 192 Runden gingen rund 75 %
+ * der Testzeit in die Kalibrierung statt in den Row-Konflikt (im ersten
+ * Regressionslauf gemessen). Bei 3072 Runden liegt der Sturm bei rund
+ * 84 %, und die Wiederholrate je Row ist genau das, was Grenzwert-Timings
+ * ueberhaupt sichtbar macht -- dieselbe Ueberlegung wie beim festen
+ * Fenster (siehe STRESS_WINDOW_BYTES). */
+#define ROWCYCLE_ROUNDS  3072
+
+static inline uint64_t rowcycle_pattern(int phase, int inv)
+{
+    uint64_t p;
+    switch (phase & 3) {
+    case 0:  p = 0x0000000000000000ULL; break;  /* mit inv: Solid 0 / Solid 1 */
+    case 1:  p = 0xAAAAAAAAAAAAAAAAULL; break;
+    case 2:  p = 0xCCCCCCCCCCCCCCCCULL; break;
+    default: p = 0x0F0F0F0F0F0F0F0FULL; break;
+    }
+    return inv ? ~p : p;
+}
+
+static uint64_t test_rowcycle(ThreadCtx *ctx)
+{
+    size_t win_off, win_size;
+    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    uint8_t  *wbuf = ctx->buf + win_off;
+    uint64_t  err  = 0, iter = 0;
+    uint8_t  *set[BANKSET_MAX];
+
+    /* Auf Cacheline ausrichten: chunk = bufsize/nthreads ist nicht
+     * zwangslaeufig 64-Byte-ausgerichtet, und eine ueber zwei Cachelines
+     * verteilte "eine Line" traefe zwei Banks statt einer -- der
+     * Mechanismus des Tests haengt daran. */
+    {
+        size_t adj = (size_t)(-(uintptr_t)wbuf) & (CACHE_LINE - 1);
+        if (adj >= win_size) { ctx->errors += err; return err; }
+        wbuf     += adj;
+        win_size -= adj;
+    }
+
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+
+    size_t pages = win_size / PAGE_BYTES;
+    if (pages < 8) { ctx->errors += err; return err; }
+
+    do {
+        uint64_t seed = ctx->seed ^ (iter * 0x27C1F0B3A5D6E849ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 36);
+        uint64_t bytes_iter = 0;
+        int      phase = (int)(iter & 3);
+
+        /* Basis-Line je Iteration neu waehlen: neue Page -> andere Bank,
+         * neuer Page-Offset -> andere Bank-Group. Die Abdeckung dieses
+         * Tests entsteht ueber die Zahl der angefahrenen Bank-Sets, nicht
+         * ueber Bytes. */
+        size_t   base_page = (size_t)(mix64(seed) % (uint64_t)pages);
+        size_t   page_off  = (size_t)(mix64(seed ^ 0x5A5AULL)
+                                      % (uint64_t)(PAGE_BYTES / CACHE_LINE))
+                             * CACHE_LINE;
+        uint8_t *base = wbuf + base_page * PAGE_BYTES + page_off;
+
+        int nset = bankset_discover(wbuf, win_size, base, set, BANKSET_MAX,
+                                    seed, ctx, &bytes_iter);
+        if (nset < 2) {
+            /* Messung unbrauchbar (zu wenig Kandidaten oder Deadline
+             * mitten in der Suche). Nicht still weiterlaufen lassen, sonst
+             * dreht die Schleife leer. */
+            __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+            goto rowcycle_done;
+        }
+
+        /* --- Setup: benachbarte Set-Eintraege invers zueinander --------- */
+        for (int k = 0; k < nset; k++) {
+            uint64_t *line = (uint64_t *)set[k];
+            uint64_t  val  = rowcycle_pattern(phase, k & 1);
+            for (size_t w = 0; w < CL_WORDS; w++) line[w] = val;
+            bytes_iter += CACHE_LINE;
+        }
+        for (int k = 0; k < nset; k++) _mm_clflush(set[k]);
+        _mm_mfence();
+
+        /* --- Lese-Sturm: jeder Zugriff ein Row-Konflikt ----------------- */
+        for (int round = 0; round < ROWCYCLE_ROUNDS && !g_stop; round++) {
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto rowcycle_done;
+            }
+            /* Erst alle Lines raeumen, dann lesen -- so steht die naechste
+             * Aktivierung nicht hinter einem clflush an (gleiche
+             * Begruendung wie bei FAWStorm). */
+            for (int k = 0; k < nset; k++) _mm_clflush(set[k]);
+            _mm_mfence();
+
+            for (int k = 0; k < nset; k++) {
+                volatile uint64_t *line = (volatile uint64_t *)set[k];
+                uint64_t exp = rowcycle_pattern(phase, k & 1);
+                for (size_t w = 0; w < CL_WORDS; w++) {
+                    uint64_t got = line[w];
+                    if (got != exp) {
+                        log_error(ctx->thread_id, "RowCycle",
+                                  (uint64_t)(set[k] - ctx->buf) + w * 8,
+                                  exp, got);
+                        err++;
+                    }
+                }
+                bytes_iter += CACHE_LINE;
+            }
+        }
+
+        /* --- Schreib-Sturm: dieselbe Konfliktfolge auf dem Schreibpfad ---
+         * Trifft tRCD_WR und tWR, und dreht zugleich jede Line auf ihr
+         * Inverses, sodass jede Adresse beide Polaritaeten gesehen hat. */
+        for (int k = 0; k < nset; k++) {
+            uint64_t *line = (uint64_t *)set[k];
+            uint64_t  val  = rowcycle_pattern(phase, !(k & 1));
+            for (size_t w = 0; w < CL_WORDS; w++) line[w] = val;
+            _mm_clflush(set[k]);
+            bytes_iter += CACHE_LINE;
+        }
+        _mm_mfence();
+
+        /* --- Verifikation nach dem Schreib-Sturm ------------------------ */
+        for (int k = 0; k < nset; k++) {
+            volatile uint64_t *line = (volatile uint64_t *)set[k];
+            uint64_t exp = rowcycle_pattern(phase, !(k & 1));
+            for (size_t w = 0; w < CL_WORDS; w++) {
+                uint64_t got = line[w];
+                if (got != exp) {
+                    log_error(ctx->thread_id, "RowCycle",
+                              (uint64_t)(set[k] - ctx->buf) + w * 8,
+                              exp, got);
+                    err++;
+                }
+            }
+            bytes_iter += CACHE_LINE;
+        }
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+rowcycle_done:;
+
+    ctx->errors += err;
+    return err;
+}
+
 /* --- BankConflict ----------------------------------------------------------
  * Gezielte Zugriffe auf dieselbe DRAM-Bank aus verschiedenen Rows.
  * Erzwingt maximale tRC/tRAS-Last: jeder Zugriff erfordert Precharge der
@@ -3473,7 +3874,39 @@ rmwstorm_done:;
  * Stresst tRC, tRAS, tRP unter kontinuierlicher Konflikt-Last.
  * Bank-Mapping: typisch Bits 13–15 der physischen Adresse → wir nutzen
  * Vielfache der DRAM-Row-Größe um gezielt in derselben Bank zu landen.
+ *
+ * Wichtig zur Einordnung: dieser Bankkonflikt ist GERATEN, nicht gemessen --
+ * warum der geratene Abstand ohne Huge Pages und unter Zen-Adress-Hashing
+ * nur statistisch trifft, steht ausführlich im Kommentar bei
+ * bankset_discover(). Der gemessene Weg liegt in RowCycle. BankConfl bleibt
+ * daneben bestehen, weil er als einziger der beiden volle Rows bewegt und
+ * damit ein ganz anderes Byte-Volumen abdeckt.
+ *
+ * Zwei Korrekturen in dieser Fassung:
+ *   - Muster: rowA und rowB unterschieden sich vorher in genau EINEM Bit.
+ *     rowB[i] war rowA[i] mit 4096 auf den Index addiert, also nur Bit 12
+ *     gekippt -- 98,4 % identisch und damit der günstigste denkbare Fall
+ *     für den Sense-Amp. Genau umgekehrt ist es richtig: rowB trägt jetzt
+ *     das bitweise Inverse von rowA. Nach zu kurzem tRP sind die Bitlines
+ *     noch in Richtung der zuletzt aktivierten Row vorgespannt, und der
+ *     Sense-Amp muss gegen diese Restspannung auflösen.
+ *   - Verifikationsreihenfolge: siehe Kommentar bei Phase 2.
  * ---------------------------------------------------------------------- */
+/* Muster für rowA; rowB trägt stets das Inverse davon. Phase 3 erhält das
+ * frühere Adressmuster, damit reine Adressierungsfehler weiter abgedeckt
+ * bleiben -- die Phasen 0-2 sind die Timing-Worst-Cases (Solid-Paar 0/1,
+ * dann zwei Streifenmuster mit unterschiedlicher Bitline-Periode). */
+static inline uint64_t bankconfl_word(uint64_t key, size_t r, size_t i,
+                                      int phase)
+{
+    switch (phase & 3) {
+    case 0:  return 0x0000000000000000ULL;
+    case 1:  return 0xAAAAAAAAAAAAAAAAULL;
+    case 2:  return 0xCCCCCCCCCCCCCCCCULL;
+    default: return (uint64_t)(r * (DRAM_ROW / sizeof(uint64_t)) + i) ^ key;
+    }
+}
+
 static uint64_t test_bankconflict(ThreadCtx *ctx)
 {
     /* v5.0: fixes Fenster statt Sweep durch ctx->size, siehe
@@ -3497,6 +3930,9 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0xBA0000CAFE000000ULL);
         uint64_t key  = seed ^ 0xC0DEBABE00000000ULL;
         uint64_t bytes_iter = 0;
+        /* Nicht iter % 4: das wäre an den Stride gekoppelt (Stride 8 immer
+         * mit Muster 0) und ergäbe nur 4 statt 16 Kombinationen. */
+        int      phase = (int)((iter / (uint64_t)n_strides) & 3);
 
         /* Phase 1: write alternating rows in same bank */
         for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
@@ -3515,7 +3951,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
 
             /* Write rowA */
             for (size_t i = 0; i < wpr; i++)
-                rowA[i] = (uint64_t)(r * wpr + i) ^ key;
+                rowA[i] = bankconfl_word(key, r, i, phase);
             /* flush_buffer statt _mm_clflush: letzteres leert nur die eine
              * Cacheline am Zeiger, nicht die komplette 4-KiB-Row. Von 64
              * geschriebenen Cachelines blieb dadurch bis auf eine alles
@@ -3523,9 +3959,10 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
             flush_buffer((const uint8_t *)rowA, DRAM_ROW);
             _mm_mfence();
 
-            /* Immediately activate rowB (forces precharge+activate of same bank) */
+            /* Immediately activate rowB (forces precharge+activate of same bank).
+             * Inverses Muster zu rowA -- siehe Kopfkommentar. */
             for (size_t i = 0; i < wpr; i++)
-                rowB[i] = (uint64_t)((r + stride_rows) * wpr + i) ^ key;
+                rowB[i] = ~bankconfl_word(key, r, i, phase);
             flush_buffer((const uint8_t *)rowB, DRAM_ROW);
             _mm_mfence();
 
@@ -3538,33 +3975,64 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         }
         flush_buffer(wbuf, win_size);
 
-        /* Phase 2: verify */
-        for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
-            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto bankconflict_done;
-            }
-            uint64_t *rowA = p + r * (DRAM_ROW / sizeof(uint64_t));
-            uint64_t *rowB = p + (r + stride_rows) * (DRAM_ROW / sizeof(uint64_t));
-            size_t    wpr  = DRAM_ROW / sizeof(uint64_t);
+        /* Phase 2: verify -- SPALTENWEISE, nicht zeilenweise.
+         *
+         * Vorher lief die Verifikation Row für Row sequentiell durch die
+         * vollen 4 KiB. Von 64 gelesenen Cachelines folgte damit genau EINE
+         * auf ein Activate; die übrigen 63 waren Row-Hits und wurden
+         * zusätzlich vom L2-Streamer vorgeholt, kamen also mit reichlich
+         * Slack an. Ein transienter tRCD-Lesefehler (Daten vor dem
+         * Einschwingen der Sense-Amps übernommen) hatte dadurch nur 1/64
+         * der Gelegenheiten, überhaupt in einen Vergleich zu geraten.
+         *
+         * In Spaltenreihenfolge ist jeder einzelne Zugriff ein Row-Miss:
+         * äußere Schleife über die Cacheline-Position innerhalb der Row,
+         * innere über die Rows. Gelesenes Volumen und geprüfte Bytes sind
+         * identisch, nur die Reihenfolge ändert sich. Der Abstand zwischen
+         * zwei aufeinanderfolgenden Zugriffen liegt bei mindestens
+         * stride_rows * DRAM_ROW (>= 32 KiB), also außerhalb jeder
+         * Prefetch-Reichweite. */
+        {
+            static const size_t LINES_PER_ROW = DRAM_ROW / CACHE_LINE;
+            static const size_t CL_WORDS      = CACHE_LINE / sizeof(uint64_t);
+            const  size_t       wpr           = DRAM_ROW / sizeof(uint64_t);
+            size_t chk = 0;
 
-            for (size_t i = 0; i < wpr && !g_stop; i++) {
-                uint64_t expA = (uint64_t)(r * wpr + i) ^ key;
-                if (rowA[i] != expA) {
-                    log_error(ctx->thread_id, "BankConfl",
-                              (uint64_t)((uint8_t*)rowA - ctx->buf) + i*8, expA, rowA[i]);
-                    err++;
+            for (size_t ln = 0; ln < LINES_PER_ROW && !g_stop; ln++) {
+                for (size_t r = 0; r + stride_rows < rows && !g_stop;
+                     r += stride_rows * 2) {
+                    /* Maskiert statt je Schritt: ein Schritt umfasst hier
+                     * nur noch 2 Cachelines statt 2 voller Rows, ungemaskert
+                     * würde clock_gettime() die Phase dominieren. */
+                    if ((chk++ & 0x3F) == 0 && ctx->use_deadline &&
+                        deadline_passed(&ctx->deadline)) {
+                        __atomic_fetch_add(&g_bytes_done, bytes_iter,
+                                           __ATOMIC_RELAXED);
+                        goto bankconflict_done;
+                    }
+                    uint64_t *rowA = p + r * wpr + ln * CL_WORDS;
+                    uint64_t *rowB = p + (r + stride_rows) * wpr + ln * CL_WORDS;
+
+                    for (size_t w = 0; w < CL_WORDS; w++) {
+                        size_t   i    = ln * CL_WORDS + w;
+                        uint64_t expA = bankconfl_word(key, r, i, phase);
+                        if (rowA[w] != expA) {
+                            log_error(ctx->thread_id, "BankConfl",
+                                      (uint64_t)((uint8_t*)(rowA + w) - ctx->buf),
+                                      expA, rowA[w]);
+                            err++;
+                        }
+                        uint64_t expB = ~expA;
+                        if (rowB[w] != expB) {
+                            log_error(ctx->thread_id, "BankConfl",
+                                      (uint64_t)((uint8_t*)(rowB + w) - ctx->buf),
+                                      expB, rowB[w]);
+                            err++;
+                        }
+                    }
+                    bytes_iter += 2ULL * CACHE_LINE;
                 }
             }
-            for (size_t i = 0; i < wpr && !g_stop; i++) {
-                uint64_t expB = (uint64_t)((r + stride_rows) * wpr + i) ^ key;
-                if (rowB[i] != expB) {
-                    log_error(ctx->thread_id, "BankConfl",
-                              (uint64_t)((uint8_t*)rowB - ctx->buf) + i*8, expB, rowB[i]);
-                    err++;
-                }
-            }
-            bytes_iter += 2ULL * wpr * sizeof(uint64_t);
         }
 
         iter++;
@@ -6048,6 +6516,17 @@ static const struct {
     { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround, NULL },
     { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm,     NULL },
     { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain,  NULL },
+    /* --- Neu, Position noch UNGEMESSEN.
+     * Bewusst ans Ende gehaengt statt einsortiert: die Reihenfolge steht
+     * seit v0.8.2 auf gemessener Haerte, und fuer diesen Test liegt noch
+     * keine Messung vor. Ein geschaetzter Platz mittendrin haette jeden
+     * nachfolgenden Index verschoben -- also genau das, was die
+     * Index-Verschiebungen der Vergangenheit teuer gemacht hat.
+     * Nach der ersten Messreihe gehoert er nach der Abdeckungs-Gewichtung
+     * weit nach vorn: er ist der einzige Test der Suite, der Row-Konflikte
+     * INNERHALB einer Bank erzeugt (tRP/tRAS/tRC), und teilt diesen
+     * Mechanismus mit keinem anderen. --- */
+    { "RowCycle",   "Same-bank row-conflict cycling (tRP/tRAS/tRC, measured banks)", test_rowcycle, NULL },
 };
 
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
@@ -6321,10 +6800,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         print_preset_line("1", "Quick & Dirty",     15, "0-14",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
-        print_preset_line("2", "Standard Test",     29, "0-28",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
-        print_preset_line("3", "Overnight Burn-In", 29, "0-28",     200,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
+        print_preset_line("2", "Standard Test",     30, "0-29",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
+        print_preset_line("3", "Overnight Burn-In", 30, "0-29",     200,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
         print_preset_line("4", "FCLK Tests",         6, "12,14-15,21,25,28", 300,               2, strcmp(active_preset, "FCLK Tests") == 0);
-        print_preset_line("5", "Non-FCLK Tests",    23, "all except FCLK",150,               3, strcmp(active_preset, "Non-FCLK Tests") == 0);
+        print_preset_line("5", "Non-FCLK Tests",    24, "all except FCLK",150,               3, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -6382,7 +6861,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 14);
             active_preset = "Quick & Dirty";
             continue;
-        case 2: /* Standard Test: alle 29 Tests, 3 Passes a 150 s = 3,6 h.
+        case 2: /* Standard Test: alle 30 Tests, 3 Passes a 150 s = 3,75 h.
                  * Vorher 2 x 300 s (4,8 h). Gleiche Testmenge, nur anders
                  * verteilt: die Abdeckung der Fenstertests haengt an der
                  * PASSZAHL (jeder Pass eine neue Fensterlage), die Dauer je
@@ -6404,7 +6883,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Standard Test";
             continue;
-        case 3: /* Overnight Burn-In: alle 29 Tests, 6 Passes a 200 s = 9,7 h.
+        case 3: /* Overnight Burn-In: alle 30 Tests, 6 Passes a 200 s = 10,0 h.
                  * Vorher 3 x 600 s (14,5 h) - dieselbe Ueberlegung wie bei
                  * case 2, hier noch deutlicher: Abdeckung 28,1 % -> 47,7 %
                  * bei 4,8 h weniger Laufzeit. */
@@ -6431,7 +6910,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * 150 s statt 2 x 300 s -- dieselbe Ueberlegung wie bei
                  * Standard/Overnight in v0.8.4: die Abdeckung der
                  * Fenstertests haengt an der Passzahl, nicht an test_secs.
-                 * 23 x 150 x 3 = 10350 s (2,9 h) statt vorher 23 x 300 x 2
+                 * 24 x 150 x 3 = 10800 s (3,0 h) statt vorher 23 x 300 x 2
                  * = 13800 s (3,8 h) -- kuerzer und mit einer dritten
                  * Fensterlage zusaetzlich. [4] FCLK Tests bleibt bewusst
                  * bei 2 x 300 s. */

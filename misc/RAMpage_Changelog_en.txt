@@ -3,6 +3,28 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.8  -  RowCycle: same-bank row conflicts
+--------------------------------------------------------------------------------
+  - New test RowCycle (index 29): the only test in the suite that creates
+    sustained row conflicts WITHIN a single bank, hitting tRP/tRAS/tRC.
+    FAWStorm drives the highest activate rate but stays bank-parallel --
+    same-bank timings were not stressed by anything before.
+  - RowCycle determines its address set via the row-conflict latency
+    channel instead of a guessed row stride. That stride does not hold:
+    without huge pages (Windows) physical adjacency ends at 4 KiB, Zen
+    4/5 hashes the bank bits, and DRAM_ROW is ONE subchannel's row size.
+  - BankConfl and RowCross now verify column-wise instead of row-wise.
+    Before, only 1 of 64 read cache lines followed an activate, the rest
+    were prefetch-covered row hits -- a transient tRCD error had 1/64 of
+    the opportunities. Read volume unchanged.
+  - BankConfl writes the bitwise inverse of rowA into rowB. The two
+    conflicting rows previously differed in exactly ONE bit, the most
+    favourable case there is for the sense amp.
+  - RowCross: gaps are now even (2/4/6/8) and the write direction
+    descends, otherwise the precharge probe pointed at a row that was
+    never written. Patterns also rotate over solid pairs with row inversion.
+
+--------------------------------------------------------------------------------
 v0.8.7  -  Run ETA now printed once per pass
 --------------------------------------------------------------------------------
   - The "Run remaining" line (v0.8.5) used to print after EVERY single
