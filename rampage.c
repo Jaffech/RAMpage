@@ -40,7 +40,7 @@
  * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
  * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.8"
+#define RAMPAGE_VERSION "0.8.9"
 
 /* -------------------------------------------------------------------------
  * Plattform-Abstraktionsschicht (Linux <-> Windows)
@@ -1674,7 +1674,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "", "" },
     { "CacheEvict",   "Write-back timing issue",
                        "tWTR_S +2 / tWTR_L +2",
-                       "", "" },
+                       "VDD(Q) +0.02V / VDDP +0.02V", "" },
     { "WriteStorm",   "IMC write-queue overflow under sustained write pressure",
                        "tWR +6",
                        "", "" },
@@ -6801,7 +6801,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         print_preset_line("1", "Quick & Dirty",     15, "0-14",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
         print_preset_line("2", "Standard Test",     30, "0-29",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
-        print_preset_line("3", "Overnight Burn-In", 30, "0-29",     200,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
+        print_preset_line("3", "Overnight Burn-In", 30, "0-29",     180,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
         print_preset_line("4", "FCLK Tests",         6, "12,14-15,21,25,28", 300,               2, strcmp(active_preset, "FCLK Tests") == 0);
         print_preset_line("5", "Non-FCLK Tests",    24, "all except FCLK",150,               3, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
@@ -6883,13 +6883,13 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Standard Test";
             continue;
-        case 3: /* Overnight Burn-In: alle 30 Tests, 6 Passes a 200 s = 10,0 h.
+        case 3: /* Overnight Burn-In: alle 30 Tests, 6 Passes a 180 s = 9,0 h.
                  * Vorher 3 x 600 s (14,5 h) - dieselbe Ueberlegung wie bei
                  * case 2, hier noch deutlicher: Abdeckung 28,1 % -> 47,7 %
-                 * bei 4,8 h weniger Laufzeit. */
+                 * bei 5,5 h weniger Laufzeit. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 6;
-            *test_secs = 200;
+            *test_secs = 180;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Overnight Burn-In";
             continue;

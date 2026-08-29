@@ -3,6 +3,17 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.9  -  Overnight 180 s, CacheEvict diagnosis, README preset runtimes
+--------------------------------------------------------------------------------
+  - Overnight Burn-In: 180 s per test instead of 200 s (6 passes, now
+    9.0 h instead of 10.0 h). Still above the ~122 s test_secs floor.
+  - Diagnosis table CacheEvict: voltages column now suggests
+    VDD(Q) +0.02V / VDDP +0.02V (field was empty before).
+  - The example menu and preset table in both READMEs still carried the
+    29-test numbers after the new RowCycle (v0.8.8): "29 / 29", "~217 min"
+    and Non-FCLK at 2.9h. Now 30 / 30, ~225 min and 3.0h.
+
+--------------------------------------------------------------------------------
 v0.8.8  -  RowCycle: same-bank row conflicts
 --------------------------------------------------------------------------------
   - New test RowCycle (index 29): the only test in the suite that creates

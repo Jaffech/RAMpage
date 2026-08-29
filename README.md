@@ -65,14 +65,14 @@ Actual Testsettings
   RAM Usage      : 90%
   Time/Test      : 150s
   Iterations     : 3
-  Tests selected : 29 / 29
-  Est. total     : ~217 min
+  Tests selected : 30 / 30
+  Est. total     : ~225 min
 
 [1] Quick & Dirty      Est. Time: 1.0h   Tests 0-14               Time/Test: 120s  Iterations: 2
 [2] Standard Test      Est. Time: 3.8h   Tests 0-29               Time/Test: 150s  Iterations: 3
-[3] Overnight Burn-In  Est. Time: 10.0h  Tests 0-29               Time/Test: 200s  Iterations: 6
+[3] Overnight Burn-In  Est. Time: 9.0h   Tests 0-29               Time/Test: 180s  Iterations: 6
 [4] FCLK Tests         Est. Time: 1.0h   Tests 12,14-15,21,25,28  Time/Test: 300s  Iterations: 2
-[5] Non-FCLK Tests     Est. Time: 2.9h   Tests all except FCLK    Time/Test: 150s  Iterations: 3
+[5] Non-FCLK Tests     Est. Time: 3.0h   Tests all except FCLK    Time/Test: 150s  Iterations: 3
 [6] List available tests
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
@@ -195,7 +195,7 @@ category yet for this test.
 
 | #  | Test        | Suspected Cause | Timings | Voltages | Misc |
 |----|-------------|--------------------------|---------|----------|------|
-| 0  | CacheEvict  | Write-back timing issue | tWTR_S +2 / tWTR_L +2 | - | - |
+| 0  | CacheEvict  | Write-back timing issue | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
 | 1  | MaskWr      | Partial-write path — byte masking / on-die-ECC read-modify-write | tWR +6, tWTR_S/tWTR_L +2 | - | - |
 | 2  | RdRdStr     | Bus collision on tightly consecutive reads (sub-channel/rank switch) | tRDRD_SC/SCL/SD/DD +1 | - | - |
 | 3  | DepChain    | Latency marginal | tCL +2 / tRCD +1 | VDD(Q) +0.02V | - |
