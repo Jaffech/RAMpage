@@ -259,4 +259,12 @@ category yet for this test.
 
 ---
 
+## License
+
+RAMpage is released under the Apache License 2.0. The full text is in
+[`LICENSE`](LICENSE); the copyright and attribution notice is in
+[`NOTICE`](NOTICE). The source tree bundles no third-party code.
+
+---
+
 Developed with the support of Claude (Anthropic).

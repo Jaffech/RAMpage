@@ -3,6 +3,14 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.10  -  Apache-2.0 license
+--------------------------------------------------------------------------------
+  - Project is now under the Apache License 2.0. New files LICENSE (full
+    text) and NOTICE (copyright, note on the third-party-free single-file
+    tree and the MinGW-w64 runtime of the static Windows build).
+  - License section added to both READMEs.
+
+--------------------------------------------------------------------------------
 v0.8.9  -  Overnight 180 s, CacheEvict diagnosis, README preset runtimes
 --------------------------------------------------------------------------------
   - Overnight Burn-In: 180 s per test instead of 200 s (6 passes, now

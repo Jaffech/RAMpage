@@ -1,0 +1,11 @@
+RAMpage
+Copyright 2026 Jaffech
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The source tree consists of a single translation unit (rampage.c) and bundles
+no third-party code. It links only against the platform C library, the POSIX
+threads library and libm; the Windows build additionally links advapi32 for a
+registry read and is statically linked against the MinGW-w64 runtime, which is
+distributed under its own permissive terms (mostly public domain and BSD-style,
+with the MinGW-w64 winpthreads component under the zlib/libpng licence).

@@ -264,4 +264,12 @@ Test bisher kein Vorschlag in dieser Kategorie.
 
 ---
 
+## Lizenz
+
+RAMpage steht unter der Apache License 2.0. Der vollständige Text liegt in
+[`LICENSE`](../LICENSE); der Copyright- und Attribution-Vermerk in
+[`NOTICE`](../NOTICE). Der Quellbaum enthält keinen Fremdcode.
+
+---
+
 Entwickelt mit Unterstützung von Claude (Anthropic).
