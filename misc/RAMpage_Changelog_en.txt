@@ -3,6 +3,39 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.14  -  Code comments in English, richer log header, CPU detection
+--------------------------------------------------------------------------------
+  - All code comments in rampage.c translated from German to English (506
+    blocks). Program output was English already, so the file is now
+    single-language and fully readable for non-German readers as well.
+  - The comment translation itself changes no code: with all comments
+    stripped, it is byte identical to v0.8.13.
+  - File header comment updated - it still named the pre-v0.5 test list and
+    ramstress.c as the build target.
+  - Log and CSV header now carry version, platform and the complete run
+    configuration: threads, buffer size, passes, seconds per test, test
+    selection and the DRAM setting from [7]. Logs from different machines
+    and versions could not be attributed before - the test order changed
+    with v0.8.2, RowCross and BankConfl changed their verification with
+    v0.8.8, and a detection rate per test only means something together
+    with its exposure.
+  - In the CSV the metadata sits in '#' comment rows above the unchanged
+    "Test;Errors;Speed (GB/s)" header row, so existing imports keep
+    working.
+  - Log and CSV are opened after the run configuration is resolved instead
+    of before - a run aborting for lack of RAM no longer leaves an empty
+    log behind.
+  - On Linux the thread count now comes from the affinity mask
+    (sched_getaffinity) instead of get_nprocs(): a run under
+    "taskset -c 0-3" starts 4 threads on 4 CPUs instead of 16, and the log
+    header documents what actually ran.
+  - CPU numbers are taken from the allowed set as well, not from the range
+    0..n-1. With a gapped mask ("taskset -c 8-11") every pin used to fail
+    with EINVAL, and since the return value is not checked the threads
+    silently kept the inherited mask - the topology-aware placement was
+    gone without a trace.
+
+--------------------------------------------------------------------------------
 v0.8.13  -  AVX-512 build removed, AVX2 everywhere
 --------------------------------------------------------------------------------
   - The AVX-512 build is gone again. Re-measured across all 30 tests it

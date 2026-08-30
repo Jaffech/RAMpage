@@ -3,6 +3,40 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.14  -  Code-Kommentare auf Englisch, Log-Kopf, CPU-Erkennung
+--------------------------------------------------------------------------------
+  - Saemtliche Code-Kommentare in rampage.c von Deutsch auf Englisch
+    umgestellt (506 Bloecke). Die Programmausgabe war ohnehin schon
+    englisch; damit ist die Datei einsprachig und auch fuer nicht
+    deutschsprachige Mitleser vollstaendig lesbar.
+  - Die Kommentarumstellung selbst aendert keinen Code: nach Entfernen
+    aller Kommentare ist sie byteidentisch zu v0.8.13.
+  - Datei-Kopfkommentar aktualisiert - er nannte noch die Testliste von vor
+    v0.5 und ramstress.c als Build-Ziel.
+  - Log- und CSV-Kopf tragen jetzt Version, Plattform und die komplette
+    Laufkonfiguration: Threads, Puffergroesse, Iterationen, Sekunden je
+    Test, Testauswahl und die DRAM-Angabe aus [7]. Logs verschiedener
+    Maschinen und Versionen liessen sich vorher nicht zuordnen - die
+    Testreihenfolge aenderte sich mit v0.8.2, RowCross und BankConfl ihre
+    Verifikation mit v0.8.8, und eine Trefferquote je Test hat nur
+    zusammen mit ihrer Exposition eine Aussage.
+  - In der CSV stehen die Metadaten als '#'-Kommentarzeilen ueber der
+    unveraenderten Kopfzeile "Test;Errors;Speed (GB/s)", damit bestehende
+    Importe weiter funktionieren.
+  - Log und CSV werden erst nach dem Aufloesen der Laufkonfiguration
+    geoeffnet statt davor - ein Lauf, der mangels RAM abbricht,
+    hinterlaesst damit kein leeres Log mehr.
+  - Die Threadzahl kommt unter Linux jetzt aus der Affinitaetsmaske
+    (sched_getaffinity) statt aus get_nprocs(): ein Lauf unter
+    "taskset -c 0-3" startet 4 Threads auf 4 CPUs statt 16, und der
+    Log-Kopf dokumentiert, was wirklich lief.
+  - CPU-Nummern kommen ebenfalls aus der erlaubten Menge statt aus dem
+    Bereich 0..n-1. Bei einer Maske mit Luecken ("taskset -c 8-11")
+    scheiterte bisher jedes Pinning mit EINVAL, und da der Rueckgabewert
+    nicht geprueft wird, behielten die Threads still die geerbte Maske -
+    die topologiebewusste Platzierung war spurlos weg.
+
+--------------------------------------------------------------------------------
 v0.8.13  -  AVX-512-Build entfernt, global AVX2
 --------------------------------------------------------------------------------
   - Der AVX-512-Build entfaellt wieder. Nachgemessen ueber alle 30 Tests

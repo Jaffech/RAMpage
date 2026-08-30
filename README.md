@@ -211,6 +211,13 @@ continued writing on unstable RAM. On an error:
 - A timestamped `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (created automatically; flushed immediately, survives a crash)
 - A matching `errorlog_DDMMYY_HHMM.csv` (`;`-separated, `,` decimal mark, CRLF) with the per-test summary (`Test;Errors;Speed`), written once at the end of the run regardless of pass/fail
 
+Both files start with a header carrying the RAMpage version, the platform,
+CPU/RAM/cache, the DRAM setting from `[7]` and the complete run configuration
+(threads, buffer, passes, seconds per test, test selection) — so a log stays
+attributable when logs from several machines and versions are compared. In the
+CSV that block sits in `#` comment rows above the `Test;Errors;Speed (GB/s)`
+header row.
+
 The timestamp allows correlation with external logging software (e.g. a
 temperature logger).
 

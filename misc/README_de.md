@@ -216,6 +216,13 @@ Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 - Eine zeitgestempelte `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (automatisch angelegt; sofort geflusht, überlebt Systemabsturz)
 - Eine dazu passende `errorlog_DDMMYY_HHMM.csv` (`;`-getrennt, `,` als Dezimaltrennzeichen, CRLF) mit der Pro-Test-Zusammenfassung (`Test;Errors;Speed`), einmal am Laufende geschrieben, unabhängig von PASS/FAIL
 
+Beide Dateien beginnen mit einem Kopf aus RAMpage-Version, Plattform,
+CPU/RAM/Cache, der DRAM-Angabe aus `[7]` und der kompletten Laufkonfiguration
+(Threads, Puffer, Iterationen, Sekunden je Test, Testauswahl) — damit bleibt
+ein Log zuordenbar, wenn Logs mehrerer Maschinen und Versionen verglichen
+werden. In der CSV steht dieser Block als `#`-Kommentarzeilen über der
+Kopfzeile `Test;Errors;Speed (GB/s)`.
+
 Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 
 Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test

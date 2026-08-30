@@ -1,10 +1,13 @@
 /*
  * RAMpage - Aggressive userspace RAM stability tester for Linux & Windows
  *
- * Tests: Walking Bits, Random, Checkerboard, Address XOR, Inversion,
- *        Modulo-X, Row Hammer, Bit-Fade, Stride, RowCross, SeqStorm, TwoLane
+ * 30 tests (index 0-29, see TESTS[]) covering DRAM timings, refresh and
+ * retention, DQ signal integrity, load transients and the Infinity Fabric.
+ * No CLI mode - main() always enters run_interactive_menu().
  *
- * Build: gcc -O2 -march=native -o rampage ramstress.c -lpthread -lm
+ * Build: make (Linux dev build) / make dist (both distributable binaries)
+ *        gcc -O2 -march=native -Wall -Wextra -std=c11 -o rampage rampage.c \
+ *            -lpthread -lm
  */
 
 #define _GNU_SOURCE
@@ -32,83 +35,89 @@
 #endif
 
 /* -------------------------------------------------------------------------
- * Programmversion
+ * Program version
  *
- * Wird in der Kopfzeile des interaktiven Menues und im Start-Banner
- * angezeigt (der separate Help-Text/[8] Help ist mit v0.6.2 entfallen,
- * siehe Kommentar bei print_help()-Entfernung). Versionsnummern werden vom
- * User manuell vergeben (siehe Changelog) -- diese eine Stelle beim
- * Versionsbump anpassen, der Rest des Programms zieht sie ueberall von hier.
+ * Shown in the header of the interactive menu and in the start banner (the
+ * separate help text / [8] Help was dropped in v0.6.2, see the comment on
+ * the print_help() removal). Version numbers are assigned manually by the
+ * user (see changelog) -- adjust this single spot on a version bump, the
+ * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.13"
+#define RAMPAGE_VERSION "0.8.14"
+
+/* Platform tag for the log/CSV header: a pooled error statistics set has to
+ * be able to tell a native Windows run from a Linux one (and from a Wine
+ * run, which reports as windows here). */
+#ifdef _WIN32
+#define RAMPAGE_PLATFORM "windows"
+#else
+#define RAMPAGE_PLATFORM "linux"
+#endif
 
 /* -------------------------------------------------------------------------
- * Plattform-Abstraktionsschicht (Linux <-> Windows)
+ * Platform abstraction layer (Linux <-> Windows)
  *
- * RAMpage war ursprünglich reines Linux (mmap, get_nprocs, sched_setaffinity,
- * cpu_set_t). Für Windows-Support (MinGW-w64, winpthreads liefert die
- * pthread-API selbst) werden hier nur die vier tatsächlich OS-spezifischen
- * Operationen gekapselt: großer anonymer Speicherblock, logische CPU-Anzahl,
- * Thread-CPU-Affinität, und (nur Windows) ANSI-Escape-Codes im Terminal
- * aktivieren. Der Rest des Programms (Tests, CLI, Logging) bleibt unverändert
- * und plattformneutral.
+ * RAMpage was originally Linux-only (mmap, get_nprocs, sched_setaffinity,
+ * cpu_set_t). For Windows support (MinGW-w64, winpthreads provides the
+ * pthread API itself) only the four genuinely OS-specific operations are
+ * wrapped here: large anonymous memory block, logical CPU count, thread CPU
+ * affinity, and (Windows only) enabling ANSI escape codes in the terminal.
+ * The rest of the program (tests, CLI, logging) stays unchanged and
+ * platform-neutral.
  * ---------------------------------------------------------------------- */
 
-/* v5.14: CPU-Topologie (welche logischen Prozessoren teilen sich einen
- * physischen Kern). Wird gebraucht, um Producer/Consumer in ProdCons
- * garantiert auf VERSCHIEDENE physische Kerne zu legen -- siehe die
- * ausfuehrliche Begruendung bei ram_build_cpu_order().
- * Die Nummerierung der logischen Prozessoren darf NICHT geraten werden: das
- * BIOS ist frei, sie in beliebiger Reihenfolge zu vergeben (NUMA zuerst,
- * Core zuerst, SMT zuerst), und die beiden Betriebssysteme tun das in der
- * Praxis unterschiedlich. Daher wird sie zur Laufzeit abgefragt. */
+/* v5.14: CPU topology (which logical processors share a physical core).
+ * Needed to place producer/consumer in ProdCons on guaranteed DIFFERENT
+ * physical cores -- see the detailed rationale at ram_build_cpu_order().
+ * The numbering of logical processors must NOT be guessed: the BIOS is free
+ * to assign it in any order (NUMA first, core first, SMT first), and the two
+ * operating systems do it differently in practice. It is therefore queried
+ * at runtime. */
 #define RAM_MAX_CPUS 256
 #define RAM_MAX_SMT    8
 
 typedef struct {
-    int lp[RAM_MAX_CPUS][RAM_MAX_SMT]; /* logische Prozessoren je Kern       */
-    int n[RAM_MAX_CPUS];               /* Anzahl davon je Kern               */
-    int ncores;                        /* Anzahl erkannter physischer Kerne  */
+    int lp[RAM_MAX_CPUS][RAM_MAX_SMT]; /* logical processors per core        */
+    int n[RAM_MAX_CPUS];               /* count of those per core            */
+    int ncores;                        /* number of physical cores found     */
 } RamCoreMap;
 
-/* v0.8.1: L3-Domaenen (= CCX/CCD auf AMD). Wird von CCDCross gebraucht, um
- * Producer und Consumer garantiert auf VERSCHIEDENE CCDs zu legen, damit
- * jeder Coherency-Transfer ueber IOD und Fabric laufen MUSS.
+/* v0.8.1: L3 domains (= CCX/CCD on AMD). Needed by CCDCross to place
+ * producer and consumer on guaranteed DIFFERENT CCDs, so that every
+ * coherency transfer MUST travel across IOD and fabric.
  *
- * Abgrenzung zu RamCoreMap: die Kern-Topologie sagt nur, welche logischen
- * Prozessoren sich einen physischen Kern teilen (SMT). Sie sagt nichts
- * darueber, welche Kerne sich einen L3 teilen -- genau das ist auf AMD aber
- * die CCD-Grenze. Auf einem 9800X3D (1 CCD) gibt es eine einzige Domaene,
- * auf einem 9950X3D2 oder 7900X zwei. CCDCross ist auf Ein-Domaenen-CPUs
- * strukturell nicht durchfuehrbar und meldet sich dort als SKIP ab.
+ * Distinction from RamCoreMap: the core topology only says which logical
+ * processors share a physical core (SMT). It says nothing about which cores
+ * share an L3 -- and on AMD that is exactly the CCD boundary. A 9800X3D
+ * (1 CCD) has a single domain, a 9950X3D2 or 7900X has two. CCDCross is
+ * structurally impossible on single-domain CPUs and reports SKIP there.
  *
- * Die Zuordnung wird wie bei RamCoreMap zur Laufzeit beim OS erfragt und
- * NICHT aus den CPU-Nummern geraten -- dieselbe Begruendung wie bei
- * ram_build_cpu_order(): das BIOS ist frei, in beliebiger Reihenfolge zu
- * nummerieren. */
+ * As with RamCoreMap the mapping is queried from the OS at runtime and NOT
+ * guessed from the CPU numbers -- same rationale as at
+ * ram_build_cpu_order(): the BIOS is free to number in any order. */
 #define RAM_MAX_L3 16
 
 typedef struct {
-    int lp[RAM_MAX_L3][RAM_MAX_CPUS];  /* logische Prozessoren je L3-Domaene */
-    int n[RAM_MAX_L3];                 /* Anzahl davon je Domaene            */
-    int ndomains;                      /* Anzahl erkannter L3-Domaenen       */
+    int lp[RAM_MAX_L3][RAM_MAX_CPUS];  /* logical processors per L3 domain   */
+    int n[RAM_MAX_L3];                 /* count of those per domain          */
+    int ndomains;                      /* number of L3 domains found         */
 } RamL3Map;
 
 #ifdef _WIN32
 
 static void *ram_alloc_buffer(size_t size)
 {
-    /* MEM_COMMIT|MEM_RESERVE reserviert und committet direkt; große Buffer
-     * (mehrere GiB) sind das Äquivalent zu mmap(MAP_ANONYMOUS). Large Pages
-     * würden SeLockMemoryPrivilege erfordern (i.d.R. nicht ohne Admin-Setup
-     * vorhanden) — daher hier bewusst normale Pages, funktioniert ohne
-     * Sonderrechte. Konsequenz (D-07, siehe Kommentar bei DRAM_ROW): ohne
-     * Huge Pages ist virtuelle Adjazenz nicht gleich physische Adjazenz —
-     * betrifft die Row-/Bank-Annahme von Hammer/HammerStorm/BankConfl/
+    /* MEM_COMMIT|MEM_RESERVE reserves and commits directly; large buffers
+     * (several GiB) are the equivalent of mmap(MAP_ANONYMOUS). Large pages
+     * would require SeLockMemoryPrivilege (usually absent without admin
+     * setup) -- hence deliberately normal pages here, which work without
+     * special rights. Consequence (D-07, see the comment at DRAM_ROW):
+     * without huge pages virtual adjacency is not physical adjacency --
+     * affects the row/bank assumption of Hammer/HammerStorm/BankConfl/
      * RowCross. */
     void *p = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE,
                             PAGE_READWRITE);
-    return p; /* NULL bei Fehler, analog zu mmap MAP_FAILED-Handling im Aufrufer */
+    return p; /* NULL on failure, analogous to the mmap MAP_FAILED handling in the caller */
 }
 
 static void ram_free_buffer(void *p, size_t size)
@@ -133,9 +142,9 @@ static size_t ram_get_total_bytes(void)
     return (size_t)ms.ullTotalPhys;
 }
 
-/* CPU-Modellname steht nicht direkt per API bereit -> Registry-Wert, den
- * Windows selbst beim Boot aus CPUID befüllt (kein eigenes CPUID-Parsing
- * nötig, identischer String wie im Task-Manager). */
+/* The CPU model name is not directly available via API -> registry value
+ * that Windows itself fills from CPUID at boot (no own CPUID parsing
+ * needed, identical string to the one in Task Manager). */
 static void ram_get_cpu_model(char *out, size_t outlen)
 {
     HKEY hkey;
@@ -164,13 +173,26 @@ static int ram_get_ncpus(void)
     return n > 0 ? n : 1;
 }
 
-/* v5.6: L3-Cache-Groesse fuer den System-Info-Header im Error-Log. Kein
- * direkter CPUID-Aufruf noetig - GetLogicalProcessorInformation() (seit
- * Windows XP SP3/Vista verfuegbar, keine zusaetzliche Lib noetig) liefert
- * ein Array von SYSTEM_LOGICAL_PROCESSOR_INFORMATION-Eintraegen, darunter
- * je einen CACHE_DESCRIPTOR pro Cache-Level/Core-Gruppe. Erster Aufruf mit
- * NULL-Buffer liefert die benoetigte Groesse (Windows-uebliches Zwei-Schritt-
- * Muster), da die Anzahl der Eintraege von der CPU-Topologie abhaengt. */
+/* v0.8.14: index -> logical CPU number. On Windows the two are identical;
+ * the function exists so that the common code can address CPUs by index
+ * without knowing whether the platform has gaps in its numbering (on Linux
+ * it does as soon as taskset or a cgroup restricts the process, see the
+ * counterpart there). */
+static int ram_cpu_id_at(int index)
+{
+    int n = ram_get_ncpus();
+    if (n <= 0) n = 1;
+    if (index < 0) index = 0;
+    return index % n;
+}
+
+/* v5.6: L3 cache size for the system info header in the error log. No
+ * direct CPUID call needed - GetLogicalProcessorInformation() (available
+ * since Windows XP SP3/Vista, no extra lib needed) returns an array of
+ * SYSTEM_LOGICAL_PROCESSOR_INFORMATION entries, among them one
+ * CACHE_DESCRIPTOR per cache level/core group. The first call with a NULL
+ * buffer returns the required size (the usual Windows two-step pattern),
+ * since the number of entries depends on the CPU topology. */
 static size_t ram_get_l3_cache_bytes(void)
 {
     DWORD len = 0;
@@ -196,16 +218,16 @@ static size_t ram_get_l3_cache_bytes(void)
     return result;
 }
 
-/* v5.14: fragt ueber GetLogicalProcessorInformationEx(RelationProcessorCore)
- * ab, welche logischen Prozessoren zu welchem physischen Kern gehoeren. Die
- * API liefert pro aktivem Kern eine PROCESSOR_RELATIONSHIP; deren GroupMask
- * traegt die Bitmaske der logischen Prozessoren dieses Kerns (GroupCount ist
- * bei RelationProcessorCore laut Doku immer 1).
- * Nur Gruppe 0 wird beruecksichtigt: SetThreadAffinityMask() wirkt ohnehin
- * nur innerhalb der Prozessorgruppe des Threads, und >64 logische CPUs
- * (= mehrere Gruppen) sind fuer die Zielhardware nicht relevant. Wird dort
- * nichts gefunden, faellt ram_build_cpu_order() auf die Identitaets-
- * Reihenfolge zurueck. */
+/* v5.14: queries via GetLogicalProcessorInformationEx(RelationProcessorCore)
+ * which logical processors belong to which physical core. The API returns
+ * one PROCESSOR_RELATIONSHIP per active core; its GroupMask carries the bit
+ * mask of that core's logical processors (GroupCount is always 1 for
+ * RelationProcessorCore per the docs).
+ * Only group 0 is considered: SetThreadAffinityMask() only takes effect
+ * within the thread's processor group anyway, and >64 logical CPUs
+ * (= several groups) are not relevant for the target hardware. If nothing
+ * is found there, ram_build_cpu_order() falls back to the identity
+ * order. */
 static int ram_detect_cores(RamCoreMap *m)
 {
     DWORD len = 0;
@@ -227,7 +249,7 @@ static int ram_detect_cores(RamCoreMap *m)
     while (off < len && m->ncores < RAM_MAX_CPUS) {
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e =
             (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
-        if (e->Size == 0) break; /* Schutz gegen Endlosschleife */
+        if (e->Size == 0) break; /* guard against an endless loop */
 
         if (e->Relationship == RelationProcessorCore
             && e->Processor.GroupCount >= 1
@@ -251,22 +273,23 @@ static int ram_detect_cores(RamCoreMap *m)
     return m->ncores > 0;
 }
 
-/* v0.8.1: Windows-Gegenstueck zur L3-Domaenenerkennung. Dieselbe API wie bei
- * ram_detect_cores(), nur mit RelationCache statt RelationProcessorCore.
+/* v0.8.1: Windows counterpart to the L3 domain detection. Same API as in
+ * ram_detect_cores(), only with RelationCache instead of
+ * RelationProcessorCore.
  *
- * Gefiltert wird auf Level 3; der Typ wird bewusst NICHT zusaetzlich auf
- * CacheUnified eingeschraenkt: es gibt Plattformen, die den L3 als
- * CacheData melden, und ein Level-3-Cache ist auf der Zielhardware ohnehin
- * nie ein getrennter Instruktions-/Datencache.
+ * The filter is on level 3; the type is deliberately NOT additionally
+ * restricted to CacheUnified: there are platforms that report the L3 as
+ * CacheData, and a level-3 cache on the target hardware is never a separate
+ * instruction/data cache anyway.
  *
- * Zugriff ueber e->Cache.GroupMask (das erste Member der Union) statt ueber
- * das neuere GroupCount/GroupMasks[]-Layout -- nur so uebersetzt es gegen
- * aeltere mingw-w64-Header, und da wir wie ram_detect_cores() ausschliesslich
- * Gruppe 0 auswerten, ist das gleichwertig.
+ * Access via e->Cache.GroupMask (the first member of the union) instead of
+ * the newer GroupCount/GroupMasks[] layout -- only that compiles against
+ * older mingw-w64 headers, and since we evaluate only group 0 just like
+ * ram_detect_cores(), it is equivalent.
  *
- * Wie ram_detect_cores(): schlaegt die Abfrage fehl, wird 0 gemeldet und der
- * Aufrufer behandelt die Topologie als unbekannt (CCDCross ueberspringt
- * sich dann, statt auf geratenen Nummern zu arbeiten). */
+ * Like ram_detect_cores(): if the query fails, 0 is reported and the caller
+ * treats the topology as unknown (CCDCross then skips itself instead of
+ * working on guessed numbers). */
 static int ram_detect_l3_domains(RamL3Map *m)
 {
     DWORD len = 0;
@@ -288,7 +311,7 @@ static int ram_detect_l3_domains(RamL3Map *m)
     while (off < len && m->ndomains < RAM_MAX_L3) {
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e =
             (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(buf + off);
-        if (e->Size == 0) break; /* Schutz gegen Endlosschleife */
+        if (e->Size == 0) break; /* guard against an endless loop */
 
         if (e->Relationship == RelationCache
             && e->Cache.Level == 3
@@ -318,10 +341,10 @@ static void ram_set_thread_affinity(int cpu_id)
     SetThreadAffinityMask(GetCurrentThread(), mask);
 }
 
-/* v5.14: setzt die Affinitaetsmaske des aufrufenden Threads auf ALLE fuer den
- * Prozess erlaubten CPUs zurueck. Noetig fuer Subthreads, die aus einem
- * bereits gepinnten Framework-Thread heraus erzeugt werden -- siehe die
- * ausfuehrliche Begruendung bei hammerstorm_aggressor(). */
+/* v5.14: resets the affinity mask of the calling thread to ALL CPUs allowed
+ * for the process. Needed for subthreads created from an already pinned
+ * framework thread -- see the detailed rationale at
+ * hammerstorm_aggressor(). */
 static void ram_clear_thread_affinity(void)
 {
     DWORD_PTR procmask = 0, sysmask = 0;
@@ -340,11 +363,11 @@ static void ram_aligned_free(void *p)
     _aligned_free(p);
 }
 
-/* Windows-Konsolen unterstützen ANSI-Escape-Codes erst nach explizitem Opt-in
- * (Windows 10+). Ohne das erscheinen die Farbcodes als Rohtext.
- * Zusätzlich: die Ausgabe-Codepage steht standardmäßig NICHT auf UTF-8
- * (meist 850/1252) -> die UTF-8-kodierten Box-Zeichen (╔═╗ etc.) im
- * Programm werden dann als Mojibake fehlinterpretiert. CP_UTF8 behebt das. */
+/* Windows consoles only support ANSI escape codes after an explicit opt-in
+ * (Windows 10+). Without it the color codes show up as raw text.
+ * On top of that: the output code page is NOT UTF-8 by default (usually
+ * 850/1252) -> the UTF-8 encoded box drawing characters (box borders etc.)
+ * in the program are then misinterpreted as mojibake. CP_UTF8 fixes it. */
 static void ram_enable_ansi_console(void)
 {
     SetConsoleOutputCP(CP_UTF8);
@@ -358,14 +381,14 @@ static void ram_enable_ansi_console(void)
 
 static void ram_localtime(const time_t *t, struct tm *out)
 {
-    localtime_s(out, t); /* Windows-CRT-Reihenfolge: Ziel zuerst, dann Zeit */
+    localtime_s(out, t); /* Windows CRT argument order: destination first, then time */
 }
 
-/* v5.8: legt ein Verzeichnis relativ zum aktuellen Arbeitsverzeichnis an
- * (Errorlogs-Ordner, siehe main()). "Bereits vorhanden" (ERROR_ALREADY_
- * EXISTS) ist ausdruecklich KEIN Fehlerfall -- jeder Programmstart nach
- * dem allerersten trifft genau darauf, das Verzeichnis soll ja ueber
- * mehrere Laeufe hinweg bestehen bleiben. */
+/* v5.8: creates a directory relative to the current working directory
+ * (Errorlogs folder, see main()). "Already exists" (ERROR_ALREADY_EXISTS)
+ * is explicitly NOT an error case -- every program start after the very
+ * first one hits exactly that, the directory is meant to persist across
+ * several runs. */
 static int ram_ensure_dir(const char *path)
 {
     if (CreateDirectoryA(path, NULL)) return 1;
@@ -390,16 +413,16 @@ static void ram_free_buffer(void *p, size_t size)
 
 static size_t ram_get_free_bytes(void)
 {
-    /* sysinfo().freeram zaehlt NUR strikt unbenutzte Seiten (entspricht
-     * /proc/meminfo "MemFree") -- reklaimbarer Seiten-Cache/Buffer zaehlt
-     * NICHT mit. Auf einem System mit viel Disk-Cache (normal und von
-     * Linux gewollt) unterschaetzt das den tatsaechlich nutzbaren RAM
-     * massiv (z.B. 6.5 GB statt ~20 GB laut User-Report, `free -h`
-     * zeigte "available" korrekt). Fix: /proc/meminfo "MemAvailable"
-     * lesen (Kernel-Schaetzung inkl. reklaimbarem Cache, seit Linux
-     * 3.14 vorhanden, exakt was `free -h`/fastfetch anzeigen). Fallback
-     * auf sysinfo().freeram falls /proc/meminfo aus irgendeinem Grund
-     * nicht lesbar ist oder das Feld fehlt (sehr alter Kernel). */
+    /* sysinfo().freeram counts ONLY strictly unused pages (corresponds to
+     * /proc/meminfo "MemFree") -- reclaimable page cache/buffers do NOT
+     * count. On a system with a lot of disk cache (normal and intended by
+     * Linux) this massively underestimates the actually usable RAM (e.g.
+     * 6.5 GB instead of ~20 GB per user report, while `free -h` showed
+     * "available" correctly). Fix: read /proc/meminfo "MemAvailable"
+     * (kernel estimate including reclaimable cache, present since Linux
+     * 3.14, exactly what `free -h`/fastfetch display). Falls back to
+     * sysinfo().freeram if /proc/meminfo is unreadable for any reason or
+     * the field is missing (very old kernel). */
     FILE *f = fopen("/proc/meminfo", "r");
     if (f) {
         char line[256];
@@ -425,8 +448,8 @@ static size_t ram_get_total_bytes(void)
     return (size_t)si.totalram * (size_t)si.mem_unit;
 }
 
-/* Kein syscall für den CPU-Modellnamen -> /proc/cpuinfo, erste Zeile mit
- * "model name" (identisch für alle Kerne, ein Treffer reicht). */
+/* No syscall for the CPU model name -> /proc/cpuinfo, first line with
+ * "model name" (identical for all cores, one hit is enough). */
 static void ram_get_cpu_model(char *out, size_t outlen)
 {
     if (out == NULL || outlen == 0) return;
@@ -450,19 +473,62 @@ static void ram_get_cpu_model(char *out, size_t outlen)
     fclose(f);
 }
 
+/* v0.8.14: the number of CPUs this process may actually run on, not the
+ * number the machine has. get_nprocs() counts every online CPU and does not
+ * see an affinity restriction -- under "taskset -c 0-3" RAMpage started 16
+ * threads on 4 CPUs, and the log header then documented 16 threads for a run
+ * that had four. Everything derived from this value (thread count, chunk
+ * size, the header) follows the restriction now.
+ * The mask is queried from the process (getpid()), not from the calling
+ * thread: workers get pinned to a single CPU in thread_worker(), and asking
+ * from there would return 1. */
 static int ram_get_ncpus(void)
 {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(getpid(), sizeof(cpu_set_t), &cs) == 0) {
+        int n = CPU_COUNT(&cs);
+        if (n > 0) return n;
+    }
     int n = get_nprocs();
     return n > 0 ? n : 1;
 }
 
-/* v5.6: L3-Cache-Groesse fuer den System-Info-Header im Error-Log. Kein
- * Syscall dafuer verfuegbar -> sysfs: /sys/devices/system/cpu/cpu0/cache/
- * enthaelt einen indexN-Ordner pro Cache-Level dieser CPU (Reihenfolge nicht
- * garantiert, z.B. index0=L1d, index1=L1i, index2=L2, index3=L3 ist nur die
- * uebliche, keine feste Zuordnung) - daher ueber alle Indizes iterieren und
- * den mit level=3 suchen statt einen festen Index anzunehmen. Das size-File
- * dort hat ein Format wie "32768K" oder "1M" (Einheit als letztes Zeichen). */
+/* v0.8.14: index -> logical CPU number, counting only the allowed CPUs.
+ * Deliberately NOT "index % ncpus": the allowed set is not the range
+ * 0..n-1 as soon as the numbering has gaps ("taskset -c 8-11" allows 8..11).
+ * A raw modulo would then hand out CPUs 0..3, every pthread_setaffinity_np()
+ * on them fails with EINVAL, and since ram_set_thread_affinity() does not
+ * evaluate the return value the threads would silently keep the inherited
+ * mask -- the topology-aware placement would be gone without a trace. */
+static int ram_cpu_id_at(int index)
+{
+    cpu_set_t cs;
+    int n = ram_get_ncpus();
+    if (n <= 0) n = 1;
+    if (index < 0) index = 0;
+    index %= n;
+
+    CPU_ZERO(&cs);
+    if (sched_getaffinity(getpid(), sizeof(cpu_set_t), &cs) == 0
+        && CPU_COUNT(&cs) > 0) {
+        int seen = 0;
+        for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+            if (!CPU_ISSET(cpu, &cs)) continue;
+            if (seen == index) return cpu;
+            seen++;
+        }
+    }
+    return index;   /* mask unreadable -> identity, as before v0.8.14 */
+}
+
+/* v5.6: L3 cache size for the system info header in the error log. No
+ * syscall available for it -> sysfs: /sys/devices/system/cpu/cpu0/cache/
+ * holds one indexN folder per cache level of this CPU (order not
+ * guaranteed, e.g. index0=L1d, index1=L1i, index2=L2, index3=L3 is only the
+ * usual layout, not a fixed mapping) - hence iterate over all indices and
+ * look for the one with level=3 instead of assuming a fixed index. The size
+ * file there has a format like "32768K" or "1M" (unit as last character). */
 static size_t ram_get_l3_cache_bytes(void)
 {
     for (int idx = 0; idx < 10; idx++) {
@@ -497,14 +563,14 @@ static size_t ram_get_l3_cache_bytes(void)
     return 0;
 }
 
-/* v5.14: Linux-Gegenstueck zur Windows-Topologieerkennung. Quelle ist sysfs:
- * /sys/devices/system/cpu/cpuN/topology/core_id zusammen mit
- * physical_package_id identifiziert den physischen Kern eindeutig (core_id
- * allein reicht nicht, sie ist nur innerhalb eines Packages eindeutig und
- * wiederholt sich auf Mehr-Sockel-Systemen). Logische Prozessoren mit
- * demselben (package, core) sind SMT-Geschwister.
- * Schlaegt das Lesen fehl (z.B. Container ohne vollstaendiges sysfs), faellt
- * ram_build_cpu_order() auf die Identitaets-Reihenfolge zurueck. */
+/* v5.14: Linux counterpart to the Windows topology detection. The source is
+ * sysfs: /sys/devices/system/cpu/cpuN/topology/core_id together with
+ * physical_package_id identifies the physical core uniquely (core_id alone
+ * is not enough, it is only unique within a package and repeats on
+ * multi-socket systems). Logical processors with the same (package, core)
+ * are SMT siblings.
+ * If reading fails (e.g. a container without complete sysfs),
+ * ram_build_cpu_order() falls back to the identity order. */
 static int ram_read_topology_id(int cpu, const char *what)
 {
     char path[128];
@@ -527,10 +593,13 @@ static int ram_detect_cores(RamCoreMap *m)
     if (ncpus <= 0) return 0;
     if (ncpus > RAM_MAX_CPUS) ncpus = RAM_MAX_CPUS;
 
-    for (int cpu = 0; cpu < ncpus; cpu++) {
+    for (int i = 0; i < ncpus; i++) {
+        /* v0.8.14: over the ALLOWED CPUs, not over 0..ncpus-1 -- under an
+         * affinity restriction those are different sets. */
+        int cpu  = ram_cpu_id_at(i);
         int core = ram_read_topology_id(cpu, "core_id");
         int pkg  = ram_read_topology_id(cpu, "physical_package_id");
-        if (core < 0) return 0;   /* sysfs nicht lesbar -> Fallback */
+        if (core < 0) return 0;   /* sysfs unreadable -> fallback */
         if (pkg  < 0) pkg = 0;
 
         int found = -1;
@@ -550,22 +619,22 @@ static int ram_detect_cores(RamCoreMap *m)
     return m->ncores > 0;
 }
 
-/* v0.8.1: Linux-Gegenstueck zur L3-Domaenenerkennung (siehe RamL3Map).
+/* v0.8.1: Linux counterpart to the L3 domain detection (see RamL3Map).
  *
- * Quelle ist /sys/devices/system/cpu/cpuN/cache/indexM/, wobei M nicht fest
- * ist -- die Index-Nummer des L3 unterscheidet sich zwischen CPUs (mit/ohne
- * L1i-Eintrag, mit/ohne L2-Sharing). Es wird daher ueber die index*-Ordner
- * iteriert und der mit level==3 genommen.
+ * The source is /sys/devices/system/cpu/cpuN/cache/indexM/, where M is not
+ * fixed -- the index number of the L3 differs between CPUs (with/without an
+ * L1i entry, with/without L2 sharing). We therefore iterate over the index*
+ * folders and take the one with level==3.
  *
- * Als Domaenen-Schluessel dient die KLEINSTE CPU-Nummer aus shared_cpu_list.
- * Bewusst nicht die Datei 'id' im selben Ordner: die gibt es erst ab Kernel
- * 4.20 und sie fehlt in manchen Containern, waehrend shared_cpu_list seit
- * jeher vorhanden ist. Das Format ist eine Bereichsliste ("0-7" oder
- * "0-7,16-23"); die fuehrende Zahl ist immer das Minimum und identifiziert
- * die Domaene damit eindeutig, ohne die ganze Liste parsen zu muessen.
+ * The domain key is the SMALLEST CPU number from shared_cpu_list.
+ * Deliberately not the file 'id' in the same folder: that only exists from
+ * kernel 4.20 on and is missing in some containers, while shared_cpu_list
+ * has always been there. The format is a range list ("0-7" or "0-7,16-23");
+ * the leading number is always the minimum and thus identifies the domain
+ * uniquely without having to parse the whole list.
  *
- * Nicht lesbar (Container ohne vollstaendiges sysfs) -> 0, der Aufrufer
- * behandelt die Topologie dann als unbekannt. */
+ * Unreadable (container without complete sysfs) -> 0, the caller then
+ * treats the topology as unknown. */
 static int ram_read_l3_key(int cpu)
 {
     for (int idx = 0; idx < 10; idx++) {
@@ -601,9 +670,10 @@ static int ram_detect_l3_domains(RamL3Map *m)
     if (ncpus <= 0) return 0;
     if (ncpus > RAM_MAX_CPUS) ncpus = RAM_MAX_CPUS;
 
-    for (int cpu = 0; cpu < ncpus; cpu++) {
-        int k = ram_read_l3_key(cpu);
-        if (k < 0) return 0;   /* sysfs nicht lesbar -> Topologie unbekannt */
+    for (int i = 0; i < ncpus; i++) {
+        int cpu = ram_cpu_id_at(i);   /* see ram_detect_cores() */
+        int k   = ram_read_l3_key(cpu);
+        if (k < 0) return 0;   /* sysfs unreadable -> topology unknown */
 
         int found = -1;
         for (int d = 0; d < m->ndomains; d++) {
@@ -629,20 +699,20 @@ static void ram_set_thread_affinity(int cpu_id)
     pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
 }
 
-/* v5.14: setzt die Affinitaetsmaske des aufrufenden Threads auf ALLE erlaubten
- * CPUs zurueck. Noetig fuer Subthreads, die aus einem bereits gepinnten
- * Framework-Thread heraus erzeugt werden -- unter Linux erbt ein per
- * pthread_create() erzeugter Thread die Maske des erzeugenden Threads, ein
- * solcher Subthread landet also sonst zwangsweise auf genau der einen CPU
- * seines Parents (siehe Begruendung bei hammerstorm_aggressor()).
- * Die Maske wird per sched_getaffinity(getpid()) vom Haupt-Thread geholt
- * statt als Bits 0..ncpus-1 selbst zusammengebaut: der Haupt-Thread wird nie
- * gepinnt (nur die Worker in thread_worker()), traegt also noch die
- * urspruengliche Maske. Ein selbst gebauter 0..n-1-Bereich waere dagegen
- * falsch, sobald die CPU-Nummerierung Luecken hat (offline CPUs, cgroup-
- * oder taskset-Einschraenkung) -- er koennte eine nicht erlaubte CPU
- * enthalten, womit der Aufruf mit EINVAL komplett fehlschlaegt und die
- * geerbte Ein-CPU-Maske unbemerkt stehen bliebe. */
+/* v5.14: resets the affinity mask of the calling thread to ALL allowed
+ * CPUs. Needed for subthreads created from an already pinned framework
+ * thread -- on Linux a thread created via pthread_create() inherits the
+ * mask of the creating thread, so such a subthread would otherwise
+ * inevitably end up on exactly the one CPU of its parent (see the rationale
+ * at hammerstorm_aggressor()).
+ * The mask is fetched from the main thread via sched_getaffinity(getpid())
+ * instead of being assembled as bits 0..ncpus-1: the main thread is never
+ * pinned (only the workers in thread_worker()), so it still carries the
+ * original mask. A self-built 0..n-1 range would be wrong as soon as the
+ * CPU numbering has gaps (offline CPUs, cgroup or taskset restriction) --
+ * it could contain a disallowed CPU, which makes the call fail entirely
+ * with EINVAL and would leave the inherited single-CPU mask silently in
+ * place. */
 static void ram_clear_thread_affinity(void)
 {
     cpu_set_t cs;
@@ -652,7 +722,7 @@ static void ram_clear_thread_affinity(void)
         pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
         return;
     }
-    /* Fallback, falls sched_getaffinity() fehlschlaegt: Bits 0..ncpus-1 */
+    /* fallback if sched_getaffinity() fails: bits 0..ncpus-1 */
     int n = ram_get_ncpus();
     if (n <= 0) n = 1;
     if (n > CPU_SETSIZE) n = CPU_SETSIZE;
@@ -674,7 +744,7 @@ static void ram_aligned_free(void *p)
 
 static void ram_enable_ansi_console(void)
 {
-    /* Linux-Terminals verstehen ANSI ohnehin nativ, nichts zu tun. */
+    /* Linux terminals understand ANSI natively anyway, nothing to do. */
 }
 
 static void ram_localtime(const time_t *t, struct tm *out)
@@ -682,9 +752,9 @@ static void ram_localtime(const time_t *t, struct tm *out)
     localtime_r(t, out);
 }
 
-/* v5.8: siehe Windows-Variante oben - EEXIST ist der Normalfall ab dem
- * zweiten Programmstart, kein Fehler. 0755 (rwxr-xr-x) reicht, das
- * Verzeichnis muss nicht restriktiver sein als die Log-Dateien selbst. */
+/* v5.8: see the Windows variant above - EEXIST is the normal case from the
+ * second program start on, not an error. 0755 (rwxr-xr-x) is enough, the
+ * directory need not be more restrictive than the log files themselves. */
 static int ram_ensure_dir(const char *path)
 {
     if (mkdir(path, 0755) == 0) return 1;
@@ -694,32 +764,30 @@ static int ram_ensure_dir(const char *path)
 #endif
 
 /* -------------------------------------------------------------------------
- * v5.14: topologiebewusste CPU-Reihenfolge
+ * v5.14: topology-aware CPU order
  *
- * Liefert eine Reihenfolge logischer Prozessoren, in der aufeinanderfolgende
- * Eintraege garantiert auf VERSCHIEDENEN physischen Kernen liegen: erst je
- * ein logischer Prozessor pro Kern, dann der jeweils zweite, usw.
+ * Returns an order of logical processors in which consecutive entries are
+ * guaranteed to sit on DIFFERENT physical cores: first one logical
+ * processor per core, then the respective second one, and so on.
  *
- * Hintergrund: ProdCons muss Producer und Consumer auf verschiedene
- * physische Kerne legen, damit der Coherency-Verkehr tatsaechlich ueber den
- * Fabric laeuft statt im gemeinsamen L1/L2 eines SMT-Paares aufgeloest zu
- * werden. Welche CPU-Nummern SMT-Geschwister sind, darf dafuer aber NICHT
- * geraten werden:
- *   - Linux nummeriert auf AMD ueblicherweise erst alle ersten Threads
- *     (CPU 0..7 = Kerne 0..7), dann alle Geschwister (CPU 8..15).
- *   - Windows vergibt die Nummern haeufig kernweise (LP 0,1 = Kern 0,
- *     LP 2,3 = Kern 1, ...).
- * Eine feste Regel wie "jeder zweite Index" waere damit auf genau einer der
- * beiden Plattformen richtig und auf der anderen maximal falsch -- sie
- * wuerde Producer und Consumer exakt auf dasselbe SMT-Paar setzen. Zudem ist
- * das BIOS grundsaetzlich frei, in beliebiger Reihenfolge zu nummerieren;
- * es gibt fuer keine der beiden Varianten eine Zusicherung. Die Zuordnung
- * wird daher zur Laufzeit beim OS erfragt (ram_detect_cores()).
+ * Background: ProdCons has to place producer and consumer on different
+ * physical cores so that the coherency traffic actually travels across the
+ * fabric instead of being resolved in the shared L1/L2 of an SMT pair.
+ * Which CPU numbers are SMT siblings must NOT be guessed for that:
+ *   - On AMD, Linux usually numbers all first threads first (CPU 0..7 =
+ *     cores 0..7), then all siblings (CPU 8..15).
+ *   - Windows often assigns the numbers per core (LP 0,1 = core 0,
+ *     LP 2,3 = core 1, ...).
+ * A fixed rule such as "every second index" would therefore be right on
+ * exactly one of the two platforms and maximally wrong on the other -- it
+ * would put producer and consumer on exactly the same SMT pair. On top of
+ * that the BIOS is fundamentally free to number in any order; there is no
+ * guarantee for either variant. The mapping is therefore queried from the
+ * OS at runtime (ram_detect_cores()).
  *
- * Fallback bei nicht ermittelbarer Topologie: Identitaets-Reihenfolge
- * (0,1,2,...). Das ist nicht schlechter als der Zustand vor v5.14 und
- * fuehrt insbesondere nie zu einem Fehlverhalten ueber die
- * Thread-Platzierung hinaus.
+ * Fallback when the topology cannot be determined: identity order
+ * (0,1,2,...). That is no worse than the state before v5.14 and in
+ * particular never leads to misbehavior beyond thread placement.
  * ---------------------------------------------------------------------- */
 static int ram_build_cpu_order(int *order, int max)
 {
@@ -729,10 +797,10 @@ static int ram_build_cpu_order(int *order, int max)
 
     RamCoreMap *m = (RamCoreMap *)malloc(sizeof(RamCoreMap));
     if (m && ram_detect_cores(m) && m->ncores > 0) {
-        /* Kerne nach ihrem kleinsten logischen Prozessor sortieren: die
-         * Reihenfolge, in der das OS die Kerne meldet, ist ausdruecklich
-         * nicht zugesichert und darf sich zwischen Aufrufen aendern. Ohne
-         * Sortierung waere die Thread-Verteilung nicht reproduzierbar. */
+        /* Sort cores by their smallest logical processor: the order in which
+         * the OS reports the cores is explicitly not guaranteed and may
+         * change between calls. Without sorting, the thread distribution
+         * would not be reproducible. */
         for (int i = 1; i < m->ncores; i++) {
             for (int j = i; j > 0 && m->lp[j-1][0] > m->lp[j][0]; j--) {
                 int tmp_lp[RAM_MAX_SMT];
@@ -745,8 +813,8 @@ static int ram_build_cpu_order(int *order, int max)
             }
         }
 
-        /* Round-Robin ueber die Kerne: erst der 0. logische Prozessor jedes
-         * Kerns, dann der 1., usw. */
+        /* Round-robin across the cores: first the 0th logical processor of
+         * every core, then the 1st, and so on. */
         for (int k = 0; k < RAM_MAX_SMT && count < max; k++) {
             for (int c = 0; c < m->ncores && count < max; c++) {
                 if (k < m->n[c])
@@ -756,26 +824,26 @@ static int ram_build_cpu_order(int *order, int max)
     }
     free(m);
 
-    if (count == 0) {                      /* Fallback: Identitaet */
+    if (count == 0) {                      /* fallback: identity */
         int ncpus = ram_get_ncpus();
         if (ncpus <= 0) ncpus = 1;
         for (int i = 0; i < ncpus && i < max; i++)
-            order[count++] = i;
+            order[count++] = ram_cpu_id_at(i);
     }
     return count;
 }
 
 /* -------------------------------------------------------------------------
- * v0.8.1: sortierte L3-Domaenenkarte fuer CCDCross
+ * v0.8.1: sorted L3 domain map for CCDCross
  *
- * Duenne Huelle um ram_detect_l3_domains(): erkennt die Domaenen und sortiert
- * sie anschliessend nach ihrem kleinsten logischen Prozessor. Die Sortierung
- * ist aus demselben Grund noetig wie in ram_build_cpu_order(): die
- * Reihenfolge, in der das OS die Caches meldet, ist nicht zugesichert und
- * darf sich zwischen Aufrufen aendern -- ohne Sortierung waere die
- * Rollenverteilung von CCDCross zwischen zwei Laeufen nicht reproduzierbar.
+ * Thin wrapper around ram_detect_l3_domains(): detects the domains and then
+ * sorts them by their smallest logical processor. The sorting is needed for
+ * the same reason as in ram_build_cpu_order(): the order in which the OS
+ * reports the caches is not guaranteed and may change between calls --
+ * without sorting, the role assignment of CCDCross would not be
+ * reproducible between two runs.
  *
- * Rueckgabe: Anzahl Domaenen, 0 wenn die Topologie nicht ermittelbar war.
+ * Returns: number of domains, 0 if the topology could not be determined.
  * ---------------------------------------------------------------------- */
 static int ram_build_l3_map(RamL3Map *m)
 {
@@ -811,84 +879,81 @@ static int ram_build_l3_map(RamL3Map *m)
 #define MODULO_X                20
 #define CACHE_LINE              64
 #define DRAM_ROW                4096    /* assumed DRAM row size in bytes   */
-/* D-07: DRAM_ROW-basierte Row-/Bank-Adjazenz (Hammer, HammerStorm,
- * BankConfl, RowCross) setzt voraus, dass benachbarte virtuelle Adressen
- * auch physisch benachbarte Zellen sind. Gilt nur mit Huge Pages -- unter
- * Linux per madvise(MADV_HUGEPAGE) angefragt (siehe ram_alloc_buffer()),
- * unter Windows bewusst NICHT gesetzt (siehe Kommentar dort,
- * SeLockMemoryPrivilege). Auf Windows kann daher jede normale 4-KiB-Page
- * an einer beliebigen physischen Adresse liegen -- die vier genannten
- * Tests treffen dort nicht zuverlaessig dieselben physischen Row-/
- * Bank-Grenzen wie unter Linux. Siehe auch README ("Windows"-Abschnitt). */
-/* v5.8: alle errorlog_*.log-Dateien landen ab jetzt in diesem Unterordner
- * statt lose im Arbeitsverzeichnis zu liegen (User-Wunsch: mehrere Laeufe
- * sollen nicht das Hauptverzeichnis zumuellen). Wird beim Programmstart
- * per ram_ensure_dir() angelegt, falls noch nicht vorhanden -- siehe
- * main(). */
+/* D-07: DRAM_ROW-based row/bank adjacency (Hammer, HammerStorm, BankConfl,
+ * RowCross) assumes that neighboring virtual addresses are also physically
+ * neighboring cells. That only holds with huge pages -- requested on Linux
+ * via madvise(MADV_HUGEPAGE) (see ram_alloc_buffer()), deliberately NOT set
+ * on Windows (see the comment there, SeLockMemoryPrivilege). On Windows
+ * every normal 4 KiB page may therefore sit at an arbitrary physical
+ * address -- the four tests named above do not reliably hit the same
+ * physical row/bank boundaries there as on Linux. See also the README
+ * ("Windows" section). */
+/* v5.8: all errorlog_*.log files now land in this subfolder instead of
+ * lying loose in the working directory (user request: several runs should
+ * not clutter the main directory). Created at program start via
+ * ram_ensure_dir() if not present yet -- see main(). */
 #define ERRORLOG_DIR             "Errorlogs"
 
-/* v5.4: 20 -> 12 Zeichen, spart Platz in der Fortschrittszeile. 12 wurde
- * bewusst gewaehlt, weil es sich sauber in gaengige Testlaengen teilt
- * (60/120/180/240/300s, ...) -- bei 120s z.B. kommt alle 10s ein neues #
- * dazu, bei 300s alle 25s. */
+/* v5.4: 20 -> 12 characters, saves space in the progress line. 12 was
+ * chosen deliberately because it divides cleanly into common test lengths
+ * (60/120/180/240/300s, ...) -- with 120s, for example, a new # is added
+ * every 10s, with 300s every 25s. */
 #define PROGRESS_BAR_WIDTH      12
 
-/* Fixe Arbeitsfenster fuer die row-/bank-sensitiven Tests (v5.0).
+/* Fixed working windows for the row/bank sensitive tests (v5.0).
  *
- * Hintergrund: TM5/anta777 ("Ryzen3D DDR5", "Absolut") allokiert zwar
- * ebenfalls ~85-90% des verfuegbaren RAM (unabhaengig ob 32 oder 128 GiB -
- * exakt wie wir), arbeitet innerhalb dieser Allokation aber mit einem viel
- * kleineren, stabilen Fenster ("Testing Window Size (Mb)=1024" in beiden
- * Configs) und variiert dort zusaetzlich die Blockgroesse (1-512 MB je nach
- * Testtyp). Vorher sweepten unsere row-/bank-Tests (Hammer, HammerStorm,
- * BankConfl, RowCross) einmal komplett durch ctx->size - bei einem
- * Multi-GB-Thread-Puffer wird dadurch jede einzelne Row nur ein einziges
- * Mal fuer den Bruchteil einer Sekunde behandelt, bevor der Test
- * weiterzieht und nie zurueckkehrt. Genau die Wiederholrate auf denselben
- * physischen Zellen ist aber das, was Retention-/Coupling-/Marginal-
- * Timing-Fehler ueberhaupt sichtbar macht - TM5 findet solche Fehler
- * gerade deshalb in Sekunden, wo unser voller Sweep sie nie mit
- * ausreichender Trefferdichte traf.
+ * Background: TM5/anta777 ("Ryzen3D DDR5", "Absolut") also allocates ~85-90%
+ * of the available RAM (regardless of 32 or 128 GiB - exactly like we do),
+ * but works inside that allocation with a much smaller, stable window
+ * ("Testing Window Size (Mb)=1024" in both configs) and additionally varies
+ * the block size there (1-512 MB depending on test type). Previously our
+ * row/bank tests (Hammer, HammerStorm, BankConfl, RowCross) swept once
+ * completely through ctx->size - with a multi-GB thread buffer that means
+ * every single row is only touched once for a fraction of a second before
+ * the test moves on and never returns. But it is exactly the repetition
+ * rate on the same physical cells that makes retention/coupling/marginal
+ * timing errors visible in the first place - TM5 finds such errors in
+ * seconds precisely because of that, where our full sweep never hit them
+ * with sufficient density.
  *
- * Fix: das Fenster wird EINMAL pro Testaufruf aus ctx->seed abgeleitet und
- * bleibt fuer die komplette test_secs-Dauer fix - innerhalb dessen laeuft
- * die volle Iterationszahl, die in der Zeit passt (maximale
- * Wiederholrate). Coverage ueber den gesamten Puffer entsteht ueber
- * verschiedene Passes/Testaufrufe (neuer Seed -> neues Fenster), nicht
- * innerhalb eines einzelnen Laufs - analog zu TM5s festem 1024-MB-Fenster
- * bei ebenfalls grosser Gesamtallokation.
+ * Fix: the window is derived ONCE per test invocation from ctx->seed and
+ * stays fixed for the entire test_secs duration - inside it the full number
+ * of iterations that fits into the time is run (maximum repetition rate).
+ * Coverage of the whole buffer comes from different passes/test invocations
+ * (new seed -> new window), not from within a single run - analogous to
+ * TM5's fixed 1024 MB window with an equally large total allocation.
  *
- * 64 MiB statt TM5s 1024 MB: bewusst kleiner gewaehlt (nicht 1:1
- * uebernommen), da die "Ryzen3D DDR5"-Config von 2021 ist und laut User
- * fuer heutige Hardware (9800X3D/9950X3D2, deutlich mehr IMC-Bandbreite/
- * Cache als anta777s damalige Zielhardware) haerter/moderner ausgelegt
- * werden soll - ein kleineres Fenster erhoeht die Trefferdichte pro Row
- * innerhalb von test_secs weiter, auf Kosten etwas geringerer Bank-/
- * Rank-Streuung pro Einzelfenster (die aber ueber Passes hinweg entsteht). */
+ * 64 MiB instead of TM5's 1024 MB: chosen deliberately smaller (not adopted
+ * 1:1), since the "Ryzen3D DDR5" config is from 2021 and per the user
+ * should be laid out harder/more modern for today's hardware (9800X3D/
+ * 9950X3D2, considerably more IMC bandwidth/cache than anta777's target
+ * hardware back then) - a smaller window further increases the hit density
+ * per row within test_secs, at the cost of slightly less bank/rank spread
+ * per individual window (which comes from spreading across passes). */
 #define STRESS_WINDOW_BYTES     (64UL * 1024 * 1024)
 
-/* RefreshStr braucht ein deutlich kleineres Fenster als die anderen: die
- * gezielten tREFI-Boundary-Waits (v0.6.2: ca. 15-27 us, siehe
- * compute_refresh_intervals()) sind bei einem Multi-GB-Sweep (memset/invert
- * dauert dort zig-hunderte ms) numerisch bedeutungslos - erst wenn die
- * Buffer-Operation selbst im aehnlichen Groessenbereich wie der Wait liegt,
- * ist das Grenzwert-Polling ueberhaupt aussagekraeftig. TM5s
- * RefreshStable-Test hat keine explizite Blockgroesse (Test Block Size=0),
- * laeuft also nicht ueber einen extra grossen Bereich. */
+/* RefreshStr needs a considerably smaller window than the others: the
+ * targeted tREFI boundary waits (v0.6.2: about 15-27 us, see
+ * compute_refresh_intervals()) are numerically meaningless with a multi-GB
+ * sweep (memset/invert takes many hundreds of ms there) - the boundary
+ * polling only becomes meaningful once the buffer operation itself is in a
+ * similar magnitude as the wait. TM5's RefreshStable test has no explicit
+ * block size (Test Block Size=0), so it does not run over an extra large
+ * region either. */
 #define REFRESH_WINDOW_BYTES    (4UL * 1024 * 1024)
 
-/* WrWrStr braucht ein groesseres Fenster als die Row-Tests: der Test lebt vom
- * ABSTAND seiner vier Regionen zueinander (tWRWR_SC/SD/DD unterscheiden sich
- * danach, ob zwei aufeinanderfolgende Writes denselben Sub-Channel, dasselbe
- * DIMM oder verschiedene treffen). Bei STRESS_WINDOW_BYTES laegen die vier
- * Regionen nur 16 MiB auseinander, bei 256 MiB bleiben es 64 MiB.
- * Ueberhaupt gefenstert wird er, weil er als einziger Schreibtest gestreut
- * (Feistel-permutiert) ueber den GANZEN Chunk lief: gemessen 56,7 s je
- * Iteration bei 2x32 GiB, also nur 2 abgeschlossene Iterationen je
- * 120-s-Aufruf, und bei 2x64 GiB (129 s) keine einzige - dort verifizierte
- * er gar nichts mehr. Mit Fenster rund 3 s je Iteration, und die
- * Wiederholrate je Row steigt um etwa Faktor 19 (dieselbe Begruendung wie
- * bei STRESS_WINDOW_BYTES). */
+/* WrWrStr needs a larger window than the row tests: the test lives on the
+ * DISTANCE between its four regions (tWRWR_SC/SD/DD differ by whether two
+ * consecutive writes hit the same sub-channel, the same DIMM or different
+ * ones). With STRESS_WINDOW_BYTES the four regions would only be 16 MiB
+ * apart, with 256 MiB they stay 64 MiB apart.
+ * It is windowed at all because it was the only write test running
+ * scattered (Feistel-permuted) over the WHOLE chunk: measured 56.7 s per
+ * iteration at 2x32 GiB, so only 2 completed iterations per 120 s
+ * invocation, and at 2x64 GiB (129 s) not a single one - there it verified
+ * nothing at all any more. With the window it is about 3 s per iteration,
+ * and the repetition rate per row rises by roughly a factor of 19 (same
+ * rationale as at STRESS_WINDOW_BYTES). */
 #define WRWR_WINDOW_BYTES       (256UL * 1024 * 1024)
 
 /* -------------------------------------------------------------------------
@@ -911,35 +976,35 @@ static int ram_build_l3_map(RamL3Map *m)
  * ram_enable_ansi_console()), so no extra platform code is needed. */
 #define COL_HIDE_CURSOR "\033[?25l"
 #define COL_SHOW_CURSOR "\033[?25h"
-/* v5.11: erase-to-end-of-line. User-Report (Kollege, CachyOS): beim Start
- * per "sudo ./rampage" erschienen in der \r-aktualisierten Live-Fortschritts-
- * zeile mehrere Snapshots nebeneinander statt sich sauber zu ueberschreiben.
- * print_progress() selbst ist korrekt per g_mutex serialisiert (einziger
- * Schreiber ist der Main-Thread) - kein Race im Code. Ursaechlich vermutet:
- * sudo (CachyOS-Sudoers-Default "use_pty") haengt das Programm nicht direkt
- * ans echte TTY, sondern relayt ueber ein eigenes Pseudo-Terminal; unter der
- * hier typischen Extremlast (32 Threads, ~90% RAM) kann dieses Relay bzw.
- * das Terminal-Fenster kurzzeitig vom Scheduler ausgehungert werden,
- * mehrere \r-Updates stauen sich und werden verzoegert/gebuendelt
- * ausgeliefert. \033[K nach jedem Update ist die dafuer korrekte, generelle
- * Absicherung: loescht zuverlaessig alles ab der aktuellen Cursorposition
- * bis Zeilenende, unabhaengig davon, ob und wie stark sich Zeilenlaengen
- * zwischen zwei Updates unterscheiden - ersetzt die bisherige, rein auf
- * Verdacht drei Leerzeichen anhaengende Notloesung in print_progress().
- * RAMpage selbst braucht kein root (siehe ram_alloc_buffer()/ram_get_*()) -
- * sudo war hier unnoetig und ist gleichzeitig der Automat, der den Bug erst
- * ausloest; README/README_en korrigiert, sudo nicht mehr empfohlen. */
+/* v5.11: erase-to-end-of-line. User report (colleague, CachyOS): when
+ * started via "sudo ./rampage", several snapshots appeared side by side in
+ * the \r-updated live progress line instead of cleanly overwriting each
+ * other. print_progress() itself is correctly serialized via g_mutex (the
+ * only writer is the main thread) - no race in the code. Suspected cause:
+ * sudo (CachyOS sudoers default "use_pty") does not attach the program
+ * directly to the real TTY but relays through its own pseudo terminal;
+ * under the extreme load typical here (32 threads, ~90% RAM) that relay or
+ * the terminal window can be starved by the scheduler for a moment, several
+ * \r updates pile up and are delivered late/bundled. \033[K after every
+ * update is the correct general safeguard for this: it reliably erases
+ * everything from the current cursor position to end of line, regardless of
+ * whether and how much line lengths differ between two updates - replacing
+ * the previous stopgap of appending three spaces on suspicion in
+ * print_progress(). RAMpage itself does not need root (see
+ * ram_alloc_buffer()/ram_get_*()) - sudo was unnecessary here and is at the
+ * same time the mechanism that triggers the bug in the first place;
+ * README/README_en corrected, sudo no longer recommended. */
 #define COL_CLEAR_EOL   "\033[K"
-/* v5.1: markiert die aktuell aktive Preset-Zeile im "Recommended Tests"-
- * Menue gruen. Erst als schwarzer Text auf gruenem Hintergrund umgesetzt,
- * in v5.2 auf User-Feedback ("davon bekommt man Augenschmerzen") auf
- * reinen gruenen Text ohne Hintergrund geaendert - Standard-SGR-Code,
- * kein Truecolor, funktioniert damit auch ueber ENABLE_VIRTUAL_TERMINAL_
- * PROCESSING unter Windows und in jedem 16-Farben-Terminal. */
+/* v5.1: marks the currently active preset line in the "Recommended Tests"
+ * menu green. First implemented as black text on a green background,
+ * changed in v5.2 on user feedback ("that hurts your eyes") to plain green
+ * text without a background - a standard SGR code, no truecolor, so it also
+ * works through ENABLE_VIRTUAL_TERMINAL_PROCESSING on Windows and in any
+ * 16-color terminal. */
 #define COL_PRESET_HL "\033[1;32m"
 /* Auto-generated from assets/RAMpage_notitle.png (200x100 downsample,
- * Logo ohne Untertitel -- Viertelblock-Rendering: 2x2 Pixel pro
- * Zeichen, 100x50 Zeichen. */
+ * logo without subtitle -- quarter-block rendering: 2x2 pixels per
+ * character, 100x50 characters. */
 #define LOGO_W 200
 #define LOGO_H 100
 static const uint8_t LOGO_RGB[LOGO_H][LOGO_W][3] = {
@@ -1043,10 +1108,10 @@ static const uint8_t LOGO_RGB[LOGO_H][LOGO_W][3] = {
   {{8,9,12},{9,9,12},{8,10,12},{9,10,12},{8,9,12},{8,9,12},{9,10,12},{9,9,12},{8,10,12},{8,10,12},{8,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,9,13},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{8,10,12},{8,9,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,13},{9,10,12},{9,10,13},{9,10,12},{9,10,12},{9,10,12},{9,10,13},{9,10,12},{9,10,13},{9,10,12},{9,10,12},{9,9,13},{9,10,12},{9,10,12},{9,10,13},{9,9,12},{9,10,13},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{8,10,12},{9,10,12},{8,10,12},{9,9,12},{9,9,12},{8,9,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,9,13},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,13},{9,10,13},{9,10,12},{9,10,13},{9,10,12},{9,10,12},{9,10,13},{9,10,12},{9,10,12},{9,10,12},{9,10,12}},
   {{8,9,12},{8,9,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,10,13},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{8,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{8,9,12},{9,10,12},{8,10,12},{9,9,12},{9,9,13},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,13},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,13},{9,10,13},{9,10,13},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,13},{9,10,13},{9,10,12},{9,10,13},{9,9,13},{9,9,12},{9,9,12},{9,10,12},{9,9,12},{9,10,13},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,13},{9,9,12},{9,10,12},{9,10,13},{9,10,12},{9,10,13},{9,10,13},{9,10,12},{9,10,13}},
   {{8,9,12},{8,9,12},{9,10,12},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{9,10,12},{8,9,12},{9,9,12},{9,10,12},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{9,9,12},{8,9,11},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{8,9,12},{9,10,12},{9,9,12},{8,9,12},{8,9,12},{9,10,12},{9,10,12},{8,9,12},{8,9,12},{9,10,12},{9,10,12},{9,9,12},{8,9,12},{9,9,12},{9,10,12},{8,9,11},{8,9,12},{8,10,12},{9,9,12},{9,9,12},{9,10,12},{8,9,12},{8,9,12},{9,9,12},{9,9,12},{9,9,12},{9,10,13},{9,10,12},{9,10,13},{9,10,12},{9,10,13},{9,9,12},{8,9,12},{9,9,12},{9,9,12},{9,9,12},{9,9,13},{9,10,13},{9,10,12},{9,9,12},{9,10,12},{8,9,12},{8,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{8,9,12},{9,10,12},{9,9,12},{9,9,12},{9,9,12},{9,9,12},{8,9,12},{9,9,12},{9,10,12},{9,9,12},{9,10,12},{9,9,12},{9,10,12},{9,9,12},{8,9,12},{9,9,12},{9,10,12},{8,9,11},{8,9,12},{8,10,12},{9,10,12},{9,10,12},{9,9,12},{9,10,13},{8,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{8,9,12},{8,9,12},{8,9,12},{9,10,12},{9,9,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,9,12},{8,9,12},{8,9,12},{9,9,12},{9,10,12},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{8,10,12},{9,9,12},{9,10,12},{9,9,12},{8,9,12},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{9,10,12},{9,10,13},{9,10,12},{9,10,12},{8,9,12},{9,9,12},{8,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,10,12},{9,9,12},{9,10,12},{9,10,12},{9,9,12},{9,9,12},{9,10,12},{9,9,12},{9,9,12},{9,9,12},{9,10,13},{9,10,13},{9,9,12},{9,10,12},{8,9,12},{9,9,12},{9,9,12},{9,10,12},{9,10,13},{9,10,13},{9,9,13},{9,10,12},{9,10,12},{9,10,13},{9,9,12},{9,9,12},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{9,10,12},{9,10,12},{9,9,12},{9,9,12},{8,10,12},{9,9,12},{9,9,12},{9,9,12},{9,10,12},{8,9,12},{9,10,13},{9,9,13},{9,10,13},{9,10,13},{9,10,12},{9,10,12},{9,10,13}},
-};/* Viertelblock-Zeichen (Unicode Block Elements, U+2580-259F -- Uralt-
- * Standard, in praktisch jeder Monospace-Schrift vorhanden, im Gegensatz
- * zu neueren Octant/Sextant-Zeichen). Jedes Zeichen kann ein 2x2-Muster
- * aus "an"/"aus" darstellen -- Index = TL | TR<<1 | BL<<2 | BR<<3. */
+};/* Quarter-block characters (Unicode Block Elements, U+2580-259F -- an
+ * ancient standard, present in practically every monospace font, unlike
+ * the newer octant/sextant characters). Each character can represent a
+ * 2x2 pattern of "on"/"off" -- index = TL | TR<<1 | BL<<2 | BR<<3. */
 static const char *LOGO_GLYPH[16] = {
     " ",         /* 0000 */
     "\u2598",    /* 0001 TL              ▘ */
@@ -1066,12 +1131,12 @@ static const char *LOGO_GLYPH[16] = {
     "\u2588",    /* 1111 alle            █ */
 };
 
-/* Rendert ein einzelnes 2x2-Pixelblock als Viertelblock-Zeichen in buf,
- * gibt die geschriebene Byteanzahl zurueck. Klassifiziert die 4 Pixel per
- * Luminanz relativ zum Blockdurchschnitt in "hell" (Vordergrund/Glyph-
- * Bits) und "dunkel" (Hintergrund) -- damit lassen sich mit nur 2 ANSI-
- * Farben (fg+bg) pro Zeichen trotzdem 4 unabhaengige Quellpixel grob
- * abbilden, ohne echte 4-Farben-Zellen (die es in Terminals nicht gibt). */
+/* Renders a single 2x2 pixel block as a quarter-block character into buf,
+ * returns the number of bytes written. Classifies the 4 pixels by luminance
+ * relative to the block average into "light" (foreground/glyph bits) and
+ * "dark" (background) -- this way 4 independent source pixels can still be
+ * roughly represented with only 2 ANSI colors (fg+bg) per character,
+ * without real 4-color cells (which terminals do not have). */
 static size_t format_quad_cell(char *buf, size_t cap,
                                 const uint8_t *tl, const uint8_t *tr,
                                 const uint8_t *bl, const uint8_t *br)
@@ -1095,8 +1160,8 @@ static size_t format_quad_cell(char *buf, size_t cap,
             bgr += px[k][0]; bgg += px[k][1]; bgb += px[k][2]; bgn++;
         }
     }
-    /* Randfaelle (alle 4 Pixel gleich hell -> eine Gruppe leer): auf den
-     * Gesamtdurchschnitt zurueckfallen statt durch 0 zu teilen. */
+    /* Edge cases (all 4 pixels equally bright -> one group empty): fall
+     * back to the overall average instead of dividing by 0. */
     int fr, fg, fb, brr, bgc, bb;
     if (fgn > 0) { fr = fgr / fgn; fg = fgg / fgn; fb = fgb / fgn; }
     else         { fr = (px[0][0]+px[1][0]+px[2][0]+px[3][0]) / 4;
@@ -1112,18 +1177,18 @@ static size_t format_quad_cell(char *buf, size_t cap,
 
 static void print_logo(void)
 {
-    /* Baut das komplette Logo im Speicher zusammen und schreibt es mit
-     * EINEM fwrite() -- vermeidet ein printf() pro Zeichen (siehe 4.6).
-     * Viertelblock statt Halbblock: jedes Zeichen zeigt ein 2x2- statt
-     * 1x2-Pixelmuster, halbiert also die Zeichenanzahl (kleinerer
-     * Bildschirm-Fussabdruck) bei gleichzeitig mehr Bilddetail (200x100
-     * statt vorher 120x120 Quellpixel). */
+    /* Assembles the complete logo in memory and writes it with ONE
+     * fwrite() -- avoids a printf() per character (see 4.6). Quarter block
+     * instead of half block: every character shows a 2x2 instead of a 1x2
+     * pixel pattern, halving the character count (smaller screen
+     * footprint) while carrying more image detail (200x100 instead of the
+     * previous 120x120 source pixels). */
     size_t cap = (size_t)(LOGO_W / 2) * (size_t)(LOGO_H / 2) * 48
                + (size_t)(LOGO_H / 2) * 16 + 128;
     char *buf = malloc(cap);
     if (!buf) {
-        /* Fallback, falls die Allokation scheitert (~250 KB) -- direktes
-         * printf() pro Zeichen, langsamer aber funktional identisch. */
+        /* Fallback if the allocation fails (~250 KB) -- direct printf() per
+         * character, slower but functionally identical. */
         for (int y = 0; y < LOGO_H; y += 2) {
             for (int x = 0; x < LOGO_W; x += 2) {
                 char cell[64];
@@ -1172,40 +1237,38 @@ typedef struct {
     int       use_deadline;
 } ThreadCtx;
 
-/* v5.4: Pro-Test-Zusammenfassung fuer die abschliessende Ergebnistabelle.
- * Wird ueber alle Passes hinweg aufsummiert (ein Test kann in mehreren
- * Passes laufen) -- total_bytes/total_duration ergibt damit den echten
- * Durchschnittsdurchsatz ueber die gesamte Laufzeit des Tests, nicht nur
- * den letzten Pass. */
+/* v5.4: per-test summary for the final result table. Accumulated across all
+ * passes (a test can run in several passes) -- total_bytes/total_duration
+ * therefore yields the real average throughput over the whole runtime of
+ * the test, not just the last pass. */
 typedef struct {
-    double   total_duration;  /* Summe Testlaufzeit ueber alle Passes (s) */
-    double   total_bytes;     /* Summe gelesener+geschriebener Bytes      */
-    uint64_t errors;          /* Summe der Fehler ueber alle Passes       */
-    int      ran;             /* wurde dieser Test mindestens 1x ausgefuehrt */
-    /* v0.8.1: Test war ausgewaehlt, ist auf dieser Maschine aber nicht
-     * durchfuehrbar (siehe TestAvailFn). Wird getrennt von 'ran' gefuehrt,
-     * damit die Abschlusstabelle den Unterschied zwischen "nicht ausgewaehlt"
-     * (taucht gar nicht auf) und "ausgewaehlt, aber uebersprungen" zeigen
-     * kann -- sonst waere aus der Tabelle nicht ersichtlich, dass ein Test
-     * stillschweigend nichts geprueft hat. */
+    double   total_duration;  /* sum of test runtime over all passes (s)  */
+    double   total_bytes;     /* sum of bytes read+written                */
+    uint64_t errors;          /* sum of errors over all passes            */
+    int      ran;             /* was this test executed at least once     */
+    /* v0.8.1: the test was selected but is not executable on this machine
+     * (see TestAvailFn). Tracked separately from 'ran' so that the final
+     * table can show the difference between "not selected" (does not appear
+     * at all) and "selected but skipped" -- otherwise the table would not
+     * reveal that a test silently checked nothing. */
     int      skipped;
     const char *skip_reason;
 } TestSummary;
 
 /* Global state */
-/* v5.4: g_stop ist jetzt bewusst TEST-lokal statt lauf-global -- jeder
- * Testfunktion prueft weiterhin `!g_stop` in ihrer Schleife, aber main()
- * setzt g_stop vor jedem neuen Test explizit auf 0 zurueck (siehe
- * Testschleife weiter unten). Ein Fehler stoppt damit nur noch den
- * GERADE LAUFENDEN Test, nicht mehr den kompletten restlichen Lauf.
- * Hintergrund: gerade die vorderen, haertesten Tests (DepChain, PtrChase,
- * ...) triggern gelegentlich Fehler, die mit den eigentlich fehlerhaften
- * Timings/Settings gar nichts zu tun haben -- der Test, der die
- * tatsaechliche Ursache aufgedeckt haette, kam bisher nie mehr dran, weil
- * der gesamte Lauf schon vorher abgebrochen wurde.
- * g_interrupted ist NEU und bleibt reserviert fuer einen echten
- * Nutzerabbruch (Ctrl+C/SIGTERM, siehe sig_handler) -- der stoppt
- * weiterhin den GESAMTEN Lauf inkl. aller noch ausstehenden Tests/Passes. */
+/* v5.4: g_stop is now deliberately TEST-local instead of run-global -- every
+ * test function still checks `!g_stop` in its loop, but main() explicitly
+ * resets g_stop to 0 before each new test (see the test loop further
+ * below). An error therefore only stops the CURRENTLY RUNNING test, no
+ * longer the entire rest of the run.
+ * Background: it is precisely the leading, hardest tests (DepChain,
+ * PtrChase, ...) that occasionally trigger errors which have nothing to do
+ * with the actually faulty timings/settings -- the test that would have
+ * uncovered the real cause never got its turn, because the whole run had
+ * already been aborted before it.
+ * g_interrupted is NEW and stays reserved for a genuine user abort
+ * (Ctrl+C/SIGTERM, see sig_handler) -- that still stops the ENTIRE run
+ * including all pending tests/passes. */
 static volatile int    g_stop        = 0;
 static volatile int    g_interrupted = 0;
 static uint64_t        g_errors     = 0;
@@ -1214,125 +1277,120 @@ static Error           g_errlog[MAX_ERRORS];
 static unsigned        g_errlog_idx = 0;
 static int             g_passes     = DEFAULT_PASSES;
 static int             g_test_secs  = DEFAULT_TEST_SECS;
-/* v0.7.3: tatsaechliche Worker-Thread-Zahl des Laufs. ShareStorm braucht sie,
- * um die Threads in Gruppen zu je 8 Lanes aufzuteilen (siehe dort) -- ncpus
- * allein reicht dafuer nicht, da nthreads davon abweichen kann. */
+/* v0.7.3: actual worker thread count of the run. ShareStorm needs it to
+ * split the threads into groups of 8 lanes each (see there) -- ncpus alone
+ * is not enough for that, since nthreads may differ from it. */
 static int             g_nthreads   = 0;
-/* v0.7.3: Hauptpuffer + Groesse global. ProdCons und ShareStorm brauchen eine
- * von ALLEN Threads gemeinsam genutzte Region (nicht den disjunkten
- * Thread-Chunk ctx->buf). Sie schneiden sie aus dem ohnehin vorhandenen
- * Hauptpuffer heraus, statt einen eigenen Block zu allokieren -- neben einem
- * Puffer, der bereits ~90% des freien RAM belegt, ist jede zusaetzliche
- * Grossallokation genau das Muster, das den Reclaim-Livelock-Freeze bei
- * DepChain/PtrChase ausgeloest hat (siehe Kommentar bei feistel_permute()).
- * Die Tests laufen strikt nacheinander, die Region kann also gefahrlos von
- * beiden genutzt werden. */
+/* v0.7.3: main buffer + size as globals. ProdCons and CCDCross need a region
+ * shared by ALL threads (not the disjoint thread chunk ctx->buf). They cut
+ * it out of the main buffer that exists anyway instead of allocating their
+ * own block -- next to a buffer that already holds ~90% of the free RAM,
+ * every additional large allocation is exactly the pattern that triggered
+ * the reclaim livelock freeze in DepChain/PtrChase (see the comment at
+ * feistel_permute()). The tests run strictly one after another, so the
+ * region can safely be used by both. */
 static uint8_t        *g_buf        = NULL;
 static size_t          g_bufsize    = 0;
 static FILE           *g_logfile    = NULL;
-/* v5.6: statischer Dateiname ersetzt durch einen mit Zeitstempel versehenen
- * (siehe main(), Format "errorlog_DDMMYY_HHMM.log") - verhindert, dass ein
- * neuer Lauf den Log eines vorherigen Laufs stillschweigend ueberschreibt,
- * und macht die Datei ohne Blick auf die Dateisystem-Metadaten zeitlich
- * einordenbar. "rampage_errors.log" als Fallback, falls strftime() aus
- * irgendeinem Grund fehlschlaegt.
- * v5.8: liegt im Normalfall im ERRORLOG_DIR-Unterordner (siehe main());
- * der Fallback-Default hier bleibt bewusst ohne Ordnerpfad, falls dieser
- * (extrem unwahrscheinliche) Fallback-Zweig UND das Anlegen von
- * ERRORLOG_DIR gleichzeitig fehlschlagen sollten. Puffer von 64 auf 128
- * vergroessert, damit der Ordnername mit Platz reicht. */
+/* v5.6: the static file name was replaced by a timestamped one (see main(),
+ * format "errorlog_DDMMYY_HHMM.log") - prevents a new run from silently
+ * overwriting the log of a previous run, and makes the file placeable in
+ * time without looking at file system metadata. "rampage_errors.log" as a
+ * fallback in case strftime() fails for any reason.
+ * v5.8: normally lives in the ERRORLOG_DIR subfolder (see main()); the
+ * fallback default here deliberately stays without a folder path in case
+ * that (extremely unlikely) fallback branch AND the creation of
+ * ERRORLOG_DIR fail at the same time. Buffer enlarged from 64 to 128 so
+ * that the folder name fits with room to spare. */
 static char             g_logpath[128] = "rampage_errors.log";
-/* Ergebnis-CSV neben dem .log: gleicher Zeitstempel/Ordner, nur .csv statt
- * .log (siehe main()). Separator ';' statt ',', damit die Datei ohne
- * manuelle Trennzeichen-Auswahl direkt in einem auf Deutsch lokalisierten
- * Excel oeffnet (dort ist ',' bereits das Dezimaltrennzeichen). Aus
- * demselben Grund wird der Speed-Wert mit ',' statt '.' als Dezimalzeichen
- * geschrieben (siehe format_speed_de_csv()). Enthaelt nur die Pro-Test-
- * Zusammenfassung (Test;Errors;Speed), nicht die einzelnen Fehlerzeilen -
- * die bleiben wie bisher ausschliesslich im .log. */
+/* Result CSV next to the .log: same timestamp/folder, only .csv instead of
+ * .log (see main()). Separator ';' instead of ',' so that the file opens
+ * directly in a German-localized Excel without a manual separator choice
+ * (there ',' is already the decimal separator). For the same reason the
+ * speed value is written with ',' instead of '.' as the decimal character
+ * (see format_speed_de_csv()). Contains only the per-test summary
+ * (Test;Errors;Speed), not the individual error lines - those stay
+ * exclusively in the .log as before. */
 static char             g_csvpath[128] = "rampage_results.csv";
 static FILE            *g_csvfile      = NULL;
 static volatile uint64_t g_iter_done  = 0;
-static volatile uint64_t g_bytes_done = 0; /* fuer GB/s-Anzeige - reale gelesene+geschriebene Bytes */
+static volatile uint64_t g_bytes_done = 0; /* for the GB/s display - real bytes read+written */
 static volatile uint64_t g_iter_total = 0;
 
-/* v5.13: Expert Mode - versteckter Menue-Code "1337" (analog zu den
- * bestehenden Presets 42/69), schaltet die rohen Hex-Werte (Offset/
- * Expected/Got) in der Live-[FAIL]-Ausgabe und der End-Fehlertabelle wieder
- * ein. Default aus, da diese Rohdaten fuer den durchschnittlichen Nutzer
- * ohne Nutzen sind (Cause/Fix-Diagnose bleibt davon unberuehrt immer
- * sichtbar). Betrifft NICHT die Log-Datei - die bleibt unveraendert immer
- * vollstaendig, da sie ohnehin nur bei Bedarf (z.B. zur Weitergabe an
- * Kollegen) geoeffnet wird und als forensisches Artefakt keine
- * Datenverluste haben sollte, nur weil Expert Mode beim Lauf selbst aus
- * war. Laufzeit-only, kein Persistieren zwischen Programmstarts. */
+/* v5.13: Expert Mode - hidden menu code "1337" (analogous to the existing
+ * presets 42/69), re-enables the raw hex values (offset/expected/got) in the
+ * live [FAIL] output and the final error table. Off by default, since this
+ * raw data is of no use to the average user (the cause/fix diagnosis stays
+ * visible regardless). Does NOT affect the log file - that always stays
+ * complete, since it is only opened on demand anyway (e.g. to pass it on to
+ * colleagues) and, as a forensic artifact, should not lose data just
+ * because expert mode was off during the run itself. Runtime-only, not
+ * persisted between program starts. */
 static int g_expert_mode = 0;
 
 /* -------------------------------------------------------------------------
- * RAM-Frequenz-Erkennung fuer RefreshStr (v0.6.2)
+ * RAM frequency detection for RefreshStr (v0.6.2)
  *
- * tREFI wird in der Hardware als nCK (Memory-Takt-Zyklen) programmiert, nicht
- * als Zeit -- die reale Dauer eines Refresh-Intervalls haengt also von der
- * tatsaechlich laufenden Speicherfrequenz ab:
- *   tCK (ns) = 2000 / Datenrate(MT/s)      (MEMCLK = Datenrate/2, DDR ist
- *                                            doppelt gepumpt)
- *   Zeit(ns) = nCK * tCK
- * Frueher (bis v0.6.1) testete RefreshStr vier feste Zeitwerte (7.8-62.4us),
- * die an keine reale nCK-Zeitachse gekoppelt waren -- der obere Wert lag
- * damit ausserhalb dessen, was das tREFI-Register auf AM5 (max. 65535)
- * ueberhaupt abbilden kann, der untere unterschritt die tatsaechliche
- * Gefahrenzone. Ab v0.6.2 wurden stattdessen reale nCK-Schwellwerte
- * getestet, umgerechnet ueber die tatsaechliche (erkannte oder manuell
- * eingegebene) Speicherfrequenz.
+ * tREFI is programmed in hardware as nCK (memory clock cycles), not as a
+ * time -- the real duration of a refresh interval therefore depends on the
+ * memory frequency actually running:
+ *   tCK (ns) = 2000 / data rate(MT/s)      (MEMCLK = data rate/2, DDR is
+ *                                            double pumped)
+ *   time(ns) = nCK * tCK
+ * Previously (up to v0.6.1) RefreshStr tested four fixed time values
+ * (7.8-62.4us) that were not tied to any real nCK time axis -- the upper
+ * value was thus outside what the tREFI register on AM5 (max. 65535) can
+ * represent at all, the lower one fell short of the actual danger zone.
+ * From v0.6.2 on, real nCK thresholds are tested instead, converted via the
+ * actual (detected or manually entered) memory frequency.
  *
- * Drei Faelle, je nachdem was bekannt ist (v0.7.3, tREFI-Eingabe ueber [7]):
- * - Frequenz UND tatsaechlicher tREFI bekannt (beides erkannt/editiert): nur
- *   noch 1 Punkt, exakt der eingegebene tREFI-Wert umgerechnet auf die
- *   eingegebene Frequenz. Die Ladder darunter existiert nur, weil der
- *   tatsaechlich im BIOS programmierte tREFI-Wert unbekannt war und deshalb
- *   ein Bereich plausibler Werte gehedged werden musste -- ist der echte
- *   Wert bekannt, ist ausschliesslich dieser eine Punkt relevant, alle
- *   anderen sind Zeitverschwendung an Werten, die auf der echten Hardware
- *   nie anliegen.
- * - Nur Frequenz bekannt, tREFI nicht eingegeben: 3 Punkte.
- * - Frequenz unbekannt (Fallback, tREFI-Eingabe wird hier ignoriert -- ohne
- *   Frequenz laesst sich aus einem nCK-Wert ohnehin keine reale Zeit
- *   berechnen): dieselben 3 tREFI-Punkte je Geschwindigkeit aus
- *   REFRESH_FALLBACK_MTS -> 9 rotierende Sondierungspunkte.
+ * Three cases, depending on what is known (v0.7.3, tREFI entry via [7]):
+ * - Frequency AND actual tREFI known (both detected/edited): only 1 point,
+ *   exactly the entered tREFI value converted to the entered frequency. The
+ *   ladder below exists only because the tREFI value actually programmed in
+ *   the BIOS was unknown and a range of plausible values therefore had to be
+ *   hedged -- once the real value is known, only this single point is
+ *   relevant, all others are time wasted on values that never occur on the
+ *   real hardware.
+ * - Only frequency known, tREFI not entered: 3 points.
+ * - Frequency unknown (fallback, a tREFI entry is ignored here -- without a
+ *   frequency no real time can be computed from an nCK value anyway): the
+ *   same 3 tREFI points per speed from REFRESH_FALLBACK_MTS -> 9 rotating
+ *   probe points.
  *
- * Werte fuer beide Ladder (vorher 30000/40000/50000/55000 bzw.
- * 40000/50000/65535 -- von Hand getunte OC-Community-Zielwerte, die genau
- * die Nutzer ansprachen, die ihren echten tREFI eh schon kennen und ueber
- * [7] eintippen wuerden, statt in dieser Ladder zu landen. Wer den Wert
- * NICHT kennt, ist entweder auf Stock-XMP/EXPO unterwegs (unkritisch, meist
- * nahe am Register-Max) oder auf einer Mainboard-Auto-OC-Funktion, die den
- * RAM selbststaendig taktet und dabei eigene tREFI-Werte programmiert --
- * genau diese Zielgruppe soll die Ladder jetzt treffen. 32768/46707/65535
- * sind die bei MSI-Auto-OC beobachteten tREFI-Werte, 65535 zugleich das
- * Register-Maximum auf AM5): */
+ * Values for both ladders (previously 30000/40000/50000/55000 and
+ * 40000/50000/65535 -- hand-tuned OC community target values that addressed
+ * exactly those users who already know their real tREFI and would type it in
+ * via [7] instead of ending up in this ladder. Anyone who does NOT know the
+ * value is either on stock XMP/EXPO (uncritical, usually close to the
+ * register max) or on a mainboard auto-OC function that clocks the RAM by
+ * itself and programs its own tREFI values in the process -- that is exactly
+ * the audience the ladder is now meant to hit. 32768/46707/65535 are the
+ * tREFI values observed with MSI auto-OC, 65535 also being the register
+ * maximum on AM5): */
 static const int REFRESH_TREFI_KNOWN[]   = { 32768, 46707, 65535 };
 #define REFRESH_N_TREFI_KNOWN 3
 static const int REFRESH_TREFI_FALLBACK[] = { 32768, 46707, 65535 };
 #define REFRESH_N_TREFI_FALLBACK 3
 #define REFRESH_MAX_INTERVALS 9
 
-/* Fallback-Geschwindigkeiten, falls keine manuelle Eingabe ueber [7] Edit
- * RAM Frequency vorliegt (Autoerkennung seit v0.8.5 entfernt, siehe
- * Changelog): deckt den ueblichen AM5-DDR5-Bereich mit drei Kandidaten ab.
- * Rein geraten (kein System-Wert dahinter), daher bewusst mehrere Punkte,
- * um trotzdem nah an der echten Frequenz zu liegen. */
+/* Fallback speeds if there is no manual entry via [7] Edit RAM Frequency
+ * (auto detection removed in v0.8.5, see changelog): covers the usual AM5
+ * DDR5 range with three candidates. Purely guessed (no system value behind
+ * it), hence deliberately several points to still land close to the real
+ * frequency. */
 static const int REFRESH_FALLBACK_MTS[] = { 5600, 6000, 6400 };
 #define REFRESH_N_FALLBACK_MTS 3
 
 static long g_refresh_intervals_ns[REFRESH_MAX_INTERVALS];
 static int  g_refresh_n_intervals = 0;
 
-/* Befuellt g_refresh_intervals_ns[]/g_refresh_n_intervals einmalig, bevor
- * die Testthreads starten (siehe main()). mts > 0 && trefi > 0: Frequenz UND
- * echter tREFI bekannt -> 1 exakter Punkt. mts > 0 && trefi == 0: nur
- * Frequenz bekannt -> 5-Punkte-Ladder wie bisher. mts == 0: unbekannt -> 9
- * Punkte (3 Fallback-Speeds x 3 tREFI-Werte), trefi wird hier ignoriert, da
- * ohne Frequenz kein nCK-Wert in eine reale Zeit umgerechnet werden kann. */
+/* Fills g_refresh_intervals_ns[]/g_refresh_n_intervals once before the test
+ * threads start (see main()). mts > 0 && trefi > 0: frequency AND real tREFI
+ * known -> 1 exact point. mts > 0 && trefi == 0: only frequency known -> the
+ * 5-point ladder as before. mts == 0: unknown -> 9 points (3 fallback speeds
+ * x 3 tREFI values), trefi is ignored here since without a frequency no nCK
+ * value can be converted into a real time. */
 static void compute_refresh_intervals(int mts, int trefi)
 {
     g_refresh_n_intervals = 0;
@@ -1375,21 +1433,20 @@ static int deadline_passed(const struct timespec *dl)
            (now.tv_sec == dl->tv_sec && now.tv_nsec >= dl->tv_nsec);
 }
 
-/* v0.6.2: Busy-Wait statt nanosleep() fuer die tREFI-Sondierung in
- * RefreshStr. nanosleep() ist fuer diese Groessenordnung (durchgehend
- * < 30us, siehe compute_refresh_intervals()) auf beiden Plattformen
- * unbrauchbar: unter Windows schneidet winpthreads auf ganze Millisekunden
- * ab (gemessen: Ziel < 1ms kehrt nach ~100ns zurueck, also faktisch ein
- * No-Op), unter Linux dominiert der Default-Timer-Slack (~50us) bei so
- * kurzen Intervallen komplett (gemessen Faktor 2-9 ueber dem Zielwert).
- * clock_gettime(CLOCK_MONOTONIC) (siehe now_secs() oben) laeuft dagegen auf
- * beiden Plattformen bereits zuverlaessig praezise mit - ein Busy-Wait
- * darauf ist die einzige Methode, die in dieser Groessenordnung tatsaechlich
- * trifft. Kostet waehrend des Wartens eine volle CPU pro Thread statt eines
- * Kontextwechsels wie bei nanosleep() -- bei nthreads==ncpus warten dann
- * alle Threads gleichzeitig aktiv. Das ist hier bewusst so: praezises
- * Timing ist wichtiger als CPU-Schonung waehrend eines ohnehin nur wenige
- * Mikrosekunden kurzen Wartefensters. */
+/* v0.6.2: busy wait instead of nanosleep() for the tREFI probing in
+ * RefreshStr. nanosleep() is unusable for this magnitude (consistently
+ * < 30us, see compute_refresh_intervals()) on both platforms: on Windows
+ * winpthreads truncates to whole milliseconds (measured: a target < 1ms
+ * returns after ~100ns, so effectively a no-op), on Linux the default timer
+ * slack (~50us) completely dominates at such short intervals (measured a
+ * factor of 2-9 above the target value). clock_gettime(CLOCK_MONOTONIC)
+ * (see now_secs() above), by contrast, already runs reliably precise on
+ * both platforms - a busy wait on it is the only method that actually hits
+ * this magnitude. During the wait it costs a full CPU per thread instead of
+ * a context switch as with nanosleep() -- at nthreads==ncpus all threads
+ * then wait actively at the same time. That is deliberate here: precise
+ * timing matters more than sparing the CPU during a wait window that is
+ * only a few microseconds long anyway. */
 static void ram_busy_wait_ns(long ns)
 {
     double target = now_secs() + (double)ns / 1e9;
@@ -1398,10 +1455,10 @@ static void ram_busy_wait_ns(long ns)
     }
 }
 
-/* v0.8.1: verbleibende Zeit bis zur Deadline in Sekunden (negativ, wenn
- * bereits ueberschritten). SoakRetain koppelt seine Soak-Dauer daran, damit
- * eine mehrsekuendige Ruhephase nicht laenger dauert als der Test selbst --
- * bei kleinen Sandbox-Parametern schrumpft sie dadurch automatisch mit. */
+/* v0.8.1: remaining time until the deadline in seconds (negative if it has
+ * already passed). SoakRetain couples its soak duration to it so that a
+ * multi-second rest phase does not last longer than the test itself -- with
+ * small sandbox parameters it therefore shrinks automatically. */
 static double deadline_remaining(const struct timespec *dl)
 {
     struct timespec now;
@@ -1416,10 +1473,10 @@ static void make_deadline(struct timespec *dl, int seconds)
     dl->tv_sec += seconds;
 }
 
-/* v0.8.5: Restzeit des GESAMTEN Laufs (alle verbleibenden Tests x Passes),
- * nicht zu verwechseln mit dem "%ds left" von print_progress(), das sich
- * nur auf den gerade laufenden Einzeltest bezieht. Rundet auf ganze
- * Minuten, negative Eingaben (Lauf schon ueber Plan) werden auf 0 geklemmt. */
+/* v0.8.5: remaining time of the ENTIRE run (all remaining tests x passes),
+ * not to be confused with the "%ds left" of print_progress(), which refers
+ * only to the currently running individual test. Rounds to whole minutes,
+ * negative inputs (run already over plan) are clamped to 0. */
 static void format_duration_hm(double secs, char *out, size_t outsz)
 {
     if (secs < 0) secs = 0;
@@ -1430,10 +1487,10 @@ static void format_duration_hm(double secs, char *out, size_t outsz)
     else       snprintf(out, outsz, "%dm", m);
 }
 
-/* v0.8.5: Wanduhrzeit "jetzt + secs_from_now" als HH:MM, ueber
- * ram_localtime() -- kombiniert die monotone Restzeit-Messung (now_secs())
- * mit der tatsaechlichen Wanduhr, damit die Anzeige bei einer NTP-Korrektur
- * o.ae. nicht springt. */
+/* v0.8.5: wall clock time "now + secs_from_now" as HH:MM, via
+ * ram_localtime() -- combines the monotonic remaining-time measurement
+ * (now_secs()) with the actual wall clock, so that the display does not
+ * jump on an NTP correction or the like. */
 static void format_clock_eta(double secs_from_now, char *out, size_t outsz)
 {
     if (secs_from_now < 0) secs_from_now = 0;
@@ -1456,18 +1513,17 @@ static uint64_t xorshift64(uint64_t *state)
     return x;
 }
 
-/* Splitmix64-Finalizer. Ueberall dort noetig, wo aus ctx->seed eine ADRESSE
- * abgeleitet wird (Fensterlage): der Seed traegt die Passnummer in Bit 16
- * und den Testindex in den untersten Bits (siehe main()), zwei
- * aufeinanderfolgende Passes unterscheiden sich also nur um rund 196000.
- * Ein direktes `seed % span` uebernimmt diese Naehe unveraendert -- gemessen
- * lagen die Fenster zweier Passes keine 200 KiB auseinander und
- * ueberlappten sich bei 64 MiB Fenstergroesse zu ueber 99 %. Der in
- * compute_stress_window() beschriebene Mechanismus "neuer Seed -> neues
- * Fenster" war damit wirkungslos. Nach dem Mixen schlaegt eine Aenderung in
- * einem einzelnen Bit auf die volle Breite durch.
- * NICHT fuer Nutzdaten verwenden -- dafuer bleibt xorshift64() zustaendig,
- * dessen Sequenz die Tests zum Verifizieren nachrechnen. */
+/* Splitmix64 finalizer. Needed everywhere an ADDRESS is derived from
+ * ctx->seed (window placement): the seed carries the pass number in bit 16
+ * and the test index in the lowest bits (see main()), so two consecutive
+ * passes differ by only about 196000. A direct `seed % span` carries that
+ * proximity over unchanged -- measured, the windows of two passes were less
+ * than 200 KiB apart and overlapped by over 99 % at a 64 MiB window size.
+ * The mechanism "new seed -> new window" described in
+ * compute_stress_window() was thus ineffective. After mixing, a change in a
+ * single bit propagates across the full width.
+ * Do NOT use for payload data -- xorshift64() stays responsible for that,
+ * since the tests recompute its sequence to verify. */
 static inline uint64_t mix64(uint64_t x)
 {
     x += 0x9E3779B97F4A7C15ULL;
@@ -1478,69 +1534,66 @@ static inline uint64_t mix64(uint64_t x)
 }
 
 /* -------------------------------------------------------------------------
- * Feistel-basierte Bijektion mit Cycle-Walking (v5.10)
+ * Feistel-based bijection with cycle walking (v5.10)
  *
- * Ersetzt das malloc'te Fisher-Yates-perm[]-Array aus DepChain/PtrChase
- * (bis zu 256 MiB pro Thread, siehe v2.7-Kommentar bei MAX_WINDOW weiter
- * unten). Root Cause fuer einen kompletten System-Freeze bei einem
- * Overnight-Lauf (User-Report): DepChain/PtrChase sind die einzigen Tests,
- * die zusaetzlich zum bereits ~90%-RAM-grossen Hauptpuffer einen separaten
- * Heap-Block brauchen -- bei vielen Threads (z.B. 32 auf einem 9950X3D)
- * committet der erste Schreibzugriff auf perm[] ploetzlich mehrere GiB
- * frischer physischer Seiten gleichzeitig, waehrend praktisch der gesamte
- * restliche RAM aus aktiv genutzten, dirty Anonymous-Pages besteht -- ein
- * klassischer Trigger fuer ein Reclaim-Livelock (das System haengt sich
- * beim Speicher-Reclaim auf, lange bevor der OOM-Killer je eingreift oder
- * irgendwas geloggt wird). Ein staerkerer Deadline-Check (analog zum
- * Hammer-Fix in v2.8) haette nur das Symptom gemildert, nicht die Ursache
- * beseitigt -- haengt der Kernel selbst fest, wird auch kein
- * Anwendungscode zum Pruefen der Deadline mehr geschedult.
+ * Replaces the malloc'ed Fisher-Yates perm[] array in DepChain/PtrChase (up
+ * to 256 MiB per thread, see the v2.7 comment at MAX_WINDOW further below).
+ * Root cause of a complete system freeze during an overnight run (user
+ * report): DepChain/PtrChase are the only tests that need a separate heap
+ * block on top of the main buffer that already holds ~90% of the RAM --
+ * with many threads (e.g. 32 on a 9950X3D) the first write access to perm[]
+ * suddenly commits several GiB of fresh physical pages at once, while
+ * practically all remaining RAM consists of actively used, dirty anonymous
+ * pages -- a classic trigger for a reclaim livelock (the system hangs in
+ * memory reclaim long before the OOM killer ever steps in or anything gets
+ * logged). A stronger deadline check (analogous to the Hammer fix in v2.8)
+ * would only have mitigated the symptom, not removed the cause -- if the
+ * kernel itself is stuck, no application code gets scheduled to check the
+ * deadline either.
  *
- * Fix: die Permutation wird nicht mehr in einem Array materialisiert,
- * sondern bei Bedarf ueber eine geschluesselte, bijektive Funktion
- * berechnet ("Format-Preserving Encryption"-Technik, Cycle-Walking nach
- * Black/Rogaway) -- 0 Byte Zusatzspeicher, unabhaengig von Thread-Zahl
- * oder Fenstergroesse.
+ * Fix: the permutation is no longer materialized in an array but computed
+ * on demand via a keyed, bijective function ("format-preserving encryption"
+ * technique, cycle walking per Black/Rogaway) -- 0 bytes of extra memory,
+ * independent of thread count or window size.
  *
- * WICHTIG fuer die Testhaerte (siehe ausfuehrliche Diskussion mit dem
- * User): dies aendert NUR, WIE die Permutationswerte erzeugt werden, NICHT
- * die eigentliche Testlogik. Bei DepChain haengt die naechste besuchte
- * Adresse (`pos = actual`) ausschliesslich vom AUS DEM SPEICHER GELESENEN
- * Wert ab, nicht von dieser Funktion -- die Haerte des Tests (Adressfolge
- * liegt im DRAM, ist ohne echten Lesezugriff nicht bekannt) ist davon
- * komplett unberuehrt. Bei PtrChase war der Index ohnehin schon eine lokal
- * berechenbare Groesse (perm[i], sequentiell durchlaufen) -- die Haerte kam
- * immer schon rein aus der Streuung der Adressen, nicht aus einer
- * Datenabhaengigkeit. Beweisbar erhalten bleibt in jedem Fall: die
- * Bijektivitaet (jede Adresse wird pro Durchlauf exakt einmal besucht,
- * keine Luecken/Duplikate) -- das ist die Eigenschaft, von der die
- * Fehlererkennung tatsaechlich abhaengt.
+ * IMPORTANT for test hardness (see the detailed discussion with the user):
+ * this changes ONLY HOW the permutation values are generated, NOT the test
+ * logic itself. In DepChain the next visited address (`pos = actual`)
+ * depends exclusively on the value READ FROM MEMORY, not on this function
+ * -- the hardness of the test (the address sequence lives in DRAM and is
+ * unknown without a real read access) is completely unaffected. In PtrChase
+ * the index was a locally computable quantity anyway (perm[i], traversed
+ * sequentially) -- its hardness always came purely from the scattering of
+ * the addresses, not from a data dependency. What provably remains in
+ * either case: bijectivity (every address is visited exactly once per pass,
+ * no gaps/duplicates) -- that is the property error detection actually
+ * depends on.
  *
- * FEISTEL_ROUNDS=4 ist ein in der FPE-Literatur uebliches, konservatives
- * Minimum fuer eine gut durchmischte Pseudozufallspermutation; fuer den
- * hier verlangten Zweck (einfache Hardware-Prefetcher/Stride-Erkennung
- * aushebeln) reicht schon deutlich weniger, 4 Runden lassen bewusst Puffer.
- * Die Rundenfunktion nutzt dieselbe splitmix64-Finalizer-Mischung wie
- * anderswo im Code (starke Avalanche-Eigenschaften, keine neue Abhaengigkeit
- * noetig). ---------------------------------------------------------- */
+ * FEISTEL_ROUNDS=4 is a conservative minimum common in the FPE literature
+ * for a well-mixed pseudorandom permutation; for the purpose required here
+ * (defeating simple hardware prefetcher/stride detection) considerably less
+ * would already do, 4 rounds deliberately leave headroom. The round
+ * function uses the same splitmix64 finalizer mixing as elsewhere in the
+ * code (strong avalanche properties, no new dependency needed).
+ * ---------------------------------------------------------------- */
 #define FEISTEL_ROUNDS 4
 
 static inline uint64_t feistel_round_func(uint64_t r, int round, uint64_t key,
                                            int half_bits)
 {
     uint64_t x = r ^ key ^ ((uint64_t)round * 0x9E3779B97F4A7C15ULL);
-    /* splitmix64-Finalizer -- exzellente Avalanche-Eigenschaften bei
-     * minimalem Aufwand (3x XOR-Shift, 2x Multiplikation). */
+    /* splitmix64 finalizer -- excellent avalanche properties at minimal
+     * cost (3x XOR shift, 2x multiplication). */
     x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
     x ^= x >> 27; x *= 0x94D049BB133111EBULL;
     x ^= x >> 31;
     return x & (((uint64_t)1 << half_bits) - 1);
 }
 
-/* Balanciertes Feistel-Netzwerk ueber einen 2*half_bits breiten Bereich.
- * Liefert fuer x < 2^(2*half_bits) einen bijektiven, keyed-pseudozufaelligen
- * Wert im selben Bereich zurueck (reine Vorwaerts-Richtung, keine Inverse
- * noetig -- siehe Kommentar oben, warum das hier ausreicht). */
+/* Balanced Feistel network over a range 2*half_bits wide. For
+ * x < 2^(2*half_bits) it returns a bijective, keyed pseudorandom value in
+ * the same range (forward direction only, no inverse needed -- see the
+ * comment above for why that suffices here). */
 static inline uint64_t feistel_encrypt(uint64_t x, uint64_t key, int half_bits)
 {
     uint64_t mask = ((uint64_t)1 << half_bits) - 1;
@@ -1555,13 +1608,13 @@ static inline uint64_t feistel_encrypt(uint64_t x, uint64_t key, int half_bits)
     return (L << half_bits) | R;
 }
 
-/* Cycle-Walking (Black/Rogaway, "Ciphers with Arbitrary Finite Domains"):
- * schraenkt die obige Bijektion auf [0, 2^(2*half_bits)) auf eine
- * beliebige, kleinere Zieldomaene [0, domain) ein, bleibt dabei nachweislich
- * bijektiv. Erwarteter Overhead: da domain typischerweise > die Haelfte des
- * aufgerundeten 2^(2*half_bits)-Bereichs abdeckt, braucht es im Schnitt nur
- * ~1-2 Feistel-Aufrufe pro Permutationswert -- reine ALU-Arbeit, kein
- * einziger zusaetzlicher Speicherzugriff. */
+/* Cycle walking (Black/Rogaway, "Ciphers with Arbitrary Finite Domains"):
+ * restricts the bijection above on [0, 2^(2*half_bits)) to an arbitrary,
+ * smaller target domain [0, domain) and provably stays bijective while
+ * doing so. Expected overhead: since domain typically covers more than half
+ * of the rounded-up 2^(2*half_bits) range, only ~1-2 Feistel calls per
+ * permutation value are needed on average -- pure ALU work, not a single
+ * additional memory access. */
 static inline uint64_t feistel_permute(uint64_t x, uint64_t key,
                                         int half_bits, uint64_t domain)
 {
@@ -1572,11 +1625,10 @@ static inline uint64_t feistel_permute(uint64_t x, uint64_t key,
     return y;
 }
 
-/* Kleinste gerade Bit-Breite (aufgeteilt in zwei gleich grosse Haelften),
- * deren 2er-Potenz >= domain ist. Gerade Breite vermeidet ein
- * unbalanciertes Feistel-Netzwerk (unterschiedlich breite linke/rechte
- * Haelfte je nach Rundenzahl) und damit unnoetige Fallstricke bei der
- * Maskierung. */
+/* Smallest even bit width (split into two equally sized halves) whose power
+ * of two is >= domain. An even width avoids an unbalanced Feistel network
+ * (differently sized left/right halves depending on the round count) and
+ * thus needless pitfalls in the masking. */
 static inline int feistel_half_bits_for(uint64_t domain)
 {
     int bits = 0;
@@ -1586,12 +1638,12 @@ static inline int feistel_half_bits_for(uint64_t domain)
     return bits / 2;
 }
 
-/* Berechnet ein fixes [offset, offset+size)-Unterfenster innerhalb von
- * ctx->buf/ctx->size, einmalig aus ctx->seed abgeleitet (siehe
- * STRESS_WINDOW_BYTES-Kommentar oben). Row-aligned, damit die
- * row-basierten Tests (Hammer, BankConfl, RowCross) sauber in Rows
- * rechnen koennen. Faellt auf den kompletten Puffer zurueck falls dieser
- * kleiner als das gewuenschte Fenster ist (z.B. kleine Sandbox-Parameter). */
+/* Computes a fixed [offset, offset+size) subwindow inside ctx->buf/
+ * ctx->size, derived once from ctx->seed (see the STRESS_WINDOW_BYTES
+ * comment above). Row-aligned so that the row-based tests (Hammer,
+ * BankConfl, RowCross) can compute cleanly in rows. Falls back to the
+ * complete buffer if that is smaller than the desired window (e.g. small
+ * sandbox parameters). */
 static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
                                    size_t *out_offset, size_t *out_size)
 {
@@ -1599,8 +1651,8 @@ static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
     if (win > ctx->size) win = ctx->size;
 
     size_t max_start = ctx->size - win;
-    /* mix64() statt ctx->seed direkt: sonst liegen die Fenster zweier
-     * Passes nur rund 200 KiB auseinander (siehe mix64()-Kommentar). */
+    /* mix64() instead of ctx->seed directly: otherwise the windows of two
+     * passes are only about 200 KiB apart (see the mix64() comment). */
     size_t offset = (max_start > 0)
                   ? (size_t)(mix64(ctx->seed) % (uint64_t)max_start) : 0;
     offset -= offset % DRAM_ROW;
@@ -1609,21 +1661,21 @@ static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
     *out_size   = win;
 }
 
-/* Wahrscheinliche Ursache + moegliche Loesung pro Test — Spiegel der README-
- * Tabelle "Was der Test-Name bei einem Fehler verraet", damit man das nicht
- * mehr manuell nachschlagen muss. Exakter String-Vergleich (keine Prefix-
- * Heuristik), da z.B. "Hammer" sonst faelschlich auf "HammerStorm" matchen
- * wuerde. Sub-Varianten (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) sind deshalb
- * explizit mit aufgefuehrt statt ueber Prefix abgeleitet.
+/* Likely cause + possible fix per test - a mirror of the README table "What
+ * the test name reveals about an error", so that it no longer has to be
+ * looked up manually. Exact string comparison (no prefix heuristic), since
+ * e.g. "Hammer" would otherwise wrongly match "HammerStorm". Sub-variants
+ * (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) are therefore listed explicitly
+ * instead of derived via a prefix.
  *
- * Loesung ist in 3 Unterkategorien aufgeteilt:
- *   timings    - welche Timing(s) ggf. Schuld sind
- *   voltages   - welche Spannungen ggf. angepasst werden koennen
- *   misc       - Sonstiges (FCLK, Kuehlung, etc.)
+ * The fix is split into 3 subcategories:
+ *   timings    - which timing(s) may be at fault
+ *   voltages   - which voltages can possibly be adjusted
+ *   misc       - other things (FCLK, cooling, etc.)
  *
- * Eine vierte Kategorie "resistance" (RTT/ProcODT etc.) gab es zwischenzeitlich,
- * wurde aber wieder entfernt -- zu individuell vom jeweiligen Board/IC
- * abhaengig, um dafuer sinnvolle pauschale Vorschlaege zu machen. */
+ * A fourth category "resistance" (RTT/ProcODT etc.) existed for a while but
+ * was removed again -- too dependent on the individual board/IC to make
+ * useful blanket suggestions for it. */
 typedef struct {
     const char *name;
     const char *cause;
@@ -1639,10 +1691,10 @@ static const DiagEntry DIAGNOSIS[] = {
     { "PtrChase",     "Latency marginal",
                        "tCL +2 / tRCD +1",
                        "VDD(Q) +0.02V", "" },
-    /* v0.8.0: SSOStorm loggt statt des Testnamens den Namen der aktiven
-     * Musterphase -- die vier Muster zeigen unterschiedliche Ursachen an
-     * (Schaltstrom vs. Uebersprechen vs. DBI-Schwelle). Gleiches Vorgehen
-     * wie bei TwoLaneHi/Lo und SeqStormInv. */
+    /* v0.8.0: SSOStorm logs the name of the active pattern phase instead of
+     * the test name -- the four patterns indicate different causes
+     * (switching current vs. crosstalk vs. DBI threshold). Same approach as
+     * with TwoLaneHi/Lo and SeqStormInv. */
     { "SSOSolid",     "Signal integrity - all DQ lines switching simultaneously (SSO)",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
@@ -1694,10 +1746,10 @@ static const DiagEntry DIAGNOSIS[] = {
     { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
-    /* v0.8.1: CCDCross faellt nur auf Mehr-CCD-CPUs an und zeigt dort den
-     * laengsten Coherency-Pfad (CCD -> IOD -> CCD). Ein Fehler hier bei
-     * gleichzeitig sauberen uebrigen FCLK-Tests deutet auf den IOD-Anteil
-     * statt auf den Fabric-Takt allgemein -- daher zusaetzlich VDDIO_MEM. */
+    /* v0.8.1: CCDCross only applies to multi-CCD CPUs and exercises the
+     * longest coherency path there (CCD -> IOD -> CCD). An error here with
+     * the remaining FCLK tests clean points at the IOD share rather than at
+     * the fabric clock in general -- hence VDDIO_MEM in addition. */
     { "CCDCross",     "FCLK/IOD marginal - cross-CCD coherency path unstable",
                        "",
                        "SoC Voltage +/-0.02V, VDDIO_MEM +0.02V",
@@ -1711,10 +1763,10 @@ static const DiagEntry DIAGNOSIS[] = {
     { "RefreshStr",   "Retention (temperature-dependent)",
                        "tREFI -5000",
                        "", "Lower RAM temperature (airflow)" },
-    /* v0.8.1: SoakRetain trifft dieselbe Achse wie RefreshStr, aber auf der
-     * Sekundenskala. Ein Fehler hier bei sauberem RefreshStr heisst: die
-     * Refresh-Fenster stimmen, tREFI ist nur insgesamt zu weit gedehnt --
-     * deshalb ein deutlich groesserer tREFI-Schritt als dort. */
+    /* v0.8.1: SoakRetain hits the same axis as RefreshStr, but on the second
+     * scale. An error here with RefreshStr clean means: the refresh windows
+     * are fine, tREFI is merely stretched too far overall -- hence a
+     * considerably larger tREFI step than there. */
     { "SoakRetain",   "Retention over seconds - tREFI stretched too far for weak cells",
                        "tREFI -10000 (or back to 32768)",
                        "VDD +0.02V", "Lower RAM temperature (airflow)" },
@@ -1774,9 +1826,9 @@ static const char *diagnose_cause(const char *name)
     return "Unknown test - see README for details";
 }
 
-/* Liefert den Diagnose-Eintrag fuer name, oder NULL wenn nicht gefunden.
- * Leere Felder ("") stehen fuer "noch nicht befuellt" - der Aufrufer zeigt
- * dafuer "-" an statt einer leeren Zeile. */
+/* Returns the diagnosis entry for name, or NULL if not found. Empty fields
+ * ("") mean "not filled in yet" - the caller displays "-" for those instead
+ * of an empty line. */
 static const DiagEntry *diagnose_lookup(const char *name)
 {
     for (size_t i = 0; i < NUM_DIAGNOSIS; i++)
@@ -1790,10 +1842,10 @@ static const char *dash_if_empty(const char *s)
     return (s && s[0]) ? s : "-";
 }
 
-/* Formatiert einen GB/s-Wert mit ',' statt '.' als Dezimaltrennzeichen fuer
- * die Ergebnis-CSV (deutsches Zahlenformat, passend zum ';'-Separator).
- * snprintf() selbst bleibt locale-unabhaengig (verwendet immer '.'), daher
- * hier ein simpler Nachbearbeitungsschritt statt setlocale(). */
+/* Formats a GB/s value with ',' instead of '.' as the decimal separator for
+ * the result CSV (German number format, matching the ';' separator).
+ * snprintf() itself stays locale-independent (always uses '.'), hence a
+ * simple post-processing step here instead of setlocale(). */
 static void format_speed_de_csv(double gbps, char *out, size_t outsz)
 {
     snprintf(out, outsz, "%.1f", gbps);
@@ -1838,17 +1890,16 @@ static void log_error(int tid, const char *name, uint64_t off,
         const char *voltages   = diag ? dash_if_empty(diag->voltages)   : "-";
         const char *misc       = diag ? dash_if_empty(diag->misc)       : "-";
 
-        /* v5.5: stdout explizit flushen, BEVOR wir auf stderr schreiben --
-         * stellt sicher, dass ein evtl. noch unter dem Mutex haengender,
-         * aber noch nicht an die Konsole durchgereichter Rest der letzten
-         * Fortschrittszeile (print_progress() haelt denselben g_mutex)
-         * garantiert vollstaendig geschrieben ist, bevor der [FAIL]-Block
-         * folgt. */
+        /* v5.5: flush stdout explicitly BEFORE we write to stderr --
+         * makes sure that any remainder of the last progress line still
+         * pending under the mutex but not yet passed through to the console
+         * (print_progress() holds the same g_mutex) is guaranteed to be
+         * written completely before the [FAIL] block follows. */
         fflush(stdout);
-        /* v5.13: Offset/Expect/Got sind Rohdaten fuer die Fehlersuche und
-         * standardmaessig ausgeblendet (siehe g_expert_mode oben) - Cause/
-         * Fix bleiben davon unberuehrt immer sichtbar, da das die eigentlich
-         * hilfreiche, direkt verwertbare Information ist. */
+        /* v5.13: offset/expect/got are raw data for troubleshooting and
+         * hidden by default (see g_expert_mode above) - cause/fix stay
+         * visible regardless, since that is the actually helpful, directly
+         * actionable information. */
         fprintf(stderr,
                 "\n\033[1;31m"
                 "[FAIL] First error detected! Stopping all threads.\n"
@@ -1903,39 +1954,38 @@ static void flush_buffer(const uint8_t *buf, size_t size)
 /* -------------------------------------------------------------------------
  * Progress display
  * ---------------------------------------------------------------------- */
-/* v5.5: `aborted` unterscheidet den ganz normalen Live-Fortschritt (in-place
- * per \r aktualisiert) von der abschliessenden Meldung, wenn ein Test durch
- * einen Fehler VOR Ablauf von test_secs gestoppt wurde. Ohne diese
- * Unterscheidung sah die letzte Zeile eines abgebrochenen Tests aus wie ein
- * fast identisches Duplikat der letzten Live-Zeile (z.B. 37% -> 38%) -
- * laut User-Feedback verwirrend, da es wie ein Glitch statt eines bewussten
- * Abbruchs wirkte.
+/* v5.5: `aborted` distinguishes the perfectly normal live progress (updated
+ * in place via \r) from the closing message when a test was stopped by an
+ * error BEFORE test_secs elapsed. Without that distinction the last line of
+ * an aborted test looked like an almost identical duplicate of the last
+ * live line (e.g. 37% -> 38%) - confusing per user feedback, since it
+ * looked like a glitch instead of a deliberate abort.
  *
- * g_mutex schuetzt hier zusaetzlich die eigentliche Konsolenausgabe: log_error()
- * haelt beim Schreiben des [FAIL]-Blocks (auf stderr) denselben Mutex.
- * Vorher konnte ein Worker-Thread mitten in log_error() drucken, waehrend
- * der Haupt-Thread parallel per \r die Fortschrittszeile (auf stdout)
- * ueberschrieb - beide Schreibzugriffe liefen unsynchronisiert auf dasselbe
- * Konsolenfenster, das Ergebnis war wirr verschraenkter Text (auf Windows
- * beobachtet, siehe User-Report). Mit gemeinsamem Mutex kann immer nur
- * einer der beiden Schreiber gleichzeitig aktiv sein. */
-/* v5.9: `test_errors` ist die Fehlerzahl NUR des gerade laufenden Tests
- * (g_errors - errors_before_test im Aufrufer), nicht mehr das globale,
- * ueber den gesamten Lauf aufsummierte g_errors. Vorher zeigte die Live-
- * Anzeige nach dem ersten Fehler irgendeines Tests "Errors: 1" bei JEDEM
- * nachfolgenden Test weiter an, obwohl dieser selbst noch fehlerfrei lief
- * - verwirrend, weil es wie ein bereits laufender Fehler im aktuellen Test
- * aussah statt eines vergangenen. Die Gesamtfehlerzahl ueber den ganzen
- * Lauf steht weiterhin korrekt in der RESULTS-Box am Programmende (nutzt
- * dort direkt g_errors, siehe main()). */
+ * g_mutex additionally protects the actual console output here: log_error()
+ * holds the same mutex while writing the [FAIL] block (to stderr).
+ * Previously a worker thread could print in the middle of log_error() while
+ * the main thread overwrote the progress line (on stdout) via \r in
+ * parallel - both writes ran unsynchronized onto the same console window,
+ * the result was confusingly interleaved text (observed on Windows, see
+ * user report). With a shared mutex only one of the two writers can ever be
+ * active at a time. */
+/* v5.9: `test_errors` is the error count of ONLY the currently running test
+ * (g_errors - errors_before_test in the caller), no longer the global
+ * g_errors accumulated over the whole run. Previously the live display kept
+ * showing "Errors: 1" for EVERY subsequent test after the first error of
+ * any test, even though that test itself was still running error-free -
+ * confusing, because it looked like an error already occurring in the
+ * current test instead of a past one. The total error count over the whole
+ * run is still correct in the RESULTS box at the end of the program (it
+ * uses g_errors directly there, see main()). */
 static void print_progress(int pass, int total_passes, const char *test,
                             double elapsed, double total_secs, double gbps,
                             int aborted, uint64_t test_errors)
 {
     int pct = (total_secs > 0) ? (int)(elapsed / total_secs * 100.0) : 0;
     if (pct > 100) pct = 100;
-    /* pct/5 ging bei 20 Zeichen glatt auf; bei 12 Zeichen (100/12 = 8.33)
-     * rundet reines pct/N zu ungleichmaessig, daher ueber pct*WIDTH/100. */
+    /* pct/5 divided evenly at 20 characters; at 12 characters (100/12 = 8.33)
+     * plain pct/N rounds too unevenly, hence via pct*WIDTH/100. */
     int bar = pct * PROGRESS_BAR_WIDTH / 100;
     int remaining = (int)(total_secs - elapsed);
     if (remaining < 0) remaining = 0;
@@ -1976,12 +2026,11 @@ static uint64_t test_random(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
         for (i = 0; i < n; i++) {
-            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer).
-             * Maskiert statt jedes Wort, da hier ein Einzelschritt nur ein
-             * 8-Byte-Wort umfasst - ungemaskert wuerde der clock_gettime()-
-             * Aufruf in deadline_passed() den Test dominieren. 0xFFFF =
-             * alle 512 KiB ein Check, weit unterhalb jeder relevanten
-             * Overshoot-Toleranz. */
+            /* C-11: mid-loop deadline check (pattern as in test_rowhammer).
+             * Masked instead of every word, since a single step here covers
+             * only one 8-byte word - unmasked, the clock_gettime() call in
+             * deadline_passed() would dominate the test. 0xFFFF = one check
+             * every 512 KiB, far below any relevant overshoot tolerance. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -2018,9 +2067,9 @@ random_done:;
 /* --- 6. Row Hammer -------------------------------------------------------- */
 static uint64_t test_rowhammer(ThreadCtx *ctx)
 {
-    /* v5.0: fixes STRESS_WINDOW_BYTES-Fenster statt Sweep durch ctx->size
-     * (siehe Kommentar bei der Konstante) - deutlich hoehere Wiederholrate
-     * pro Row innerhalb von test_secs. */
+    /* v5.0: fixed STRESS_WINDOW_BYTES window instead of a sweep through
+     * ctx->size (see the comment at the constant) - considerably higher
+     * repetition rate per row within test_secs. */
     size_t win_off, win_size;
     compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint8_t *wbuf = ctx->buf + win_off;
@@ -2033,14 +2082,14 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
         size_t start = (iter * 3) % (rows - 2);
         uint64_t bytes_iter = 0;
         for (size_t r = start; r + 2 < rows && !g_stop; r++) {
-            /* Check deadline between rows — avoids overshooting by minutes.
-             * Bugfix: bytes_iter zaehlt bereits real gelesene/geschriebene
-             * Bytes dieses (unvollstaendigen) Sweeps - vor dem fruehen
-             * Ausstieg noch in g_bytes_done eintragen, sonst geht die
-             * geleistete Arbeit spurlos verloren. Bei kurzen Testzeiten
-             * (Zeit/Test reicht nicht fuer einen kompletten Sweep durchs
-             * Stress-Fenster) blieb g_bytes_done dadurch bei exakt 0 stehen
-             * -> Hammer zeigte 0.0 GB/s statt der real erreichten Bandbreite. */
+            /* Check deadline between rows - avoids overshooting by minutes.
+             * Bugfix: bytes_iter already counts the bytes really read/
+             * written in this (incomplete) sweep - add it to g_bytes_done
+             * before the early exit, otherwise the work performed is lost
+             * without a trace. With short test times (time/test not enough
+             * for a complete sweep through the stress window) g_bytes_done
+             * stayed at exactly 0 because of this -> Hammer showed 0.0 GB/s
+             * instead of the bandwidth actually achieved. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto hammer_done;
@@ -2053,13 +2102,13 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
 
             for (size_t i = 0; i < words; i++) vict[i] = 0xFFFFFFFFFFFFFFFFULL;
             _mm_mfence();
-            /* Victim-Row aus dem Cache raeumen, bevor gehammert wird.
-             * Ohne diesen Flush bleiben die 4 KiB als dirty lines im L1/L2
-             * liegen (das Hammering beruehrt nur 2 Lines und verdraengt sie
-             * nicht), und die Verifikation weiter unten liest die
-             * Cache-Kopie zurueck statt der DRAM-Zelle. Ein Bitflip in der
-             * Zelle waere damit unsichtbar. Gemessen: ungeflusht 2,65 ns/Line
-             * nach 50000 Hammer-Reps, DRAM-Referenz 7,37 ns/Line. */
+            /* Evict the victim row from the cache before hammering. Without
+             * this flush the 4 KiB stay in L1/L2 as dirty lines (the
+             * hammering only touches 2 lines and does not evict them), and
+             * the verification further below reads back the cache copy
+             * instead of the DRAM cell. A bit flip in the cell would thus be
+             * invisible. Measured: unflushed 2.65 ns/line after 50000 hammer
+             * reps, DRAM reference 7.37 ns/line. */
             flush_buffer((const uint8_t *)vict, DRAM_ROW);
             for (int h = 0; h < HAMMER_REPS / 10; h++) {
                 _mm_clflush((void*)agg1);
@@ -2076,12 +2125,12 @@ static uint64_t test_rowhammer(ThreadCtx *ctx)
                     err++;
                 }
             }
-            /* Victim-Write + Victim-Verify-Read (voller Row-Scan) plus die
-             * eigentlichen Hammer-Pulse. D-19: jeder Puls (clflush + Read auf
-             * agg1/agg2) holt eine volle 64-Byte-Cacheline vom DRAM, nicht
-             * nur die gelesenen 8 Byte - vorher mit 8 Byte/Puls angesetzt,
-             * Faktor 8 zu niedrig. Rein kosmetisch (Anzeige/CSV), keine
-             * Aenderung an Testlogik oder Fehlererkennung. */
+            /* Victim write + victim verify read (full row scan) plus the actual
+             * hammer pulses. D-19: every pulse (clflush + read on agg1/agg2)
+             * fetches a full 64-byte cache line from DRAM, not just the 8
+             * bytes read - previously accounted as 8 bytes/pulse, a factor
+             * of 8 too low. Purely cosmetic (display/CSV), no change to test
+             * logic or error detection. */
             bytes_iter += 2ULL * DRAM_ROW
                         + 2ULL * CACHE_LINE * (HAMMER_REPS / 10);
         }
@@ -2096,28 +2145,28 @@ hammer_done:;
 }
 
 /* --- 9. Row Cross ---------------------------------------------------------
- * Schreibt in Row A, liest sofort aus Row B — maximiert Row-Aktivierungen
- * (tRAS, tRC, tRRD). Wechselt Pattern und Abstände zwischen Iterationen.
- * Besonders effektiv bei engen tRRD_S/tRRD_L Timings.
+ * Writes into row A, reads immediately from row B - maximizes row
+ * activations (tRAS, tRC, tRRD). Rotates pattern and distances between
+ * iterations. Especially effective with tight tRRD_S/tRRD_L timings.
  *
- * Drei Korrekturen in dieser Fassung:
- *   - Abstände jetzt gerade (2/4/6/8 statt 1/2/4/8). Die Schreibschleife
- *     läuft in Zweierschritten, ungerade Abstände zeigten damit auf eine
- *     Row, die in diesem Durchgang nie beschrieben wurde -- die
- *     Precharge-Sonde traf Datenmüll statt eines definierten Musters.
- *   - Schreibrichtung absteigend. Bei aufsteigender Richtung war die
- *     Sonden-Row r+gap zum Zeitpunkt der Sonde noch gar nicht geschrieben;
- *     absteigend liegt dort das Muster dieses Durchgangs, und das
- *     Konfliktpaar hat damit ein definiertes Verhältnis zueinander.
- *   - Muster rotieren zwischen Solid-Paaren mit zeilenweiser Inversion
- *     (Worst Case für tRP: die Bitlines sind nach zu kurzem Precharge noch
- *     in Richtung der zuletzt aktivierten Row vorgespannt) und dem
- *     bisherigen Adressmuster, das reine Adressierungsfehler abdeckt.
+ * Three corrections in this version:
+ *   - Distances are now even (2/4/6/8 instead of 1/2/4/8). The write loop
+ *     runs in steps of two, so odd distances pointed at a row that was
+ *     never written in this pass -- the precharge probe hit garbage instead
+ *     of a defined pattern.
+ *   - Write direction descending. With an ascending direction the probe row
+ *     r+gap had not been written yet at the time of the probe; descending,
+ *     the pattern of this pass is there, and the conflict pair therefore has
+ *     a defined relation to each other.
+ *   - Patterns rotate between solid pairs with row-wise inversion (worst
+ *     case for tRP: after too short a precharge the bitlines are still
+ *     biased towards the row activated last) and the previous address
+ *     pattern, which covers pure addressing errors.
  * ---------------------------------------------------------------------- */
 
-/* phase 0-2: Solid-Muster, je nach Row-Parität invertiert -> benachbarte
- * geschriebene Rows tragen zueinander das Inverse. phase 3: das frühere
- * Adressmuster. */
+/* phase 0-2: solid patterns, inverted depending on row parity -> adjacent
+ * written rows carry the inverse of each other. phase 3: the earlier
+ * address pattern. */
 static inline uint64_t rowcross_word(uint64_t seed, size_t r, size_t i,
                                      int phase)
 {
@@ -2133,8 +2182,8 @@ static inline uint64_t rowcross_word(uint64_t seed, size_t r, size_t i,
 }
 static uint64_t test_rowcross(ThreadCtx *ctx)
 {
-    /* v5.0: fixes Fenster statt Sweep durch ctx->size, siehe
-     * STRESS_WINDOW_BYTES-Kommentar. */
+    /* v5.0: fixed window instead of a sweep through ctx->size, see the
+     * STRESS_WINDOW_BYTES comment. */
     size_t win_off, win_size;
     compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
@@ -2147,32 +2196,32 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
     size_t    words_per_row = DRAM_ROW / sizeof(uint64_t);
 
     do {
-        /* Wähle Abstände: 2, 4, 6, 8 Rows zwischen Write- und Read-Row.
-         * Gerade Werte, damit r+gap ebenfalls eine geschriebene Row ist
-         * (die Schleife schreitet in Zweierschritten). */
+        /* Choose distances: 2, 4, 6, 8 rows between write and read row.
+         * Even values so that r+gap is a written row as well (the loop
+         * advances in steps of two). */
         size_t gap = (size_t[]){2, 4, 6, 8}[iter % 4];
         if (gap >= rows) gap = 2;
 
         uint64_t seed = ctx->seed ^ (iter * 0xFEDCBA9876543210ULL);
         uint64_t bytes_iter = 0;
-        /* Nicht iter % 4: sonst wäre das Muster fest an den Abstand
-         * gekoppelt und es gäbe nur 4 statt 16 Kombinationen. */
+        /* Not iter % 4: otherwise the pattern would be tied firmly to the
+         * distance and there would be only 4 instead of 16 combinations. */
         int      phase = (int)((iter / 4) & 3);
 
-        /* Größter gerader Startindex mit r + gap < rows. */
+        /* Largest even start index with r + gap < rows. */
         size_t r_max = rows - gap - 1;
         r_max -= (r_max & 1);
 
-        /* Phase 1: Write every second row, immediately read the row at
-         * distance `gap` (1/2/4/8, rotierend pro Iteration)
-         * → zwingt den IMC zu häufigen Row-Precharge/Activate-Zyklen */
-        /* Absteigend (rr zählt hoch, r zählt herunter) -- size_t-sicher,
-         * ohne Unterlauf am unteren Ende. */
+        /* Phase 1: write every second row, immediately read the row at
+         * distance `gap` (1/2/4/8, rotating per iteration)
+         * -> forces the IMC into frequent row precharge/activate cycles */
+        /* Descending (rr counts up, r counts down) -- size_t-safe, without
+         * an underflow at the lower end. */
         for (size_t rr = 0; rr <= r_max && !g_stop; rr += 2) {
             size_t r = r_max - rr;
-            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer) -
-             * pro Row bereits substanzielle Arbeit (voller Row-Write +
-             * Precharge-Probe), daher ungemaskert wie beim Vorbild. */
+            /* C-11: mid-loop deadline check (pattern as in test_rowhammer) -
+             * already substantial work per row (full row write + precharge
+             * probe), hence unmasked as in the model. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto rowcross_done;
@@ -2184,9 +2233,9 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
             for (size_t i = 0; i < words_per_row; i++)
                 wr[i] = rowcross_word(seed, r, i, phase);
             _mm_mfence();
-            /* Write-Row ebenfalls raeumen: ohne das bleiben die 4 KiB im
-             * Cache, die Row wird real gar nicht geschlossen und der
-             * folgende Zugriff auf rd erzeugt keinen Precharge-Zyklus. */
+            /* Evict the write row as well: without this the 4 KiB stay in the
+             * cache, the row is never really closed and the following access
+             * to rd produces no precharge cycle. */
             flush_buffer((const uint8_t *)wr, DRAM_ROW);
 
             /* Immediately activate different row (forces precharge of r) */
@@ -2195,18 +2244,17 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
             (void)rd[0];
             _mm_mfence();
 
-            bytes_iter += DRAM_ROW + 8; /* Row-Write + 8-Byte Precharge-Probe */
+            bytes_iter += DRAM_ROW + 8; /* row write + 8-byte precharge probe */
         }
         flush_buffer(wbuf, win_size);
 
-        /* Phase 2: Verify what was written -- SPALTENWEISE.
+        /* Phase 2: verify what was written -- COLUMN-WISE.
          *
-         * Dieselbe Begründung wie bei BankConfl: zeilenweise sequentiell
-         * folgte nur 1 von 64 gelesenen Cachelines auf ein Activate, der
-         * Rest waren prefetch-gedeckte Row-Hits. Ein transienter
-         * tRCD-Lesefehler hatte damit nur 1/64 der Gelegenheiten. In
-         * Spaltenreihenfolge ist jeder Zugriff ein Row-Miss, bei
-         * unverändertem Lesevolumen. */
+         * Same rationale as in BankConfl: reading row-wise sequentially,
+         * only 1 out of 64 cache lines read followed an activate, the rest
+         * were prefetch-covered row hits. A transient tRCD read error thus
+         * had only 1/64 of the opportunities. In column order every access
+         * is a row miss, at an unchanged read volume. */
         {
             static const size_t LINES_PER_ROW = DRAM_ROW / CACHE_LINE;
             static const size_t CL_WORDS      = CACHE_LINE / sizeof(uint64_t);
@@ -2248,9 +2296,9 @@ rowcross_done:;
 }
 
 /* --- 10. Sequential Storm -------------------------------------------------
- * Non-temporal stores (bypass cache) gefolgt von normalen Reads.
- * Maximaler Durchsatzdruck auf den IMC — stresst tRFC, tREFI und den
- * Write-Buffer des IMC. NT-Stores zwingen alle Daten sofort ins DRAM.
+ * Non-temporal stores (bypass cache) followed by normal reads.
+ * Maximum throughput pressure on the IMC - stresses tRFC, tREFI and the
+ * write buffer of the IMC. NT stores force all data into DRAM immediately.
  * ---------------------------------------------------------------------- */
 static uint64_t test_seqstorm(ThreadCtx *ctx)
 {
@@ -2266,8 +2314,8 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
 
         /* Non-temporal sequential write — bypasses cache entirely */
         for (i = 0; i < n; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) wie bei
-             * test_random - Einzelschritt ist nur ein 8-Byte-Wort. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) as in
+             * test_random - a single step is only one 8-byte word. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -2279,14 +2327,14 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
         }
         _mm_sfence();
 
-        /* Normal sequential read — IMC must drain write buffer first.
-         * Die Daten wurden per _mm_stream_si64 geschrieben und haben den
-         * Cache bereits umgangen, ein Flush ist hier nicht noetig - der
-         * invertierte zweite Durchgang weiter unten kommt konsequenterweise
-         * auch ohne aus. Die frueher hier stehende Schleife lief zudem in
-         * 8-Byte-Schritten statt in Cacheline-Schritten und setzte damit 8x
-         * so viele clflush-Instruktionen ab wie noetig (gemessen: 3274 ms
-         * statt 415 ms ueber 256 MiB, Faktor 7,9). */
+        /* Normal sequential read - the IMC must drain the write buffer
+         * first. The data was written via _mm_stream_si64 and has already
+         * bypassed the cache, so a flush is not needed here - the inverted
+         * second pass further below consequently does without one as well.
+         * The loop that used to be here also ran in 8-byte steps instead of
+         * cache line steps and thus issued 8x as many clflush instructions
+         * as needed (measured: 3274 ms instead of 415 ms over 256 MiB, a
+         * factor of 7.9). */
         _mm_mfence();
 
         s = seed;
@@ -2347,10 +2395,11 @@ seqstorm_done:;
 }
 
 /* --- 11. Two Lane ----------------------------------------------------------
- * Zwei Hälften des Buffers werden mit verschränkten Patterns beschrieben
- * und gleichzeitig verifiziert. Stresst Dual-Channel-Interleave und die
- * Sub-Channel-Logik des DDR5-IMC (jeder DDR5-DIMM hat 2×32-bit Sub-Channels).
- * Deckt Fehler auf die nur bei simultaner Last auf beiden Channels auftreten.
+ * Two halves of the buffer are written with interleaved patterns and
+ * verified at the same time. Stresses the dual-channel interleave and the
+ * sub-channel logic of the DDR5 IMC (every DDR5 DIMM has 2x32-bit
+ * sub-channels). Uncovers errors that only appear under simultaneous load
+ * on both channels.
  * ---------------------------------------------------------------------- */
 static uint64_t test_twolane(ThreadCtx *ctx)
 {
@@ -2369,8 +2418,8 @@ static uint64_t test_twolane(ThreadCtx *ctx)
         /* Write both halves with complementary patterns */
         uint64_t sl = seed_lo, sh = seed_hi;
         for (i = 0; i < n; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - ein
-             * Einzelschritt verarbeitet nur je ein 8-Byte-Wort pro Haelfte. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - a single step
+             * processes only one 8-byte word per half. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -2455,15 +2504,15 @@ twolane_done:;
 
 
 /* --- 12. HammerStorm ------------------------------------------------------
- * Kombiniert Row-Hammer mit simultanen Random-Writes auf dem selben Buffer.
- * Ein Subthread hämmert Aggressor-Rows, der andere schreibt gleichzeitig
- * Random-Daten in den Rest des Buffers und verifiziert danach.
- * Der IMC muss Read-for-Ownership, Row-Aktivierungen und reguläre Writes
- * parallel schedulen — das ist der härteste IMC-Command-Queue-Stress.
- * Kein Disturbance-/Bitflip-Test (siehe D-06): Aggressor- und Victim-Zone
- * liegen in den oberen 25% bzw. unteren 75% des Buffers, physisch zu weit
- * auseinander für Row-Disturbance-Effekte. Das übernimmt Hammer (Test 21)
- * mit direkt benachbarten Aggressor/Victim-Rows.
+ * Combines row hammer with simultaneous random writes on the same buffer.
+ * One subthread hammers aggressor rows, the other writes random data into
+ * the rest of the buffer at the same time and verifies afterwards.
+ * The IMC has to schedule read-for-ownership, row activations and regular
+ * writes in parallel - that is the hardest IMC command queue stress.
+ * Not a disturbance/bit flip test (see D-06): the aggressor and victim
+ * zones live in the upper 25% and lower 75% of the buffer, physically too
+ * far apart for row disturbance effects. Hammer (test 21) covers that with
+ * directly adjacent aggressor/victim rows.
  * ---------------------------------------------------------------------- */
 
 typedef struct {
@@ -2478,20 +2527,20 @@ static void *hammerstorm_aggressor(void *arg)
     size_t        rows = h->size / DRAM_ROW;
     uint64_t      iter = 0;
 
-    /* v5.14 (Bugfix): dieser Subthread wird aus einem Framework-Thread heraus
-     * erzeugt, der in thread_worker() bereits per ram_set_thread_affinity()
-     * auf GENAU EINE logische CPU gepinnt wurde. Unter Linux erbt ein per
-     * pthread_create() erzeugter Thread die Affinitaetsmaske des erzeugenden
-     * Threads -- der Aggressor landete dadurch zwangsweise auf derselben
-     * logischen CPU wie sein Parent. Beide liefen dann nicht parallel,
-     * sondern wurden vom Scheduler im Millisekundentakt gegeneinander
-     * getauscht, was die Hammer-Rate grob halbierte und den beabsichtigten
-     * "Hammering UND Victim-Writes gleichzeitig"-Charakter des Tests
-     * aufhob. Maske hier daher zurueck auf alle CPUs, damit der Scheduler
-     * Parent und Aggressor auf verschiedene logische CPUs legen kann.
-     * NICHT auf eine feste CPU pinnen: bei nthreads == ncpus sind bereits
-     * alle logischen CPUs von Framework-Threads belegt, eine feste Wahl
-     * wuerde nur eine andere Kollision erzwingen. */
+    /* v5.14 (bugfix): this subthread is created from a framework thread that
+     * has already been pinned to EXACTLY ONE logical CPU in thread_worker()
+     * via ram_set_thread_affinity(). On Linux a thread created via
+     * pthread_create() inherits the affinity mask of the creating thread --
+     * the aggressor therefore inevitably ended up on the same logical CPU as
+     * its parent. The two then did not run in parallel but were swapped
+     * against each other by the scheduler every few milliseconds, which
+     * roughly halved the hammer rate and removed the intended "hammering AND
+     * victim writes at the same time" character of the test. The mask is
+     * therefore reset to all CPUs here so that the scheduler can place
+     * parent and aggressor on different logical CPUs.
+     * Do NOT pin to a fixed CPU: at nthreads == ncpus all logical CPUs are
+     * already occupied by framework threads, a fixed choice would only force
+     * a different collision. */
     ram_clear_thread_affinity();
 
     if (rows < 3) return NULL;
@@ -2560,11 +2609,11 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
 
         /* Write victim zone */
         for (i = 0; i < n_victim; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). Label liegt
-             * bewusst VOR dem pthread_join() unten, nicht direkt vor
-             * "ctx->errors += err" - der Aggressor-Subthread muss bei jedem
-             * Ausstieg sauber gestoppt und eingesammelt werden, sonst haengt
-             * er verwaist weiter. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF). The label sits
+             * deliberately BEFORE the pthread_join() below, not directly
+             * before "ctx->errors += err" - the aggressor subthread has to
+             * be stopped and collected cleanly on every exit, otherwise it
+             * keeps running orphaned. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -2594,9 +2643,10 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Victim-Write + Victim-Verify (Aggressor-Subthread-Pulses laufen
-         * asynchron im Hintergrund und werden hier bewusst nicht mitgezaehlt,
-         * da sie nicht deterministisch pro Iteration quantifizierbar sind). */
+        /* Victim write + victim verify (aggressor subthread pulses run
+         * asynchronously in the background and are deliberately not counted
+         * here, since they cannot be quantified deterministically per
+         * iteration). */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 hammerstorm_done:
@@ -2610,21 +2660,21 @@ hammerstorm_done:
 }
 
 /* --- 13. CacheEvict --------------------------------------------------------
- * Schreibt mehr Daten als der LLC fassen kann ohne explizites clflush.
- * Der Cache verdrängt sich selbst durch Kapazitätsüberschreitung (eviction).
- * Der IMC bekommt dadurch organische, unvorhersehbare Write-Back-Bursts
- * zu undefinierten Zeitpunkten — genau das was beim normalen Gaming/Workload
- * passiert, aber mit kontrollierten Patterns zum Verifizieren.
- * Deckt Fehler auf die nur unter realistischer mixed-workload Last auftreten.
- * VORAUSSETZUNG, nicht zur Laufzeit geprueft (D-09): Fenster A und B muessen
- * je groesser als der LLC sein, sonst evicted Fenster B in Phase 2 Fenster A
- * gar nicht erst, und Phase 3 liest A aus dem Cache statt aus dem DRAM
- * zurueck - Fehler waeren dann weiterhin echt (keine False Positives), der
- * Test verliert aber seine eigentliche Wirkung. Kritisch bei kleinem
- * RAM%-Anteil oder vielen Threads (kleinerer Puffer pro Thread => kleineres
- * Fenster je Haelfte). Bei typischer Nutzung (grosser Puffer, wenige Threads)
- * unproblematisch, siehe compute_stress_window()-Pendant bei den row-
- * basierten Tests fuer denselben Gedanken.
+ * Writes more data than the LLC can hold, without an explicit clflush.
+ * The cache evicts itself by exceeding its capacity. This gives the IMC
+ * organic, unpredictable write-back bursts at undefined points in time -
+ * exactly what happens during normal gaming/workloads, but with controlled
+ * patterns for verification.
+ * Uncovers errors that only appear under a realistic mixed-workload load.
+ * PRECONDITION, not checked at runtime (D-09): windows A and B must each be
+ * larger than the LLC, otherwise window B does not evict window A in phase 2
+ * in the first place, and phase 3 reads A back from the cache instead of
+ * from DRAM - errors would then still be real (no false positives), but the
+ * test loses its actual effect. Critical with a small RAM% share or many
+ * threads (smaller buffer per thread => smaller window per half). With
+ * typical usage (large buffer, few threads) unproblematic, see the
+ * compute_stress_window() counterpart at the row-based tests for the same
+ * thought.
  * ---------------------------------------------------------------------- */
 static uint64_t test_cacheevict(ThreadCtx *ctx)
 {
@@ -2632,10 +2682,10 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    /* Split buffer into two windows. Voraussetzung: jedes Fenster > LLC
-     * (typ. 32-64 MiB), wird hier nicht geprueft (D-09, siehe Funktions-
-     * kommentar oben). Writing window A while window B is being read forces
-     * organic evictions. */
+    /* Split buffer into two windows. Precondition: every window > LLC
+     * (typ. 32-64 MiB), not checked here (D-09, see the function comment
+     * above). Writing window A while window B is being read forces organic
+     * evictions. */
     size_t half = n / 2;
     uint64_t *winA = p;
     uint64_t *winB = p + half;
@@ -2649,7 +2699,7 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
         /* Phase 1: Write A with known pattern (no flush — let cache fill) */
         uint64_t s = seed_a;
         for (i = 0; i < half; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+            /* C-11: mid-loop deadline check, masked (0xFFFF). */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -2736,25 +2786,25 @@ cacheevict_done:;
 }
 
 /* --- 14. RefreshStress -----------------------------------------------------
- * Stresst den DRAM-Refresh-Mechanismus gezielt.
- * Strategie: Buffer vollschreiben, dann busy-wait an drei realen
- * tREFI-Schwellwerten (30000/50000/65535 nCK, umgerechnet ueber die
- * erkannte oder eingegebene Speicherfrequenz -- siehe
- * compute_refresh_intervals() und ram_busy_wait_ns() weiter oben; v0.6.2,
- * vorher feste 7.8-62.4 us ohne Bezug zur realen nCK-Zeitachse).
- * Dann sofort lesen. Wenn tREFI zu aggressiv eingestellt ist oder der
- * IMC Refresh-Zyklen unter Last überspringt, korrumpieren Zellen die
- * nahe an ihrer Retentionsgrenze sind.
- * Zusätzlich: mehrfach invertieren zwischen Refresh-Fenstern — maximiert
- * die Wahrscheinlichkeit dass eine schwache Zelle beim falschen Zustand
- * erwischt wird wenn der Refresh ausbleibt.
+ * Stresses the DRAM refresh mechanism deliberately.
+ * Strategy: fill the buffer, then busy-wait at three real tREFI thresholds
+ * (30000/50000/65535 nCK, converted via the detected or entered memory
+ * frequency -- see compute_refresh_intervals() and ram_busy_wait_ns()
+ * further above; v0.6.2, previously fixed 7.8-62.4 us with no relation to
+ * the real nCK time axis).
+ * Then read immediately. If tREFI is set too aggressively or the IMC skips
+ * refresh cycles under load, cells close to their retention limit get
+ * corrupted.
+ * On top of that: invert several times between refresh windows - maximizes
+ * the probability that a weak cell is caught in the wrong state when the
+ * refresh fails to arrive.
  * ---------------------------------------------------------------------- */
 static uint64_t test_refreshstress(ThreadCtx *ctx)
 {
-    /* v5.0: REFRESH_WINDOW_BYTES statt ctx->size - siehe Kommentar bei der
-     * Konstante. Ohne Cap dauert memset()/Invertierung bei grossem Puffer
-     * selbst schon zig-hunderte ms, die wenige-Mikrosekunden-Wartefenster
-     * gehen dagegen im Rauschen unter. */
+    /* v5.0: REFRESH_WINDOW_BYTES instead of ctx->size - see the comment at
+     * the constant. Without the cap, memset()/inversion alone already takes
+     * many hundreds of ms with a large buffer, while the few-microsecond
+     * wait windows drown in the noise. */
     size_t win_off, win_size;
     compute_stress_window(ctx, REFRESH_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
@@ -2762,10 +2812,10 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
     size_t    n    = win_size / sizeof(uint64_t);
     uint64_t  err  = 0, iter = 0;
 
-    /* v0.6.2: reale nCK-basierte tREFI-Schwellwerte statt fixer Zeitwerte,
-     * siehe compute_refresh_intervals() weiter oben (dort auch die
-     * ausfuehrliche Begruendung fuer 30000/50000/65535 nCK). Wird einmalig
-     * in main() befuellt, bevor die Testthreads starten. */
+    /* v0.6.2: real nCK-based tREFI thresholds instead of fixed time values,
+     * see compute_refresh_intervals() further above (which also holds the
+     * detailed rationale for 30000/50000/65535 nCK). Filled once in main()
+     * before the test threads start. */
     const long *refresh_ns  = g_refresh_intervals_ns;
     const int   n_intervals = g_refresh_n_intervals;
 
@@ -2787,23 +2837,25 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
 
         /* Invert in-place (forces charge pump activity during refresh window) */
         for (i = 0; i < n; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - win_size ist
-             * ohnehin auf REFRESH_WINDOW_BYTES (4 MiB) begrenzt, ungemaskert
-             * wuerde der zusaetzliche clock_gettime()-Overhead die fuer
-             * diesen Test wichtige tREFI-Ausrichtung der Busy-Waits verzerren. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - win_size is
+             * limited to REFRESH_WINDOW_BYTES (4 MiB) anyway, and unmasked
+             * the additional clock_gettime() overhead would distort the
+             * tREFI alignment of the busy waits that matters for this
+             * test. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto refreshstress_done;
             }
             p[i] = ~p[i];
-            bytes_iter += 2 * sizeof(uint64_t); /* Read + Write pro Wort */
+            bytes_iter += 2 * sizeof(uint64_t); /* read + write per word */
         }
         _mm_mfence();
-        /* Ohne Flush liest die Verifikation weiter unten aus dem Cache:
-         * REFRESH_WINDOW_BYTES ist 4 MiB pro Thread, das Gesamtarbeitsset
-         * passt auf X3D-CPUs komplett in den LLC. mfence verdraengt nichts.
-         * Phase 2 (unten, nach dem zweiten Wait) macht das bereits richtig. */
+        /* Without a flush the verification further below reads from the
+         * cache: REFRESH_WINDOW_BYTES is 4 MiB per thread, and on X3D CPUs
+         * the total working set fits entirely into the LLC. mfence evicts
+         * nothing. Phase 2 (below, after the second wait) already does this
+         * correctly. */
         flush_buffer(wbuf, win_size);
 
         /* Wait again at boundary */
@@ -2862,8 +2914,8 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Test ist bewusst durch den Busy-Wait ausgebremst - niedrige GB/s
-         * hier sind erwartet, kein Bug. */
+        /* The test is deliberately slowed down by the busy wait - low GB/s
+         * here are expected, not a bug. */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 refreshstress_done:;
@@ -2873,44 +2925,43 @@ refreshstress_done:;
 }
 
 /* --- SoakRetain (v0.8.1) ---------------------------------------------------
- * Echte Retention ueber Sekunden statt Mikrosekunden.
+ * Real retention over seconds instead of microseconds.
  *
- * Abgrenzung zu RefreshStr: der wartet an realen tREFI-Schwellen, also
- * durchgehend unter 30 us (siehe compute_refresh_intervals()). Damit misst er
- * die Refresh-FENSTER-Ausrichtung. Eine Zelle, die ihre Ladung erst nach
- * mehreren hundert Millisekunden verliert, wird davon nie erwischt -- genau
- * das ist aber der Fehlermodus, der bei aggressiv angehobenem tREFI
- * (65535 nCK ist auf AM5 verbreitet) auftritt: der Refresh kommt zwar noch,
- * nur zu selten fuer die schwaechsten Zellen.
+ * Distinction from RefreshStr: that one waits at real tREFI thresholds, so
+ * consistently below 30 us (see compute_refresh_intervals()). It therefore
+ * measures the refresh WINDOW alignment. A cell that only loses its charge
+ * after several hundred milliseconds is never caught by it -- but that is
+ * exactly the failure mode that appears with an aggressively raised tREFI
+ * (65535 nCK is common on AM5): the refresh still arrives, just too rarely
+ * for the weakest cells.
  *
- * Ablauf pro Iteration: Muster schreiben, flushen (die Daten MUESSEN im DRAM
- * liegen, sonst prueft die Verifikation den Cache), mehrere Sekunden nicht
- * anfassen, verifizieren.
+ * Sequence per iteration: write the pattern, flush (the data MUST be in
+ * DRAM, otherwise the verification checks the cache), leave it untouched
+ * for several seconds, verify.
  *
- * ROLLENTEILUNG, nicht wegoptimieren: waehrend der Ruhephase wuerde ein Test,
- * bei dem alle Threads gleichzeitig soaken, den kompletten Speicher
- * stilllegen -- die Module kuehlen dabei ab, und Retention ist stark
- * temperaturabhaengig. Der Test wuerde sich seine eigene Fehlerbedingung
- * wegnehmen. Deshalb soaken pro Iteration nur die Threads mit gerader
- * (thread_id + iter)-Summe, die uebrigen fluten waehrenddessen ihren eigenen
- * Puffer und halten die Ranks warm. Die Rollen wechseln jede Iteration, damit
- * jeder Puffer abwechselnd geprueft und beheizt wird.
+ * ROLE SPLIT, do not optimize away: during the rest phase, a test in which
+ * all threads soak at the same time would idle the entire memory -- the
+ * modules cool down while doing so, and retention is strongly temperature
+ * dependent. The test would take away its own error condition. Therefore
+ * only the threads with an even (thread_id + iter) sum soak per iteration,
+ * while the others flood their own buffer and keep the ranks warm. The roles
+ * swap every iteration so that every buffer is alternately checked and
+ * heated.
  *
- * Bewusst OHNE Barriere zwischen den Threads (gleiche Begruendung wie bei
- * LoadStep, siehe dort und bei test_sharingstorm()): die Threads starten eine
- * Iteration ohnehin naeherungsweise gleichzeitig, und die Soak-Dauer ist ein
- * fester Wanduhr-Wert. Ein Versatz von einigen Millisekunden verkuerzt
- * hoechstens die thermische Ueberlappung -- er kann keinen False Positive
- * erzeugen, da jeder Thread ausschliesslich in seinem eigenen ctx->buf
- * arbeitet.
+ * Deliberately WITHOUT a barrier between the threads (same rationale as in
+ * LoadStep, see there and at test_sharingstorm()): the threads start an
+ * iteration approximately at the same time anyway, and the soak duration is
+ * a fixed wall clock value. An offset of a few milliseconds at most
+ * shortens the thermal overlap -- it cannot produce a false positive, since
+ * every thread works exclusively in its own ctx->buf.
  *
- * Die Muster wechseln pro Iteration zwischen beiden Polaritaeten (0xFF/0x00)
- * und beiden Schachbrett-Phasen. Welcher Logikpegel "entladen" bedeutet,
- * haengt davon ab, ob die Zelle als True- oder Anti-Cell verdrahtet ist --
- * das ist von aussen nicht erkennbar, also muessen beide Richtungen laufen.
+ * The patterns alternate per iteration between both polarities (0xFF/0x00)
+ * and both checkerboard phases. Which logic level means "discharged"
+ * depends on whether the cell is wired as a true or anti cell -- that
+ * cannot be told from the outside, so both directions have to run.
  * ---------------------------------------------------------------------- */
-#define SOAK_MAX_SECS  4.0    /* Obergrenze einer einzelnen Ruhephase       */
-#define SOAK_MIN_SECS  0.20   /* darunter lohnt der Durchlauf nicht         */
+#define SOAK_MAX_SECS  4.0    /* upper bound of a single rest phase         */
+#define SOAK_MIN_SECS  0.20   /* below this the pass is not worth it        */
 #define SOAK_PHASES    4
 
 static inline uint64_t soak_word(int phase)
@@ -2936,12 +2987,12 @@ static uint64_t test_soakretain(ThreadCtx *ctx)
         size_t   i;
         int      phase   = (int)(iter % SOAK_PHASES);
         uint64_t val     = soak_word(phase);
-        /* Rolle wechselt pro Iteration, damit jeder Puffer abwechselnd
-         * geprueft und als Heizung benutzt wird. */
+        /* The role swaps per iteration so that every buffer is alternately
+         * checked and used as a heater. */
         int      is_soaker = (((ctx->thread_id + (int)iter) & 1) == 0);
 
         if (is_soaker) {
-            /* Phase 1: Muster schreiben und in den DRAM zwingen. */
+            /* Phase 1: write the pattern and force it into DRAM. */
             for (i = 0; i < n; i++) {
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -2954,9 +3005,9 @@ static uint64_t test_soakretain(ThreadCtx *ctx)
             flush_buffer(ctx->buf, ctx->size);
             _mm_mfence();
 
-            /* Phase 2: Ruhe. KEIN Zugriff auf ctx->buf -- das ist der Test.
-             * Dauer an die Restlaufzeit gekoppelt: ein 4-s-Soak in einem
-             * 10-s-Sandboxlauf wuerde die Verifikation nie erreichen. */
+            /* Phase 2: rest. NO access to ctx->buf -- that is the test.
+             * Duration coupled to the remaining runtime: a 4 s soak in a
+             * 10 s sandbox run would never reach the verification. */
             double remain = ctx->use_deadline
                           ? deadline_remaining(&ctx->deadline) : SOAK_MAX_SECS;
             double soak   = remain / 4.0;
@@ -2964,12 +3015,12 @@ static uint64_t test_soakretain(ThreadCtx *ctx)
             if (soak >= SOAK_MIN_SECS) {
                 double until = now_secs() + soak;
                 while (!g_stop && now_secs() < until)
-                    usleep(20000);   /* schlafen, nicht spinnen: der Puffer
-                                      * soll ruhen, nicht die CPU heizen */
+                    usleep(20000);   /* sleep, do not spin: the buffer should
+                                      * rest, not heat up the CPU */
             }
 
-            /* Phase 3: verifizieren. Der Puffer wurde seit dem Flush nicht
-             * angefasst, jeder Lesezugriff geht damit ins DRAM. */
+            /* Phase 3: verify. The buffer has not been touched since the
+             * flush, so every read access goes to DRAM. */
             for (i = 0; i < n && !g_stop; i++) {
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -2984,13 +3035,13 @@ static uint64_t test_soakretain(ThreadCtx *ctx)
                 bytes_iter += sizeof(uint64_t);
             }
         } else {
-            /* Heizer: maximaler DRAM-Verkehr im eigenen Puffer, solange die
-             * Soaker ruhen. NT-Stores, damit der Verkehr tatsaechlich am
-             * Cache vorbei bis zu den Modulen geht und dort Waerme erzeugt --
-             * ein cache-resident laufender Heizer waere wirkungslos.
-             * Bewusst ohne Verifikation: hier zaehlt allein die Last, und ein
-             * Verify-Pass wuerde den Schreibdurchsatz halbieren. Der Puffer
-             * dieses Threads wird in der naechsten Iteration selbst geprueft. */
+            /* Heater: maximum DRAM traffic in its own buffer while the
+             * soakers rest. NT stores, so that the traffic really passes the
+             * cache and reaches the modules, generating heat there -- a
+             * heater running cache-resident would be ineffective.
+             * Deliberately without verification: only the load counts here,
+             * and a verify pass would halve the write throughput. This
+             * thread's buffer is checked itself in the next iteration. */
             double remain = ctx->use_deadline
                           ? deadline_remaining(&ctx->deadline) : SOAK_MAX_SECS;
             double heat   = remain / 4.0;
@@ -3027,10 +3078,10 @@ soakretain_done:;
 
 
 /* --- DepChain --------------------------------------------------------------
- * Abhängige Lesekette: jede gelesene Adresse bestimmt die nächste.
- * Ein einzelner Bitfehler an Position N führt zu einem komplett falschen
- * Zugriffsmuster ab N+1 — Fehler propagieren und werden sicher detektiert.
- * Stresst IMC-Latenz (nicht Durchsatz), deckt tCL/tRCD-Marginals auf.
+ * Dependent read chain: every address read determines the next one.
+ * A single bit error at position N leads to a completely wrong access
+ * pattern from N+1 on - errors propagate and are detected reliably.
+ * Stresses IMC latency (not throughput), uncovers tCL/tRCD marginals.
  * ---------------------------------------------------------------------- */
 static uint64_t test_depchain(ThreadCtx *ctx)
 {
@@ -3040,26 +3091,26 @@ static uint64_t test_depchain(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 48M entries (v0.6.1, war zuvor 32M). v5.10: kein malloc
-     * mehr noetig (siehe Feistel-Kommentar oben) - die Grenze steuert
-     * weiterhin nur, wie grosz das pro Iteration begangene Fenster ist
-     * (Coverage ueber den gesamten Puffer entsteht nach wie vor ueber das
-     * Sliding ueber mehrere Iterationen/Passes hinweg).
-     * 48M = 3*2^24 statt 32M = 2^25: feistel_half_bits_for() rundet die
-     * Bit-Breite auf gerade Zahlen auf, bei 32M traf das die Feistel-Domaene
-     * exakt auf das Doppelte des Wertebereichs (2^26 fuer 2^25) - 50%
-     * Cycle-Walking-Verwurf, und bei genau 50% ist der Verwerfungs-Branch
-     * nicht vorhersagbar (Pipeline-Flush bei jedem zweiten Aufruf). Bei 48M
-     * bleibt die Domaene 2^26, der Verwurf sinkt aber auf 25% (gemessen
-     * 54,6 ns/Aufruf bei 32M gegen 25,3 ns/Aufruf bei 48M). Das Fenster wird
-     * dadurch von 256 auf 384 MiB pro Thread groesser - unkritisch, die
-     * min()-Begrenzung gegen n greift weiterhin bei kleineren Puffern. */
+    /* Cap window to 48M entries (v0.6.1, previously 32M). v5.10: no malloc
+     * needed any more (see the Feistel comment above) - the limit still only
+     * controls how large the window walked per iteration is (coverage of the
+     * whole buffer still comes from sliding across several
+     * iterations/passes).
+     * 48M = 3*2^24 instead of 32M = 2^25: feistel_half_bits_for() rounds the
+     * bit width up to even numbers, and at 32M that put the Feistel domain
+     * exactly at twice the value range (2^26 for 2^25) - 50% cycle walking
+     * rejection, and at exactly 50% the rejection branch is unpredictable
+     * (a pipeline flush on every second call). At 48M the domain stays 2^26,
+     * but the rejection drops to 25% (measured 54.6 ns/call at 32M against
+     * 25.3 ns/call at 48M). This grows the window from 256 to 384 MiB per
+     * thread - uncritical, the min() limit against n still applies with
+     * smaller buffers. */
     static const size_t MAX_WINDOW = 48UL * 1024 * 1024;
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
-    /* v5.10: Bit-Breite haengt nur von wn ab, das sich fuer die gesamte
-     * Funktionslaufzeit nicht mehr aendert - einmalig ausserhalb der
-     * Iterationsschleife berechnen. */
+    /* v5.10: the bit width depends only on wn, which no longer changes for
+     * the entire function runtime - compute it once outside the iteration
+     * loop. */
     int half_bits = feistel_half_bits_for(wn);
 
     do {
@@ -3067,22 +3118,22 @@ static uint64_t test_depchain(ThreadCtx *ctx)
                                      ^ ((uint64_t)ctx->thread_id << 32);
         uint64_t key     = seed ^ 0xFEEDBEEF00000000ULL;
         uint64_t permkey = seed ^ 0x5A5A5A5A5A5A5A5AULL;
-        uint64_t bytes_iter = 0; /* nur fuer den C-11-Deadline-Ausstieg unten;
-                                   * der reguläre Ende-der-Iteration-Pfad (auch
-                                   * bei frühem break wegen Fehler) verbucht
-                                   * unveraendert die volle 2*wn wie zuvor. */
+        uint64_t bytes_iter = 0; /* only for the C-11 deadline exit below;
+                                   * the regular end-of-iteration path (also
+                                   * on an early break due to an error) books
+                                   * the full 2*wn unchanged as before. */
 
         /* Slide window each iteration.
-         * Der Startpunkt haengt zusaetzlich am Seed, nicht nur an iter:
-         * iter faengt in JEDEM Pass wieder bei 0 an, die Fensterfolge war
-         * dadurch in allen Passes identisch -- Pass 2 lief auf grossen
-         * Puffern exakt dieselben Adressen ab wie Pass 1, nur mit anderem
-         * Datenmuster. Genau dort, wo der Chunk groesser ist als das, was
-         * ein Zeitfenster abschieben kann (ab etwa 2x32 GiB), blieb der
-         * Rest des Chunks damit ueber den kompletten Lauf unberuehrt.
-         * ctx->seed enthaelt die Passnummer (siehe main()), die ganze Folge
-         * verschiebt sich dadurch pro Pass. Gleiches Idiom wie
-         * compute_stress_window(); der iter-Slide selbst ist unveraendert. */
+         * The start point additionally depends on the seed, not only on
+         * iter: iter starts over at 0 in EVERY pass, which made the window
+         * sequence identical in all passes -- on large buffers pass 2 walked
+         * exactly the same addresses as pass 1, only with a different data
+         * pattern. Precisely where the chunk is larger than what one time
+         * window can push through (from about 2x32 GiB on), the rest of the
+         * chunk therefore stayed untouched for the entire run. ctx->seed
+         * contains the pass number (see main()), so the whole sequence
+         * shifts per pass. Same idiom as compute_stress_window(); the iter
+         * slide itself is unchanged. */
         size_t span = (n > wn) ? (n - wn) : 1;
         size_t window_start = (n > wn)
             ? (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
@@ -3090,18 +3141,18 @@ static uint64_t test_depchain(ThreadCtx *ctx)
             : 0;
         uint64_t *wp = p + window_start;
 
-        /* v5.10: perm(k) wird jetzt bei Bedarf ueber die Feistel-Bijektion
-         * berechnet statt aus einem vorab per Fisher-Yates gemischten
-         * Array gelesen - 0 Byte Zusatzspeicher, unabhaengig von wn oder
-         * Thread-Zahl (Root Cause des Reclaim-Livelock-Freezes, siehe
-         * Kommentar oben). Funktional identisch: PERM(k) ist weiterhin
-         * eine echte, pro Iteration neu geseedete Bijektion auf [0, wn). */
+        /* v5.10: perm(k) is now computed on demand via the Feistel bijection
+         * instead of read from an array pre-shuffled with Fisher-Yates -
+         * 0 bytes of extra memory, independent of wn or thread count (the
+         * root cause of the reclaim livelock freeze, see the comment above).
+         * Functionally identical: PERM(k) is still a true bijection on
+         * [0, wn), reseeded per iteration. */
         #define DEPCHAIN_PERM(k) feistel_permute((uint64_t)(k), permkey, half_bits, wn)
 
         /* Write linked list: wp[perm(k)] = perm((k+1)%wn) ^ key */
         for (size_t k = 0; k < wn; k++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn kann bis
-             * zu 48M Elemente umfassen. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - wn can span up
+             * to 48M elements. */
             if ((k & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -3113,10 +3164,10 @@ static uint64_t test_depchain(ThreadCtx *ctx)
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
 
         /* Walk the chain: start at perm(0), each read gives next index.
-         * Haerte-relevant und unveraendert: `pos = actual` haengt
-         * ausschliesslich vom AUS DEM SPEICHER GELESENEN Wert ab, nicht
-         * von DEPCHAIN_PERM() - die eigentliche Pointer-Chase-Kette bleibt
-         * exakt so datenabhaengig wie zuvor. */
+         * Relevant to hardness and unchanged: `pos = actual` depends
+         * exclusively on the value READ FROM MEMORY, not on
+         * DEPCHAIN_PERM() - the actual pointer chase chain stays exactly as
+         * data dependent as before. */
         size_t pos = (size_t)DEPCHAIN_PERM(0);
         for (size_t step = 0; step < wn && !g_stop; step++) {
             if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
@@ -3142,10 +3193,11 @@ static uint64_t test_depchain(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Write-Pass + Pointer-Chase-Read-Pass ueber das (ggf. gefensterte)
-         * wn-Fenster - bei grossen Buffern kleiner als ctx->size, korrekt so.
-         * Bewusst weiterhin die volle Formel statt bytes_iter (siehe Kommentar
-         * oben bei dessen Deklaration) - unveraendert ggue. vor C-11. */
+        /* Write pass + pointer chase read pass over the (possibly windowed)
+         * wn window - with large buffers smaller than ctx->size, which is
+         * correct. Deliberately still the full formula instead of bytes_iter
+         * (see the comment at its declaration above) - unchanged compared to
+         * before C-11. */
         __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 depchain_done:;
@@ -3162,9 +3214,9 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 48M entries (v0.6.1, war zuvor 32M) - siehe ausfuehrliche
-     * Begruendung im identischen Kommentar bei test_depchain oben:
-     * halbiert die Feistel-Verwerfungsrate von 50% auf 25%. */
+    /* Cap window to 48M entries (v0.6.1, previously 32M) - see the detailed
+     * rationale in the identical comment at test_depchain above: halves the
+     * Feistel rejection rate from 50% to 25%. */
     static const size_t MAX_WINDOW = 48UL * 1024 * 1024; /* 48M uint64 = 384 MiB */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
@@ -3178,26 +3230,27 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
 
         /* Slide window each iteration so full buffer is covered over time.
-         * Startpunkt zusaetzlich aus ctx->seed -- siehe die ausfuehrliche
-         * Begruendung im gleichlautenden Kommentar bei test_depchain(). */
+         * The start point additionally comes from ctx->seed -- see the
+         * detailed rationale in the identically worded comment at
+         * test_depchain(). */
         size_t span = n - wn + 1;
         size_t window_start =
             (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
                      % (uint64_t)span);
         uint64_t *wp = p + window_start;
 
-        /* v5.10: perm(i) ueber Feistel-Bijektion statt Fisher-Yates-Array,
-         * 0 Byte Zusatzspeicher (siehe test_depchain-Kommentar). idx war
-         * hier schon vorher eine lokal berechenbare, sequentiell
-         * durchlaufene Groesse (kein Data-Dependency-Chain wie bei
-         * DepChain) - die Haerte kommt rein aus der Streuung der Adressen,
-         * die identisch erhalten bleibt. */
+        /* v5.10: perm(i) via the Feistel bijection instead of a Fisher-Yates
+         * array, 0 bytes of extra memory (see the test_depchain comment).
+         * idx was a locally computable quantity traversed sequentially here
+         * even before (no data dependency chain as in DepChain) - the
+         * hardness comes purely from the scattering of the addresses, which
+         * is preserved identically. */
         #define PTRCHASE_PERM(i) feistel_permute((uint64_t)(i), permkey, half_bits, wn)
 
         /* Write: wp[perm(i)] = perm(i) ^ key */
         for (size_t i = 0; i < wn; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn kann bis
-             * zu 48M Elemente umfassen. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - wn can span up
+             * to 48M elements. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -3239,17 +3292,17 @@ ptrchase_done:;
 }
 
 /* --- BitReversal -----------------------------------------------------------
- * FFT-Bit-Reversal-Zugriffsmuster: Adresse wird bitweise gespiegelt.
- * Stresst genau die Adressbits die beim Dual-Channel-Interleave und
- * Bank-Mapping entscheidend sind. y-cruncher nutzt dieses Muster intern.
- * Deckt Fehler auf die nur bei bestimmten Adressbit-Kombinationen auftreten.
+ * FFT bit reversal access pattern: the address is mirrored bit by bit.
+ * Stresses exactly those address bits that are decisive for the dual-channel
+ * interleave and the bank mapping. y-cruncher uses this pattern internally.
+ * Uncovers errors that only appear with certain address bit combinations.
  * ---------------------------------------------------------------------- */
-/* Bit-Umkehr per Masken + bswap statt Schleife. Die frueher hier
- * verwendete Schleife lief bits-mal (bei grossen Puffern 25-28 Iterationen)
- * und sass im kritischen Pfad der Adressgenerierung; gemessen 11-16 ns pro
- * Aufruf gegen konstant 2,0 ns hier. Bitgenau aequivalent zur alten
- * Schleifenimplementierung, verifiziert erschoepfend fuer bits<=22 und per
- * Stichprobe (96M Werte) fuer bits bis 48. */
+/* Bit reversal via masks + bswap instead of a loop. The loop used here
+ * previously ran `bits` times (25-28 iterations with large buffers) and sat
+ * in the critical path of address generation; measured 11-16 ns per call
+ * against a constant 2.0 ns here. Bit-exactly equivalent to the old loop
+ * implementation, verified exhaustively for bits<=22 and by sampling (96M
+ * values) for bits up to 48. */
 static inline uint64_t rampage_rev64(uint64_t v)
 {
     v = ((v >> 1) & 0x5555555555555555ULL) | ((v & 0x5555555555555555ULL) << 1);
@@ -3282,14 +3335,14 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* v0.7.0 (C-05): n_pow2 ist die groesste Zweierpotenz <= n. Liegt n
-         * knapp oberhalb einer Potenz, blieb bis zu fast die Haelfte des
-         * Thread-Chunks ueber die gesamte Laufzeit unberuehrt. Fenster
-         * gleitet jetzt pro Iteration durch [0, n) (gleiches Muster wie bei
-         * DepChain/PtrChase), sodass ueber mehrere Iterationen der
-         * komplette Chunk abgedeckt wird. */
-        /* Startpunkt zusaetzlich aus ctx->seed -- siehe die ausfuehrliche
-         * Begruendung im gleichlautenden Kommentar bei test_depchain(). */
+        /* v0.7.0 (C-05): n_pow2 is the largest power of two <= n. If n sits
+         * just above a power, up to almost half of the thread chunk stayed
+         * untouched for the entire runtime. The window now slides through
+         * [0, n) per iteration (same pattern as in DepChain/PtrChase), so
+         * that the complete chunk is covered across several iterations. */
+        /* The start point additionally comes from ctx->seed -- see the
+         * detailed rationale in the identically worded comment at
+         * test_depchain(). */
         size_t span = n - n_pow2 + 1;
         size_t window_start = (n > n_pow2)
                              ? (size_t)(((mix64(ctx->seed) % (uint64_t)span)
@@ -3299,10 +3352,10 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
 
         /* Phase 1: write sequentially */
         for (i = 0; i < n_pow2; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - bei grossem
-             * Chunk kann eine einzelne Iteration hier zweistellige Sekunden
-             * dauern, genau das im Plan (Verbesserung.md) genannte
-             * Hauptbeispiel fuer das Overshoot-Risiko. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - with a large
+             * chunk a single iteration here can take double-digit seconds,
+             * exactly the main example for the overshoot risk named in the
+             * plan (Verbesserung.md). */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -3311,12 +3364,12 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
             q[i] = (uint64_t)i ^ key;
             bytes_iter += sizeof(uint64_t);
         }
-        /* v0.7.0: nur das tatsaechlich beschriebene n_pow2-Fenster flushen -
-         * vorher flushte Phase 1 ctx->size (den kompletten Chunk), Phase 3
-         * dagegen nur n_pow2*8 Byte, inkonsistent zueinander und mit dem
-         * Sliding Window jetzt ohnehin falsch (wuerde Daten ausserhalb des
-         * aktuellen Fensters unnoetig raeumen). Beide Phasen flushen jetzt
-         * identisch nur noch das Fenster. */
+        /* v0.7.0: flush only the n_pow2 window actually written - previously
+         * phase 1 flushed ctx->size (the complete chunk) while phase 3
+         * flushed only n_pow2*8 bytes, inconsistent with each other and, with
+         * the sliding window, wrong anyway (it would needlessly evict data
+         * outside the current window). Both phases now flush only the
+         * window, identically. */
         flush_buffer((uint8_t *)q, n_pow2 * sizeof(uint64_t));
 
         /* Phase 2: read in bit-reversed order */
@@ -3381,19 +3434,19 @@ bitreversal_done:;
 }
 
 /* --- RMWStorm --------------------------------------------------------------
- * Read-Modify-Write Sturm: atomare 64-bit Operationen unter Volllast, mit
- * wechselnden Operationen (XOR, ADD, AND, OR).
- * Kein Cache-Coherency-Test (v0.6.1 korrigiert): jeder Thread arbeitet auf
- * einem eigenen, disjunkten Speicherbereich (main(): ctxs[t].buf =
- * buf + t*chunk, siehe Kommentar bei der Thread-Aufteilung weiter unten).
- * Die atomaren Operationen konkurrieren dadurch nie zwischen Threads - es
- * gibt keine MESI-Invalidierung und keine Fabric-Transfers zwischen ihnen.
- * Der Test ist stattdessen ein RMW-Durchsatztest mit locked Operationen auf
- * thread-lokalem Speicher: die 8 locked Ops pro Cacheline deckeln den
- * Durchsatz CPU-seitig deutlich (gemessen 2,72 GB/s gegen 19,48 GB/s bei
- * denselben, nicht-atomaren Operationen).
- * Deckt Fehler auf, die nur unter anhaltender RMW-Last auf einer Cacheline
- * entstehen (z.B. durch Interaktion mit dem Write-Combining-Buffer).
+ * Read-modify-write storm: atomic 64-bit operations under full load, with
+ * alternating operations (XOR, ADD, AND, OR).
+ * Not a cache coherency test (corrected in v0.6.1): every thread works on
+ * its own disjoint memory region (main(): ctxs[t].buf = buf + t*chunk, see
+ * the comment at the thread split further below). The atomic operations
+ * therefore never compete between threads - there is no MESI invalidation
+ * and no fabric transfer between them.
+ * The test is instead an RMW throughput test with locked operations on
+ * thread-local memory: the 8 locked ops per cache line cap the throughput
+ * considerably on the CPU side (measured 2.72 GB/s against 19.48 GB/s with
+ * the same, non-atomic operations).
+ * Uncovers errors that only arise under sustained RMW load on a cache line
+ * (e.g. through interaction with the write-combining buffer).
  * ---------------------------------------------------------------------- */
 static uint64_t test_rmwstorm(ThreadCtx *ctx)
 {
@@ -3411,9 +3464,9 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
         /* Phase 1: initialise with known values */
         uint64_t s = seed;
         for (i = 0; i < n; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - RMWStorm
-             * ist im Plan (Verbesserung.md) explizit als eines der beiden
-             * Hauptbeispiele fuer das Overshoot-Risiko genannt. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - RMWStorm is
+             * named explicitly in the plan (Verbesserung.md) as one of the
+             * two main examples for the overshoot risk. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -3519,7 +3572,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Init-Write(n) + RMW-Ops(rmw_ops, je read+write=2x) + Verify-Read(n) */
+        /* init write(n) + RMW ops(rmw_ops, read+write=2x each) + verify read(n) */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 rmwstorm_done:;
@@ -3530,63 +3583,61 @@ rmwstorm_done:;
 
 
 
-/* --- Bank-Set-Ermittlung per Latenz-Seitenkanal ----------------------------
- * Alle bisherigen Row-/Bank-Tests raten, welche Adressen dieselbe Bank
- * treffen: sie nehmen einen festen Vielfachen-Abstand von DRAM_ROW an. Diese
- * Annahme haelt auf einem realen AM5-System aus drei unabhaengigen Gruenden
- * nicht:
- *   - Ohne Huge Pages (unter Windows gibt es sie ohne SeLockMemoryPrivilege
- *     gar nicht, siehe ram_alloc_buffer()) ist physische Adjazenz nur
- *     innerhalb einer 4-KiB-Page garantiert. Jeder Abstand >= 4 KiB landet
- *     in einem beliebigen Physical Frame.
- *   - Zen 4/5 XOR-hasht die CS-/Bank-Bits ueber viele Adressbits. Ein fester
- *     Zweierpotenz-Abstand trifft dadurch auch MIT Huge Pages nicht
- *     zuverlaessig dieselbe Bank -- das Hashing ist genau dafuer da.
- *   - DRAM_ROW (4096) ist die Row-Groesse EINES Subchannels. Bei zwei
- *     interleavten Subchannels spannt eine Row 8 KiB physischen Adressraum,
- *     bei vier (zwei bestueckte Channels) 16 KiB.
- * Folge: die Zugriffe verteilen sich praktisch gleichverteilt ueber alle
- * Bank-Instanzen. Bei 1x32 GiB Dual-Rank (2 Subchannels x 2 Ranks x 32 Banks
- * = 128 Instanzen) treffen zwei aufeinanderfolgende Zugriffe mit ~1/128
- * dieselbe Bank. tRP, tRAS und tRC sind aber ausnahmslos Same-Bank-Timings --
- * sie werden so nie belastet.
+/* --- Bank set detection via a latency side channel -------------------------
+ * All previous row/bank tests guess which addresses hit the same bank: they
+ * assume a fixed multiple of DRAM_ROW as the distance. That assumption does
+ * not hold on a real AM5 system, for three independent reasons:
+ *   - Without huge pages (on Windows they do not exist at all without
+ *     SeLockMemoryPrivilege, see ram_alloc_buffer()) physical adjacency is
+ *     only guaranteed within a 4 KiB page. Every distance >= 4 KiB lands in
+ *     an arbitrary physical frame.
+ *   - Zen 4/5 XOR-hashes the CS/bank bits across many address bits. A fixed
+ *     power-of-two distance therefore does not reliably hit the same bank
+ *     even WITH huge pages -- that is exactly what the hashing is for.
+ *   - DRAM_ROW (4096) is the row size of ONE subchannel. With two
+ *     interleaved subchannels a row spans 8 KiB of physical address space,
+ *     with four (two populated channels) 16 KiB.
+ * Consequence: the accesses spread practically uniformly over all bank
+ * instances. At 1x32 GiB dual rank (2 subchannels x 2 ranks x 32 banks =
+ * 128 instances) two consecutive accesses hit the same bank with a chance of
+ * ~1/128. But tRP, tRAS and tRC are without exception same-bank timings --
+ * they are never stressed this way.
  *
- * Diese Funktionen ermitteln stattdessen zur Laufzeit, WELCHE Adressen
- * tatsaechlich dieselbe Bank treffen, ueber den Row-Conflict-Latenzkanal
- * (Standardverfahren aus der Rowhammer-Literatur, u.a. Drammer/TRRespass):
- * zwei Cachelines werden geraeumt und unmittelbar hintereinander gelesen.
- * Liegen sie in verschiedenen Banks, ueberlappen sich beide Activates und
- * die Gesamtlatenz entspricht ungefaehr einem einzelnen Zugriff. Liegen sie
- * in DERSELBEN Bank bei verschiedenen Rows, muss der Controller
- * serialisieren: ACT/RD/PRE/ACT/RD. Die Differenz ist per rdtsc messbar,
- * ohne jede Kenntnis des Adress-Mappings und ohne Huge Pages.
+ * These functions instead determine at runtime WHICH addresses actually hit
+ * the same bank, via the row conflict latency channel (the standard method
+ * from the rowhammer literature, among others Drammer/TRRespass): two cache
+ * lines are evicted and read immediately one after the other. If they lie in
+ * different banks, both activates overlap and the total latency is roughly
+ * that of a single access. If they lie in the SAME bank at different rows,
+ * the controller has to serialize: ACT/RD/PRE/ACT/RD. The difference is
+ * measurable via rdtsc, without any knowledge of the address mapping and
+ * without huge pages.
  *
- * Zwei bewusste Entscheidungen gegen Messrauschen (alle Threads messen
- * gleichzeitig, die Konkurrenz auf demselben Kanal ist erheblich):
- *   - Je Kandidat zaehlt das MINIMUM ueber mehrere Runden, nicht der
- *     Mittelwert. Fremdlast verlaengert eine Messung, sie verkuerzt sie nie.
- *   - Ausgewaehlt wird nach RANG (die langsamsten Kandidaten), nicht ueber
- *     einen absoluten Schwellwert. Ein absoluter Wert haengt an Takt,
- *     Speed-Grade und Fremdlast; der Rang ueberlebt eine gleichmaessige
- *     Verschiebung aller Messwerte.
- * Findet die Messung nichts Brauchbares (Emulation, VM, extreme Fremdlast),
- * liefert die Auswahl schlimmstenfalls eine zufaellige Adressmenge -- also
- * genau das, was der geratene Stride vorher schon lieferte. Ein
- * Rueckschritt ist damit ausgeschlossen, ein False Positive ebenfalls: die
- * Fehlererkennung haengt allein am Datenvergleich, nie an der Latenz. */
+ * Two deliberate decisions against measurement noise (all threads measure at
+ * the same time, and the contention on the same channel is considerable):
+ *   - Per candidate the MINIMUM over several rounds counts, not the mean.
+ *     Foreign load lengthens a measurement, it never shortens it.
+ *   - Selection is by RANK (the slowest candidates), not via an absolute
+ *     threshold. An absolute value depends on clock, speed grade and foreign
+ *     load; the rank survives a uniform shift of all measured values.
+ * If the measurement finds nothing usable (emulation, VM, extreme foreign
+ * load), the selection at worst yields a random set of addresses -- which is
+ * exactly what the guessed stride already yielded before. A regression is
+ * therefore impossible, and so is a false positive: error detection depends
+ * solely on the data comparison, never on the latency. */
 
-/* OS-Page-Granularitaet. Bewusst NICHT DRAM_ROW: das ist die (angenommene)
- * DRAM-Row-Groesse, dies hier ist die einzige Groesse, innerhalb derer ohne
- * Huge Pages physische Zusammenhaengigkeit ueberhaupt garantiert ist. Dass
- * beide zurzeit 4096 sind, ist Zufall. */
+/* OS page granularity. Deliberately NOT DRAM_ROW: that is the (assumed)
+ * DRAM row size, whereas this is the only size within which physical
+ * contiguity is guaranteed at all without huge pages. That both currently
+ * are 4096 is a coincidence. */
 #define PAGE_BYTES              4096
 
-#define BANKSET_PROBE_PAGES     768   /* Kandidaten je Suchlauf              */
-#define BANKSET_ROUNDS          24    /* Messrunden je Kandidat (Min zaehlt) */
-#define BANKSET_MAX             32    /* Adressen je Bank-Set                */
+#define BANKSET_PROBE_PAGES     768   /* candidates per search run           */
+#define BANKSET_ROUNDS          24    /* measurement rounds per candidate (min counts) */
+#define BANKSET_MAX             32    /* addresses per bank set              */
 
-/* Misst die Latenz eines geraeumten Zugriffspaars a/b. Rueckgabe in
- * TSC-Ticks, Minimum ueber BANKSET_ROUNDS Runden. */
+/* Measures the latency of an evicted access pair a/b. Returns TSC ticks,
+ * the minimum over BANKSET_ROUNDS rounds. */
 static uint64_t bankset_probe(const volatile uint64_t *a,
                               const volatile uint64_t *b)
 {
@@ -3595,15 +3646,15 @@ static uint64_t bankset_probe(const volatile uint64_t *a,
         _mm_clflush((const void *)a);
         _mm_clflush((const void *)b);
         _mm_mfence();
-        /* lfence vor und nach rdtsc: rdtsc ist auf x86 nicht
-         * serialisierend, ohne die Zaeune wandert es aus dem Messfenster. */
+        /* lfence before and after rdtsc: rdtsc is not serializing on x86,
+         * without the fences it drifts out of the measurement window. */
         _mm_lfence();
         uint64_t t0 = __rdtsc();
         _mm_lfence();
-        /* volatile: beide Ladungen duerfen weder wegoptimiert noch
-         * umgeordnet werden. Sie werden bewusst NICHT durch einen Zaun
-         * getrennt -- in verschiedenen Banks sollen sich die beiden
-         * Activates ueberlappen duerfen, genau das ist das Messsignal. */
+        /* volatile: neither load may be optimized away or reordered. They
+         * are deliberately NOT separated by a fence -- in different banks
+         * the two activates should be allowed to overlap, which is exactly
+         * the measurement signal. */
         (void)*a;
         (void)*b;
         _mm_lfence();
@@ -3615,12 +3666,12 @@ static uint64_t bankset_probe(const volatile uint64_t *a,
     return best;
 }
 
-/* Sucht bis zu out_max Cachelines, die mit base dieselbe Bank und eine
- * andere Row treffen. Kandidaten liegen jeweils an DERSELBEN Position
- * innerhalb einer anderen 4-KiB-Page: der Page-interne Offset bestimmt
- * einen Teil der Bank-Bits, und den halten wir damit fest, sodass nur die
- * (unter Windows beliebige) Frame-Nummer variiert.
- * Rueckgabe: Anzahl der in out[] abgelegten Zeiger. */
+/* Searches for up to out_max cache lines that hit the same bank as base and
+ * a different row. Candidates always lie at the SAME position within a
+ * different 4 KiB page: the page-internal offset determines part of the bank
+ * bits, and we hold that fixed so that only the frame number (arbitrary on
+ * Windows) varies.
+ * Returns: the number of pointers stored in out[]. */
 static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
                             uint8_t **out, int out_max, uint64_t seed,
                             ThreadCtx *ctx, uint64_t *bytes_iter)
@@ -3633,25 +3684,25 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
     int      ncand = BANKSET_PROBE_PAGES;
     if ((size_t)ncand > pages - 1) ncand = (int)(pages - 1);
 
-    /* Feste Groesse statt VLA: `static const int` ist in C keine
-     * Integer-Konstante, ein davon abgeleitetes Array waere ein VLA. */
+    /* Fixed size instead of a VLA: `static const int` is not an integer
+     * constant in C, so an array derived from it would be a VLA. */
     uint64_t lat[BANKSET_PROBE_PAGES];
     uint32_t pg [BANKSET_PROBE_PAGES];
     int      n = 0;
 
-    /* Kandidaten-Pages gestreut ueber das Fenster waehlen (nicht die ersten
-     * ncand), aber GARANTIERT DOPPELUNGSFREI, ueber dieselbe
-     * Feistel-Bijektion wie DepChain/PtrChase.
+    /* Choose candidate pages scattered over the window (not the first ncand),
+     * but GUARANTEED FREE OF DUPLICATES, via the same Feistel bijection as
+     * DepChain/PtrChase.
      *
-     * Eine simple Streuung per mix64() % pages war hier ein echter Bug und
-     * kein Schoenheitsfehler: bei 768 Ziehungen aus einigen tausend Pages
-     * kommen Doppelungen nach dem Geburtstagsproblem praktisch sicher vor.
-     * Landen zwei davon im selben Set, beschreibt die Setup-Schleife
-     * DIESELBE Adresse einmal mit dem Muster und einmal mit dessen
-     * Inversem -- der zweite Schreibzugriff gewinnt, und die Verifikation
-     * meldet den ersten als Fehler. Genau so gesehen: exp=0xFF..FF,
-     * got=0x00..00 auf 65 Adressen im ersten Regressionslauf, ausnahmslos
-     * exakte Inverse. Eine Bijektion schliesst das strukturell aus. */
+     * A simple scattering via mix64() % pages was a real bug here and not a
+     * blemish: with 768 draws from a few thousand pages, duplicates are
+     * practically certain by the birthday problem. If two of them land in
+     * the same set, the setup loop writes THE SAME address once with the
+     * pattern and once with its inverse -- the second write wins, and the
+     * verification reports the first one as an error. Seen exactly like
+     * that: exp=0xFF..FF, got=0x00..00 on 65 addresses in the first
+     * regression run, without exception exact inverses. A bijection rules
+     * that out structurally. */
     int      half_bits = feistel_half_bits_for((uint64_t)pages);
     uint64_t permkey   = mix64(seed ^ 0xB4E5E7C0DEULL);
     for (int i = 0; i < ncand; i++) {
@@ -3666,13 +3717,13 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
                                (const volatile uint64_t *)cand);
         pg [n] = (uint32_t)p;
         n++;
-        /* 2 Cachelines je Runde, BANKSET_ROUNDS Runden */
+        /* 2 cache lines per round, BANKSET_ROUNDS rounds */
         *bytes_iter += (uint64_t)BANKSET_ROUNDS * 2 * CACHE_LINE;
     }
     if (n < 2) return 0;
 
-    /* Partielle Selektionssortierung: die out_max langsamsten Kandidaten.
-     * Vollsortierung waere unnoetig, out_max ist klein gegen n. */
+    /* Partial selection sort: the out_max slowest candidates. A full sort
+     * would be unnecessary, out_max is small compared to n. */
     int take = (n < out_max) ? n : out_max;
     for (int i = 0; i < take; i++) {
         int bestj = i;
@@ -3686,54 +3737,55 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
 }
 
 /* --- RowCycle --------------------------------------------------------------
- * Der Test, den die Suite bis v0.8.7 nicht hatte: dauerhafte
- * Row-Konflikte INNERHALB einer Bank.
+ * The test the suite did not have until v0.8.7: sustained row conflicts
+ * INSIDE one bank.
  *
- * Abgrenzung zu den bestehenden Row-Tests:
- *   - FAWStorm faehrt die hoechste Aktivierungsrate der Suite, aber bewusst
- *     bank-parallel (aufsteigender Scan ueber viele Pages). Das ist fuer
- *     tFAW/tRRD_S/tRRD_L genau richtig und fuer tRP/tRAS/tRC genau falsch:
- *     eine Bank wird erst wieder angefasst, wenn alle anderen dran waren.
- *   - BankConfl/RowCross/Hammer nehmen den Bankkonflikt ueber einen
- *     geratenen Adressabstand an (siehe bankset_discover()-Kommentar, warum
- *     das nicht traegt) und schreiben ausserdem volle 4-KiB-Rows -- pro
- *     Aktivierung laufen 64 Cachelines ueber den Bus, die Konfliktrate je
- *     Zeiteinheit bleibt niedrig.
- * Hier ist beides umgedreht: die Adressmenge ist GEMESSEN statt geraten,
- * und je Row wird genau eine Cacheline angefasst. Aufeinanderfolgende
- * Zugriffe liegen damit in derselben Bank und verschiedenen Rows -- jeder
- * einzelne erzwingt Precharge + Activate.
+ * Distinction from the existing row tests:
+ *   - FAWStorm drives the highest activation rate of the suite, but
+ *     deliberately bank-parallel (ascending scan over many pages). That is
+ *     exactly right for tFAW/tRRD_S/tRRD_L and exactly wrong for
+ *     tRP/tRAS/tRC: a bank is only touched again once all the others have
+ *     had their turn.
+ *   - BankConfl/RowCross/Hammer assume the bank conflict via a guessed
+ *     address distance (see the bankset_discover() comment for why that does
+ *     not hold) and additionally write full 4 KiB rows -- 64 cache lines run
+ *     over the bus per activation, so the conflict rate per unit of time
+ *     stays low.
+ * Here both are reversed: the address set is MEASURED instead of guessed,
+ * and exactly one cache line is touched per row. Consecutive accesses
+ * therefore lie in the same bank and different rows -- every single one
+ * forces precharge + activate.
  *
- * Datenmuster: benachbarte Set-Eintraege tragen zueinander INVERSE Muster.
- * Das ist der Worst Case fuer knappes tRP: nach zu kurzem Precharge sind
- * die Bitlines noch in Richtung der zuletzt aktivierten Row vorgespannt,
- * und der Sense-Amp muss gegen diese Restspannung in die Gegenrichtung
- * aufloesen. Solid-Muster (0x00/0xFF) maximieren zusaetzlich den
- * ACT-Strom aus VPP, weil alle Zellen der Row gleichzeitig in dieselbe
- * Richtung restauriert werden.
+ * Data pattern: neighboring set entries carry INVERSE patterns of each
+ * other. That is the worst case for a tight tRP: after too short a
+ * precharge the bitlines are still biased towards the row activated last,
+ * and the sense amp has to resolve against that residual voltage in the
+ * opposite direction. Solid patterns (0x00/0xFF) additionally maximize the
+ * ACT current from VPP, because all cells of the row are restored in the
+ * same direction at the same time.
  *
- * Der Durchsatz ist bauartbedingt sehr niedrig (64 Byte je Aktivierung,
- * dazu die Messphase) -- erwartet und kein Bug, wie bei FAWStorm und
+ * The throughput is very low by construction (64 bytes per activation, plus
+ * the measurement phase) -- expected and not a bug, as with FAWStorm and
  * RefreshStr.
  * ---------------------------------------------------------------------- */
 
-/* Lese-Sturm-Runden je ermitteltem Bank-Set.
+/* Read storm rounds per bank set found.
  *
- * Der Wert balanciert Mess- gegen Sturmphase. Die Suche kostet
- * BANKSET_PROBE_PAGES * BANKSET_ROUNDS * 2 ~ 37000 DRAM-Zugriffe, eine
- * Sturmrunde 32 * 2 (Flush + Read) = 64. Bei 192 Runden gingen rund 75 %
- * der Testzeit in die Kalibrierung statt in den Row-Konflikt (im ersten
- * Regressionslauf gemessen). Bei 3072 Runden liegt der Sturm bei rund
- * 84 %, und die Wiederholrate je Row ist genau das, was Grenzwert-Timings
- * ueberhaupt sichtbar macht -- dieselbe Ueberlegung wie beim festen
- * Fenster (siehe STRESS_WINDOW_BYTES). */
+ * The value balances the measurement against the storm phase. The search
+ * costs BANKSET_PROBE_PAGES * BANKSET_ROUNDS * 2 ~ 37000 DRAM accesses, a
+ * storm round 32 * 2 (flush + read) = 64. At 192 rounds about 75 % of the
+ * test time went into the calibration instead of into the row conflict
+ * (measured in the first regression run). At 3072 rounds the storm is at
+ * about 84 %, and the repetition rate per row is exactly what makes
+ * marginal timings visible in the first place -- the same consideration as
+ * with the fixed window (see STRESS_WINDOW_BYTES). */
 #define ROWCYCLE_ROUNDS  3072
 
 static inline uint64_t rowcycle_pattern(int phase, int inv)
 {
     uint64_t p;
     switch (phase & 3) {
-    case 0:  p = 0x0000000000000000ULL; break;  /* mit inv: Solid 0 / Solid 1 */
+    case 0:  p = 0x0000000000000000ULL; break;  /* with inv: solid 0 / solid 1 */
     case 1:  p = 0xAAAAAAAAAAAAAAAAULL; break;
     case 2:  p = 0xCCCCCCCCCCCCCCCCULL; break;
     default: p = 0x0F0F0F0F0F0F0F0FULL; break;
@@ -3749,10 +3801,10 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
     uint64_t  err  = 0, iter = 0;
     uint8_t  *set[BANKSET_MAX];
 
-    /* Auf Cacheline ausrichten: chunk = bufsize/nthreads ist nicht
-     * zwangslaeufig 64-Byte-ausgerichtet, und eine ueber zwei Cachelines
-     * verteilte "eine Line" traefe zwei Banks statt einer -- der
-     * Mechanismus des Tests haengt daran. */
+    /* Align to a cache line: chunk = bufsize/nthreads is not necessarily
+     * 64-byte aligned, and "one line" spread over two cache lines would hit
+     * two banks instead of one -- the mechanism of the test depends on
+     * that. */
     {
         size_t adj = (size_t)(-(uintptr_t)wbuf) & (CACHE_LINE - 1);
         if (adj >= win_size) { ctx->errors += err; return err; }
@@ -3771,10 +3823,10 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         int      phase = (int)(iter & 3);
 
-        /* Basis-Line je Iteration neu waehlen: neue Page -> andere Bank,
-         * neuer Page-Offset -> andere Bank-Group. Die Abdeckung dieses
-         * Tests entsteht ueber die Zahl der angefahrenen Bank-Sets, nicht
-         * ueber Bytes. */
+        /* Pick a new base line per iteration: a new page -> a different
+         * bank, a new page offset -> a different bank group. The coverage of
+         * this test comes from the number of bank sets visited, not from
+         * bytes. */
         size_t   base_page = (size_t)(mix64(seed) % (uint64_t)pages);
         size_t   page_off  = (size_t)(mix64(seed ^ 0x5A5AULL)
                                       % (uint64_t)(PAGE_BYTES / CACHE_LINE))
@@ -3784,14 +3836,14 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
         int nset = bankset_discover(wbuf, win_size, base, set, BANKSET_MAX,
                                     seed, ctx, &bytes_iter);
         if (nset < 2) {
-            /* Messung unbrauchbar (zu wenig Kandidaten oder Deadline
-             * mitten in der Suche). Nicht still weiterlaufen lassen, sonst
-             * dreht die Schleife leer. */
+            /* Measurement unusable (too few candidates, or the deadline hit
+             * in the middle of the search). Do not silently continue,
+             * otherwise the loop spins empty. */
             __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
             goto rowcycle_done;
         }
 
-        /* --- Setup: benachbarte Set-Eintraege invers zueinander --------- */
+        /* --- Setup: neighboring set entries inverse to each other ------- */
         for (int k = 0; k < nset; k++) {
             uint64_t *line = (uint64_t *)set[k];
             uint64_t  val  = rowcycle_pattern(phase, k & 1);
@@ -3801,15 +3853,15 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
         for (int k = 0; k < nset; k++) _mm_clflush(set[k]);
         _mm_mfence();
 
-        /* --- Lese-Sturm: jeder Zugriff ein Row-Konflikt ----------------- */
+        /* --- Read storm: every access a row conflict -------------------- */
         for (int round = 0; round < ROWCYCLE_ROUNDS && !g_stop; round++) {
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto rowcycle_done;
             }
-            /* Erst alle Lines raeumen, dann lesen -- so steht die naechste
-             * Aktivierung nicht hinter einem clflush an (gleiche
-             * Begruendung wie bei FAWStorm). */
+            /* Evict all lines first, then read -- this way the next
+             * activation is not queued behind a clflush (same rationale as
+             * in FAWStorm). */
             for (int k = 0; k < nset; k++) _mm_clflush(set[k]);
             _mm_mfence();
 
@@ -3829,9 +3881,9 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
             }
         }
 
-        /* --- Schreib-Sturm: dieselbe Konfliktfolge auf dem Schreibpfad ---
-         * Trifft tRCD_WR und tWR, und dreht zugleich jede Line auf ihr
-         * Inverses, sodass jede Adresse beide Polaritaeten gesehen hat. */
+        /* --- Write storm: the same conflict sequence on the write path ---
+         * Hits tRCD_WR and tWR, and at the same time turns every line to its
+         * inverse, so that every address has seen both polarities. */
         for (int k = 0; k < nset; k++) {
             uint64_t *line = (uint64_t *)set[k];
             uint64_t  val  = rowcycle_pattern(phase, !(k & 1));
@@ -3841,7 +3893,7 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
         }
         _mm_mfence();
 
-        /* --- Verifikation nach dem Schreib-Sturm ------------------------ */
+        /* --- Verification after the write storm ------------------------- */
         for (int k = 0; k < nset; k++) {
             volatile uint64_t *line = (volatile uint64_t *)set[k];
             uint64_t exp = rowcycle_pattern(phase, !(k & 1));
@@ -3868,34 +3920,34 @@ rowcycle_done:;
 }
 
 /* --- BankConflict ----------------------------------------------------------
- * Gezielte Zugriffe auf dieselbe DRAM-Bank aus verschiedenen Rows.
- * Erzwingt maximale tRC/tRAS-Last: jeder Zugriff erfordert Precharge der
- * alten Row + Activate der neuen Row in derselben Bank.
- * Stresst tRC, tRAS, tRP unter kontinuierlicher Konflikt-Last.
- * Bank-Mapping: typisch Bits 13–15 der physischen Adresse → wir nutzen
- * Vielfache der DRAM-Row-Größe um gezielt in derselben Bank zu landen.
+ * Targeted accesses to the same DRAM bank from different rows.
+ * Forces maximum tRC/tRAS load: every access requires a precharge of the old
+ * row + an activate of the new row in the same bank.
+ * Stresses tRC, tRAS, tRP under continuous conflict load.
+ * Bank mapping: typically bits 13-15 of the physical address -> we use
+ * multiples of the DRAM row size to land in the same bank on purpose.
  *
- * Wichtig zur Einordnung: dieser Bankkonflikt ist GERATEN, nicht gemessen --
- * warum der geratene Abstand ohne Huge Pages und unter Zen-Adress-Hashing
- * nur statistisch trifft, steht ausführlich im Kommentar bei
- * bankset_discover(). Der gemessene Weg liegt in RowCycle. BankConfl bleibt
- * daneben bestehen, weil er als einziger der beiden volle Rows bewegt und
- * damit ein ganz anderes Byte-Volumen abdeckt.
+ * Important for context: this bank conflict is GUESSED, not measured -- why
+ * the guessed distance only hits statistically without huge pages and under
+ * Zen address hashing is explained in detail in the comment at
+ * bankset_discover(). The measured path lives in RowCycle. BankConfl remains
+ * next to it because it is the only one of the two that moves full rows and
+ * therefore covers a completely different byte volume.
  *
- * Zwei Korrekturen in dieser Fassung:
- *   - Muster: rowA und rowB unterschieden sich vorher in genau EINEM Bit.
- *     rowB[i] war rowA[i] mit 4096 auf den Index addiert, also nur Bit 12
- *     gekippt -- 98,4 % identisch und damit der günstigste denkbare Fall
- *     für den Sense-Amp. Genau umgekehrt ist es richtig: rowB trägt jetzt
- *     das bitweise Inverse von rowA. Nach zu kurzem tRP sind die Bitlines
- *     noch in Richtung der zuletzt aktivierten Row vorgespannt, und der
- *     Sense-Amp muss gegen diese Restspannung auflösen.
- *   - Verifikationsreihenfolge: siehe Kommentar bei Phase 2.
+ * Two corrections in this version:
+ *   - Pattern: rowA and rowB previously differed in exactly ONE bit.
+ *     rowB[i] was rowA[i] with 4096 added to the index, so only bit 12
+ *     flipped -- 98.4 % identical and thus the most favorable conceivable
+ *     case for the sense amp. Exactly the opposite is right: rowB now
+ *     carries the bitwise inverse of rowA. After too short a tRP the
+ *     bitlines are still biased towards the row activated last, and the
+ *     sense amp has to resolve against that residual voltage.
+ *   - Verification order: see the comment at phase 2.
  * ---------------------------------------------------------------------- */
-/* Muster für rowA; rowB trägt stets das Inverse davon. Phase 3 erhält das
- * frühere Adressmuster, damit reine Adressierungsfehler weiter abgedeckt
- * bleiben -- die Phasen 0-2 sind die Timing-Worst-Cases (Solid-Paar 0/1,
- * dann zwei Streifenmuster mit unterschiedlicher Bitline-Periode). */
+/* Pattern for rowA; rowB always carries the inverse of it. Phase 3 keeps
+ * the earlier address pattern so that pure addressing errors stay covered --
+ * phases 0-2 are the timing worst cases (solid pair 0/1, then two stripe
+ * patterns with a different bitline period). */
 static inline uint64_t bankconfl_word(uint64_t key, size_t r, size_t i,
                                       int phase)
 {
@@ -3909,16 +3961,16 @@ static inline uint64_t bankconfl_word(uint64_t key, size_t r, size_t i,
 
 static uint64_t test_bankconflict(ThreadCtx *ctx)
 {
-    /* v5.0: fixes Fenster statt Sweep durch ctx->size, siehe
-     * STRESS_WINDOW_BYTES-Kommentar. */
+    /* v5.0: fixed window instead of a sweep through ctx->size, see the
+     * STRESS_WINDOW_BYTES comment. */
     size_t win_off, win_size;
     compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
     uint64_t *p    = (uint64_t *)wbuf;
     uint64_t  err  = 0, iter = 0;
 
-    /* Stride zwischen zwei Rows in derselben Bank: typisch 8 Rows Abstand
-     * (abhängig vom Bank-Interleave). Wir testen mehrere Stride-Größen. */
+    /* Stride between two rows in the same bank: typically 8 rows apart
+     * (depending on the bank interleave). We test several stride sizes. */
     static const size_t bank_strides[] = { 8, 16, 32, 64 }; /* in DRAM_ROW units */
     const int n_strides = 4;
 
@@ -3930,17 +3982,18 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         uint64_t seed = ctx->seed ^ (iter * 0xBA0000CAFE000000ULL);
         uint64_t key  = seed ^ 0xC0DEBABE00000000ULL;
         uint64_t bytes_iter = 0;
-        /* Nicht iter % 4: das wäre an den Stride gekoppelt (Stride 8 immer
-         * mit Muster 0) und ergäbe nur 4 statt 16 Kombinationen. */
+        /* Not iter % 4: that would be tied to the stride (stride 8 always
+         * with pattern 0) and would give only 4 instead of 16
+         * combinations. */
         int      phase = (int)((iter / (uint64_t)n_strides) & 3);
 
         /* Phase 1: write alternating rows in same bank */
         for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
-            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer) -
-             * pro Schritt bereits 2 volle DRAM-Rows Arbeit, ungemaskert wie
-             * beim Vorbild. BankConfl ist im Plan explizit genannt: durch
-             * die A-16/A-18-Flush-Fixes (v0.6.0) deutlich langsamer als
-             * zuvor. */
+            /* C-11: mid-loop deadline check (pattern as in test_rowhammer) -
+             * already 2 full DRAM rows of work per step, unmasked as in the
+             * model. BankConfl is named explicitly in the plan: considerably
+             * slower than before due to the A-16/A-18 flush fixes
+             * (v0.6.0). */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto bankconflict_done;
@@ -3952,15 +4005,15 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
             /* Write rowA */
             for (size_t i = 0; i < wpr; i++)
                 rowA[i] = bankconfl_word(key, r, i, phase);
-            /* flush_buffer statt _mm_clflush: letzteres leert nur die eine
-             * Cacheline am Zeiger, nicht die komplette 4-KiB-Row. Von 64
-             * geschriebenen Cachelines blieb dadurch bis auf eine alles
-             * dirty im Cache, der beabsichtigte Bankkonflikt entstand nie. */
+            /* flush_buffer instead of _mm_clflush: the latter only empties the
+             * one cache line at the pointer, not the complete 4 KiB row. Of
+             * 64 written cache lines, all but one therefore stayed dirty in
+             * the cache and the intended bank conflict never arose. */
             flush_buffer((const uint8_t *)rowA, DRAM_ROW);
             _mm_mfence();
 
             /* Immediately activate rowB (forces precharge+activate of same bank).
-             * Inverses Muster zu rowA -- siehe Kopfkommentar. */
+             * Inverse pattern to rowA -- see the header comment. */
             for (size_t i = 0; i < wpr; i++)
                 rowB[i] = ~bankconfl_word(key, r, i, phase);
             flush_buffer((const uint8_t *)rowB, DRAM_ROW);
@@ -3975,23 +4028,22 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         }
         flush_buffer(wbuf, win_size);
 
-        /* Phase 2: verify -- SPALTENWEISE, nicht zeilenweise.
+        /* Phase 2: verify -- COLUMN-WISE, not row-wise.
          *
-         * Vorher lief die Verifikation Row für Row sequentiell durch die
-         * vollen 4 KiB. Von 64 gelesenen Cachelines folgte damit genau EINE
-         * auf ein Activate; die übrigen 63 waren Row-Hits und wurden
-         * zusätzlich vom L2-Streamer vorgeholt, kamen also mit reichlich
-         * Slack an. Ein transienter tRCD-Lesefehler (Daten vor dem
-         * Einschwingen der Sense-Amps übernommen) hatte dadurch nur 1/64
-         * der Gelegenheiten, überhaupt in einen Vergleich zu geraten.
+         * Previously the verification ran row by row sequentially through
+         * the full 4 KiB. Of 64 cache lines read, exactly ONE followed an
+         * activate; the other 63 were row hits and were additionally
+         * prefetched by the L2 streamer, so they arrived with plenty of
+         * slack. A transient tRCD read error (data taken before the sense
+         * amps had settled) therefore had only 1/64 of the opportunities to
+         * make it into a comparison at all.
          *
-         * In Spaltenreihenfolge ist jeder einzelne Zugriff ein Row-Miss:
-         * äußere Schleife über die Cacheline-Position innerhalb der Row,
-         * innere über die Rows. Gelesenes Volumen und geprüfte Bytes sind
-         * identisch, nur die Reihenfolge ändert sich. Der Abstand zwischen
-         * zwei aufeinanderfolgenden Zugriffen liegt bei mindestens
-         * stride_rows * DRAM_ROW (>= 32 KiB), also außerhalb jeder
-         * Prefetch-Reichweite. */
+         * In column order every single access is a row miss: the outer loop
+         * runs over the cache line position within the row, the inner one
+         * over the rows. The volume read and the bytes checked are
+         * identical, only the order changes. The distance between two
+         * consecutive accesses is at least stride_rows * DRAM_ROW
+         * (>= 32 KiB), so outside any prefetch range. */
         {
             static const size_t LINES_PER_ROW = DRAM_ROW / CACHE_LINE;
             static const size_t CL_WORDS      = CACHE_LINE / sizeof(uint64_t);
@@ -4001,9 +4053,9 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
             for (size_t ln = 0; ln < LINES_PER_ROW && !g_stop; ln++) {
                 for (size_t r = 0; r + stride_rows < rows && !g_stop;
                      r += stride_rows * 2) {
-                    /* Maskiert statt je Schritt: ein Schritt umfasst hier
-                     * nur noch 2 Cachelines statt 2 voller Rows, ungemaskert
-                     * würde clock_gettime() die Phase dominieren. */
+                    /* Masked instead of per step: a step here covers only 2 cache
+                     * lines instead of 2 full rows, and unmasked
+                     * clock_gettime() would dominate the phase. */
                     if ((chk++ & 0x3F) == 0 && ctx->use_deadline &&
                         deadline_passed(&ctx->deadline)) {
                         __atomic_fetch_add(&g_bytes_done, bytes_iter,
@@ -4046,44 +4098,43 @@ bankconflict_done:;
 }
 
 /* --- FAWStorm --------------------------------------------------------------
- * Maximale Aktivierungsrate statt maximalem Datenverkehr.
+ * Maximum activation rate instead of maximum data traffic.
  *
- * Abgrenzung zu den bestehenden Row-Tests: RowCross und BankConfl schreiben
- * jeweils VOLLE 4-KiB-Rows. Beide sind dadurch datenverkehrsdominiert - pro
- * Row-Aktivierung laufen 4096 Byte ueber den Bus, die ACT-Rate selbst
- * bleibt niedrig. Hier ist es genau umgekehrt: pro Row wird exakt EINE
- * Cacheline angefasst (64 Byte), danach geht es sofort in die naechste Row
- * einer anderen Bank. Das Verhaeltnis ACT pro uebertragenem Byte ist damit
- * um Faktor 64 hoeher als bei RowCross.
+ * Distinction from the existing row tests: RowCross and BankConfl each write
+ * FULL 4 KiB rows. Both are therefore dominated by data traffic - 4096 bytes
+ * run over the bus per row activation, the ACT rate itself stays low. Here
+ * it is exactly the other way round: exactly ONE cache line is touched per
+ * row (64 bytes), then it moves straight on to the next row of a different
+ * bank. The ratio of ACT per transferred byte is thus a factor of 64 higher
+ * than in RowCross.
  *
- * Was das trifft:
- *   - tFAW: das Fenster, in dem hoechstens vier Aktivierungen liegen
- *     duerfen. Nur mit hoher ACT-Rate ueberhaupt erreichbar.
- *   - tRRD_S/tRRD_L: Mindestabstand zwischen zwei Aktivierungen.
- *   - Stromversorgung: jedes Activate zieht einen Impuls aus VPP/VDD. Eine
- *     hohe ACT-Rate ist der stromspitzenreichste Betriebszustand, den DRAM
- *     kennt - deutlich impulsartiger als eine Dauer-Schreiblast.
+ * What this hits:
+ *   - tFAW: the window in which at most four activations may lie. Only
+ *     reachable at all with a high ACT rate.
+ *   - tRRD_S/tRRD_L: minimum distance between two activations.
+ *   - Power delivery: every activate draws a pulse from VPP/VDD. A high ACT
+ *     rate is the most current-spiky operating state DRAM knows -
+ *     considerably more impulsive than a sustained write load.
  *
- * Die Reihenfolge der Rows laeuft ueber rotierende Strides (1-16 Rows), um
- * unterschiedliche Bank-/Bank-Group-Kombinationen zu treffen. Wie schon bei
- * Hammer/BankConfl/RowCross gilt: die Zuordnung virtuelle Adresse ->
- * Bank/Row ist nicht bekannt und nur innerhalb einer 2-MiB-Huge-Page
- * ueberhaupt zusammenhaengend (Linux fordert sie per MADV_HUGEPAGE an,
- * unter Windows gibt es sie ohne Privileg nicht). Alle verwendeten Strides
- * bleiben deshalb bewusst unter 2 MiB; die Treffergenauigkeit ist wie bei
- * den anderen Row-Tests statistisch, nicht exakt.
+ * The order of the rows runs over rotating strides (1-16 rows) to hit
+ * different bank/bank group combinations. As already with
+ * Hammer/BankConfl/RowCross: the mapping virtual address -> bank/row is not
+ * known and contiguous only within a 2 MiB huge page (Linux requests them
+ * via MADV_HUGEPAGE, on Windows they do not exist without a privilege). All
+ * strides used therefore deliberately stay below 2 MiB; the hit accuracy is
+ * statistical, not exact, as with the other row tests.
  *
- * Der ACT-Sturm wird je Iteration FAW_ROUNDS-mal wiederholt, damit nicht
- * der einmalige Schreib-Setup die Laufzeit dominiert. Innerhalb einer Runde
- * werden erst alle Ziel-Lines geflusht und danach gelesen (nicht abwechselnd
- * flush/read): so steht die naechste Row-Aktivierung nicht hinter einem
- * clflush an, mehrere ACTs sind gleichzeitig unterwegs.
+ * The ACT storm is repeated FAW_ROUNDS times per iteration so that the
+ * one-off write setup does not dominate the runtime. Within a round all
+ * target lines are flushed first and read afterwards (not alternating
+ * flush/read): this way the next row activation is not queued behind a
+ * clflush, and several ACTs are in flight at the same time.
  *
- * Der Durchsatz ist bauartbedingt niedrig (64 Byte je Row-Aktivierung) -
- * erwartet und kein Bug, wie bei RefreshStr.
+ * The throughput is low by construction (64 bytes per row activation) -
+ * expected and not a bug, as with RefreshStr.
  * ---------------------------------------------------------------------- */
 
-#define FAW_ROUNDS 4   /* ACT-Sturm-Wiederholungen je Schreib-Setup */
+#define FAW_ROUNDS 4   /* ACT storm repetitions per write setup */
 
 static const size_t faw_strides[] = { 1, 2, 4, 8, 16 };  /* in DRAM_ROW */
 #define FAW_N_STRIDES ((int)(sizeof(faw_strides)/sizeof(faw_strides[0])))
@@ -4112,15 +4163,15 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
 
     do {
         size_t   stride = faw_strides[iter % FAW_N_STRIDES];
-        /* Spaltenposition innerhalb der Row rotiert mit, damit nicht immer
-         * dieselbe Cacheline jeder Row getestet wird. */
+        /* The column position within the row rotates along, so that not
+         * always the same cache line of every row is tested. */
         size_t   col    = (size_t)(iter % COLS_PER_ROW) * CACHE_LINE;
         uint64_t key    = ctx->seed ^ (iter * 0xFA000FA000FA0000ULL)
                                     ^ ((uint64_t)ctx->thread_id << 44);
         uint64_t bytes_iter = 0;
         size_t   r;
 
-        /* --- Setup: je Row eine Cacheline beschreiben ------------------- */
+        /* --- Setup: write one cache line per row ------------------------ */
         for (r = 0; r < rows; r += stride) {
             if ((r & 0xFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
@@ -4133,10 +4184,11 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
             bytes_iter += CACHE_LINE;
         }
 
-        /* --- ACT-Sturm -------------------------------------------------- */
+        /* --- ACT storm -------------------------------------------------- */
         for (int round = 0; round < FAW_ROUNDS && !g_stop; round++) {
-            /* Erst alle Ziel-Lines raeumen: danach ist jeder Lesezugriff
-             * unten garantiert ein echter DRAM-Zugriff mit Row-Activate. */
+            /* Evict all target lines first: after that every read access
+             * below is guaranteed to be a real DRAM access with a row
+             * activate. */
             for (r = 0; r < rows; r += stride) {
                 if ((r & 0xFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -4147,10 +4199,10 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
             }
             _mm_mfence();
 
-            /* Der eigentliche Sturm: eine Row nach der anderen, je genau
-             * ein Activate. Die acht Woerter der Line liegen nach dem
-             * ersten Zugriff im L1 - sie kosten kein weiteres Activate und
-             * erlauben trotzdem die vollstaendige Verifikation der Line. */
+            /* The actual storm: one row after another, exactly one activate
+             * each. The eight words of the line are in L1 after the first
+             * access - they cost no further activate and still allow the
+             * complete verification of the line. */
             for (r = 0; r < rows; r += stride) {
                 if ((r & 0xFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -4184,13 +4236,13 @@ fawstorm_done:;
 }
 
 /* --- TLBStress -------------------------------------------------------------
- * Stresst den TLB durch Zugriffe auf viele verschiedene 4K-Pages.
- * Bei großem RAM überschreitet der Buffer die TLB-Kapazität bei weitem
- * (typisch 1024–4096 Einträge = 4–16 MiB coverage).
- * Jeder TLB-Miss erzwingt einen Page-Walk, der seinerseits den IMC belastet
- * (Page-Tables liegen im RAM). Deckt Fehler auf die nur unter kombinierter
- * Page-Walk + Datenzugriff Last entstehen.
- * Zugriffsmuster: springt in 4K-Page-Schritten durch den Buffer.
+ * Stresses the TLB through accesses to many different 4K pages.
+ * With a lot of RAM the buffer exceeds the TLB capacity by far (typically
+ * 1024-4096 entries = 4-16 MiB coverage).
+ * Every TLB miss forces a page walk, which in turn loads the IMC (page
+ * tables live in RAM). Uncovers errors that only arise under a combined
+ * page walk + data access load.
+ * Access pattern: jumps through the buffer in 4K page steps.
  * ---------------------------------------------------------------------- */
 static uint64_t test_tlbstress(ThreadCtx *ctx)
 {
@@ -4204,8 +4256,8 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
 
     if (n_pages < 2) { ctx->errors += err; return err; }
 
-    /* v0.7.0 (C-15): n_pages aendert sich innerhalb der Funktion nicht,
-     * Bit-Breite fuer die Feistel-Bijektion daher einmalig vorab. */
+    /* v0.7.0 (C-15): n_pages does not change within the function, so the
+     * bit width for the Feistel bijection is computed once up front. */
     int half_bits = feistel_half_bits_for(n_pages);
 
     do {
@@ -4217,9 +4269,9 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
         /* Phase 1: write every page sequentially — content = (index ^ key).
          * Simple sequential write so the data is deterministic and verifiable. */
         for (size_t pg = 0; pg < n_pages && !g_stop; pg++) {
-            /* C-11: Mid-Loop-Deadline-Check (Muster wie test_rowhammer) -
-             * pro Page bereits eine volle 4-KiB-Row Arbeit, ungemaskert wie
-             * beim Vorbild. */
+            /* C-11: mid-loop deadline check (pattern as in test_rowhammer) -
+             * already a full 4 KiB row of work per page, unmasked as in the
+             * model. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto tlbstress_done;
@@ -4231,27 +4283,26 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
         }
         flush_buffer(ctx->buf, ctx->size);
 
-        /* Phase 2 (C-15): frueher LCG-Ziehung MIT Zuruecklegen (rund 37% der
-         * Pages blieben pro Durchlauf unbesucht) plus vollstaendiges Lesen
-         * aller 512 Woerter je besuchter Page - der TLB-Miss amortisierte
-         * sich dadurch ueber 512 Zugriffe (gemessen 1,21 ns/Zugriff, kaum
-         * TLB-gebunden). Jetzt: Feistel-Bijektion ueber n_pages (wie bei
-         * DepChain/PtrChase) - jede Page wird garantiert genau einmal
-         * besucht, Reihenfolge bleibt gestreut. Pro besuchter Page wird nur
-         * EIN Wort gelesen statt aller 512, erzwingt also einen TLB-Miss pro
-         * Zugriff (gemessen 79,51 ns/Zugriff, Faktor 66 gegenueber dem
-         * alten Muster). Die Wortposition innerhalb der Page rotiert pro
-         * Iteration (word_off), so dass ueber mehrere Iterationen dennoch
-         * die komplette Page abgedeckt wird. Huge-Page-Hinweise (madvise)
-         * sind nachrangig (C-15 Punkt 2) und bleiben bewusst offen: beim
-         * jetzigen Ein-Wort-Muster wirkt der Effekt erst richtig, siehe
-         * Verbesserung.md. */
+        /* Phase 2 (C-15): previously an LCG draw WITH replacement (about 37%
+         * of the pages stayed unvisited per pass) plus a complete read of
+         * all 512 words per visited page - the TLB miss thereby amortized
+         * over 512 accesses (measured 1.21 ns/access, hardly TLB bound).
+         * Now: a Feistel bijection over n_pages (as in DepChain/PtrChase) -
+         * every page is guaranteed to be visited exactly once, the order
+         * stays scattered. Only ONE word is read per visited page instead of
+         * all 512, which forces a TLB miss per access (measured 79.51
+         * ns/access, a factor of 66 over the old pattern). The word position
+         * within the page rotates per iteration (word_off), so that the
+         * complete page is still covered across several iterations. Huge
+         * page hints (madvise) are of secondary importance (C-15 point 2)
+         * and deliberately left open: with the current one-word pattern the
+         * effect only really takes hold, see Verbesserung.md. */
         uint64_t permkey  = seed ^ 0x7157B0FE7157B0FEULL;
         size_t   word_off = (size_t)((seed >> 16) % page_words);
         for (size_t i = 0; i < n_pages && !g_stop; i++) {
-            /* C-11: hier maskiert (0xFFFF) - anders als Phase 1 wird pro
-             * Page nur EIN Wort verarbeitet, ungemaskert waere der
-             * clock_gettime()-Overhead bei Millionen Pages dominant. */
+            /* C-11: masked here (0xFFFF) - unlike phase 1, only ONE word is
+             * processed per page, and unmasked the clock_gettime() overhead
+             * would be dominant with millions of pages. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -4271,9 +4322,9 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Schreibpass (volle Pages) + Lesepass (nur noch 1 Wort/Page statt
-         * page_words/Page) - g_bytes_done spiegelt damit das tatsaechlich
-         * uebertragene Datenvolumen, nicht mehr die volle Page-Groesse. */
+        /* Write pass (full pages) + read pass (only 1 word/page instead of
+         * page_words/page) - g_bytes_done therefore reflects the data volume
+         * actually transferred, no longer the full page size. */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 tlbstress_done:;
@@ -4284,19 +4335,19 @@ tlbstress_done:;
 }
 
 /* --- WriteStorm ------------------------------------------------------------
- * NT-Store-Flut: jeder Thread flutet seinen eigenen, disjunkten Chunk mit
- * Non-Temporal-Stores (siehe main(): ctxs[t].buf = buf + t*chunk, wie bei
- * RMWStorm). Maximiert den Write-Queue-Druck des IMC: viele gleichzeitige
- * Dirty-Lines aus verschiedenen Threads (auf disjunkten Bereichen, aber
- * parallel) erzwingen Write-Combining- und Flush-Entscheidungen im
- * IMC-Scheduler. Deckt Fehler auf, die nur bei maximalem gleichzeitigem
- * Schreibdruck entstehen — stresst tWR (Write Recovery, muss vor dem
- * naechsten Precharge derselben Row ablaufen). KEIN tWTR-Test (D-08):
- * Schreib- und Lesephase sind pro Iteration komplett getrennt (erst
- * kompletter NT-Store-Pass ueber den ganzen Chunk, dann erst der
- * Read-Verify-Pass) - tWTR braucht einen engen, unmittelbaren
- * Write-zu-Read-Wechsel auf derselben Row, den dieser Test so nicht
- * erzeugt (siehe BusTurn/RdRdStr/WrWrStr fuer echte Bus-Timing-Tests).
+ * NT store flood: every thread floods its own disjoint chunk with
+ * non-temporal stores (see main(): ctxs[t].buf = buf + t*chunk, as in
+ * RMWStorm). Maximizes the write queue pressure on the IMC: many
+ * simultaneous dirty lines from different threads (on disjoint regions, but
+ * in parallel) force write combining and flush decisions in the IMC
+ * scheduler. Uncovers errors that only arise under maximum simultaneous
+ * write pressure - stresses tWR (write recovery, which has to elapse before
+ * the next precharge of the same row). NOT a tWTR test (D-08): the write and
+ * read phases are completely separate per iteration (first a complete NT
+ * store pass over the whole chunk, only then the read verify pass) - tWTR
+ * needs a tight, immediate write-to-read turnaround on the same row, which
+ * this test does not produce this way (see BusTurn/RdRdStr/WrWrStr for real
+ * bus timing tests).
  * ---------------------------------------------------------------------- */
 static uint64_t test_writestorm(ThreadCtx *ctx)
 {
@@ -4304,7 +4355,7 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    /* Interleave granularity: 1 Cache-Line = 8 uint64 words */
+    /* Interleave granularity: 1 cache line = 8 uint64 words */
     static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
 
     do {
@@ -4317,7 +4368,7 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
          * Non-temporal so all lines hit the write buffer simultaneously */
         uint64_t s = seed;
         for (i = 0; i < n; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+            /* C-11: mid-loop deadline check, masked (0xFFFF). */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -4394,32 +4445,29 @@ writestorm_done:;
 
 
 /* =========================================================================
- * v0.8.0 -- Signalintegritaet (SSOStorm) und Lasttransienten (LoadStep)
+ * v0.8.0 -- signal integrity (SSOStorm) and load transients (LoadStep)
  *
- * Gemeinsame Musterbasis der beiden Tests. Jeder Test vor v0.8.0 schreibt
- * xorshift-Zufallsdaten oder index-abgeleitete Muster - auf Bit-Ebene ist
- * das der DURCHSCHNITTSFALL (im Mittel kippt die Haelfte der DQ-Leitungen
- * je Beat), nie der elektrische Worst Case. Genau deshalb arbeiten
- * TM5/anta777-Configs mit festen Mustern statt mit einem RNG: alles was
- * VDDQ, VDDIO, Drive Strength und Termination betrifft, wird von
- * Zufallsdaten nur zufaellig getroffen.
+ * Common pattern basis of the two tests. Every test before v0.8.0 writes
+ * xorshift random data or index-derived patterns - on the bit level that is
+ * the AVERAGE CASE (on average half the DQ lines flip per beat), never the
+ * electrical worst case. That is exactly why TM5/anta777 configs work with
+ * fixed patterns instead of an RNG: everything concerning VDDQ, VDDIO, drive
+ * strength and termination is only hit by chance with random data.
  *
- * DDR5-Geometrie, auf die die Muster ausgelegt sind: ein Sub-Channel ist
- * 32 Bit breit, eine 64-Byte-Cacheline geht als BL16 ueber den Bus, also
- * 16 Beats zu je 4 Byte. Ein uint64_t deckt damit exakt zwei
- * aufeinanderfolgende Beats ab - auf Little-Endian sind die niederwertigen
- * 32 Bit der zeitlich fruehere Beat. Ein Muster, das pro uint64_t zwischen
- * unterer und oberer Haelfte wechselt, laesst also auf dem realen Bus jede
- * DQ-Leitung bei JEDEM Beat kippen.
+ * The DDR5 geometry the patterns are designed for: a sub-channel is 32 bits
+ * wide, a 64-byte cache line goes over the bus as BL16, so 16 beats of 4
+ * bytes each. A uint64_t therefore covers exactly two consecutive beats - on
+ * little endian the low 32 bits are the temporally earlier beat. A pattern
+ * that alternates between the lower and upper half per uint64_t thus makes
+ * every DQ line flip on EVERY beat on the real bus.
  *
- * BEWUSSTE EINSCHRAENKUNG: innerhalb einer Phase ist der geschriebene Wert
- * (ausser in Phase 2) fuer alle Woerter identisch. Ein reiner
- * ADRESS-Fehler (Zugriff landet in der falschen Zeile/Bank, Daten selbst
- * intakt) faellt hier daher NICHT auf - dafuer sind BitReversal, TwoLane
- * und DepChain da, deren Erwartungswert vom Index abhaengt. SSOStorm
- * zielt ausschliesslich auf die elektrische Seite; das Muster dafuer
- * index-abhaengig zu machen wuerde genau die Eigenschaft zerstoeren, um
- * die es geht (gleichzeitiges Schalten ALLER Leitungen).
+ * DELIBERATE LIMITATION: within a phase the value written is identical for
+ * all words (except in phase 2). A pure ADDRESS error (an access lands in
+ * the wrong row/bank, the data itself intact) is therefore NOT caught here -
+ * BitReversal, TwoLane and DepChain are there for that, and their expected
+ * value depends on the index. SSOStorm targets the electrical side
+ * exclusively; making its pattern index dependent would destroy exactly the
+ * property that matters (simultaneous switching of ALL lines).
  * ========================================================================= */
 
 #define SSO_PHASES 4
@@ -4428,33 +4476,33 @@ static inline uint64_t sso_word(int phase, size_t line)
 {
     switch (phase) {
     case 0:
-        /* Solid: Beat n = 0x00000000, Beat n+1 = 0xFFFFFFFF. Alle 32 DQ
-         * kippen bei jedem Beat -> maximaler Schaltstrom (SSO/Ground
-         * Bounce), der elektrische Worst Case schlechthin. */
+        /* Solid: beat n = 0x00000000, beat n+1 = 0xFFFFFFFF. All 32 DQ flip
+         * on every beat -> maximum switching current (SSO/ground bounce),
+         * the electrical worst case par excellence. */
         return 0xFFFFFFFF00000000ULL;
     case 1:
-        /* Wie 0, aber um einen Beat versetzt: die Umschaltflanke liegt
-         * damit an der anderen Position relativ zum Burst-Start (Preamble/
-         * Postamble sehen ein anderes Bild). */
+        /* Like 0, but offset by one beat: the switching edge thus sits at
+         * the other position relative to the burst start (preamble/
+         * postamble see a different picture). */
         return 0x00000000FFFFFFFFULL;
     case 2: {
-        /* Crosstalk-Opfer: EINE DQ-Leitung wird konstant auf 0 gehalten,
-         * die 31 Nachbarn schalten mit vollem Hub. Uebersprechen aus den
-         * Nachbarleitungen ist damit das einzige, was das Opfer-Bit
-         * kippen kann. Die Opfer-Leitung rotiert ueber den Line-Index,
-         * damit alle 32 Positionen drankommen - das ist zugleich die
-         * einzige Phase mit adressabhaengigem Erwartungswert. */
+        /* Crosstalk victim: ONE DQ line is held constantly at 0 while the
+         * 31 neighbors switch at full swing. Crosstalk from the neighboring
+         * lines is thus the only thing that can flip the victim bit. The
+         * victim line rotates over the line index so that all 32 positions
+         * get their turn - this is at the same time the only phase with an
+         * address-dependent expected value. */
         uint32_t victim = (uint32_t)(line & 31);
         uint32_t hi     = 0xFFFFFFFFu & ~(1u << victim);
         return ((uint64_t)hi << 32);
     }
     default:
-        /* Anti-DBI/Schachbrett: pro Beat sind exakt 16 der 32 Bit gesetzt,
-         * trotzdem kippen alle 32 zwischen den Beats. Write-DBI hat damit
-         * keine Mehrheit, an der es die Zahl der schaltenden Leitungen
-         * reduzieren koennte - die Invertierungslogik laeuft genau an
-         * ihrer Entscheidungsschwelle. Im Array ist es zugleich das
-         * klassische Schachbrettmuster (Zell-zu-Zell-Kopplung). */
+        /* Anti-DBI/checkerboard: exactly 16 of the 32 bits are set per
+         * beat, yet all 32 flip between the beats. Write DBI therefore has
+         * no majority by which it could reduce the number of switching
+         * lines - the inversion logic runs exactly at its decision
+         * threshold. In the array it is at the same time the classic
+         * checkerboard pattern (cell-to-cell coupling). */
         return 0xAAAAAAAA55555555ULL;
     }
 }
@@ -4470,19 +4518,18 @@ static const char *sso_phase_name(int phase)
 }
 
 /* --- SSOStorm --------------------------------------------------------------
- * Worst-Case-Schaltmuster auf dem DQ-Bus: NT-Store-Flut mit den vier
- * sso_word()-Mustern, danach Read-Back-Verifikation. Aufbau bewusst
- * identisch zu WriteStorm (gleicher Zugriffspfad, gleiche Fenstergroesse) -
- * der einzige Unterschied ist das Bitmuster, damit ein Fehler hier
- * eindeutig der Signalintegritaet zuzuordnen ist und nicht der
- * Zugriffsart.
+ * Worst-case switching patterns on the DQ bus: an NT store flood with the
+ * four sso_word() patterns, followed by read-back verification. The setup is
+ * deliberately identical to WriteStorm (same access path, same window size)
+ * - the only difference is the bit pattern, so that an error here can be
+ * attributed unambiguously to signal integrity and not to the access type.
  *
- * NT-Stores statt normaler Stores, weil nur so garantiert ist, dass das
- * Muster den Bus auch wirklich in dieser Form erreicht: ein normaler Store
- * laeuft ueber RFO + Write-Back und mischt Lesetransfers dazwischen.
+ * NT stores instead of normal stores, because only that guarantees the
+ * pattern actually reaches the bus in this form: a normal store runs through
+ * RFO + write-back and mixes read transfers in between.
  *
- * Jede Iteration schreibt das Muster und anschliessend sein Komplement
- * (inv-Schleife), damit jede Zelle beide Zustaende sieht.
+ * Every iteration writes the pattern and afterwards its complement (the inv
+ * loop), so that every cell sees both states.
  * ---------------------------------------------------------------------- */
 static uint64_t test_ssostorm(ThreadCtx *ctx)
 {
@@ -4499,9 +4546,9 @@ static uint64_t test_ssostorm(ThreadCtx *ctx)
         size_t   i;
 
         for (int inv = 0; inv < 2 && !g_stop; inv++) {
-            /* Phase 1: NT-Store-Flut mit dem Worst-Case-Muster */
+            /* Phase 1: NT store flood with the worst-case pattern */
             for (i = 0; i < n; i++) {
-                /* C-11-Muster: maskierter Mid-Loop-Deadline-Check. */
+                /* C-11 pattern: masked mid-loop deadline check. */
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -4515,8 +4562,8 @@ static uint64_t test_ssostorm(ThreadCtx *ctx)
             _mm_sfence();
             _mm_mfence();
 
-            /* Phase 2: Read-Back. NT-Stores haben den Cache umgangen, die
-             * Lines kommen daher aus dem DRAM zurueck - kein Flush noetig. */
+            /* Phase 2: read back. The NT stores bypassed the cache, so the
+             * lines come back from DRAM - no flush needed. */
             for (i = 0; i < n && !g_stop; i++) {
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -4527,11 +4574,11 @@ static uint64_t test_ssostorm(ThreadCtx *ctx)
                 if (inv) exp = ~exp;
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
-                    /* Phasenname statt "SSOStorm": die vier Muster zeigen
-                     * unterschiedliche Ursachen an (Schaltstrom vs.
-                     * Uebersprechen vs. DBI-Schwelle) und haben deshalb
-                     * eigene DIAGNOSIS[]-Eintraege - gleiches Vorgehen wie
-                     * bei TwoLaneHi/Lo und SeqStormInv. */
+                    /* Phase name instead of "SSOStorm": the four patterns indicate
+                     * different causes (switching current vs. crosstalk vs.
+                     * DBI threshold) and therefore have their own
+                     * DIAGNOSIS[] entries - same approach as with
+                     * TwoLaneHi/Lo and SeqStormInv. */
                     log_error(ctx->thread_id, sso_phase_name(phase),
                               (uint64_t)i * 8, exp, got);
                     err++;
@@ -4551,59 +4598,57 @@ ssostorm_done:;
 }
 
 /* --- LoadStep --------------------------------------------------------------
- * Lastsprung-Test gegen das Power Delivery des Moduls.
+ * Load step test against the power delivery of the module.
  *
- * Jeder andere Test in RAMpage ist Steady-State: der PMIC auf dem DDR5-Modul
- * hat sich nach wenigen Millisekunden auf die anliegende Last eingeregelt,
- * VDD/VDDQ stehen dann stabil (wenn auch abgesenkt). Der Fehlermodus, den
- * das nie trifft, ist der TRANSIENTE: springt die Last innerhalb weniger
- * Mikrosekunden von 0 auf volle Schreiblast, folgt der Regler nicht schnell
- * genug und die Spannung bricht kurzzeitig ein (Undershoot). Bei knapp
- * eingestelltem VDDQ ist genau dieser Einbruch der Moment, in dem Daten
- * kippen.
+ * Every other test in RAMpage is steady state: after a few milliseconds the
+ * PMIC on the DDR5 module has settled on the load present, and VDD/VDDQ then
+ * stand stable (albeit lowered). The failure mode this never hits is the
+ * TRANSIENT one: if the load jumps from 0 to full write load within a few
+ * microseconds, the regulator does not follow fast enough and the voltage
+ * dips briefly (undershoot). With a tightly set VDDQ, exactly that dip is
+ * the moment data flips.
  *
- * Umsetzung: Rechteck-Lastprofil mit 50% Tastverhaeltnis, Periode pro
- * Iteration durchgestimmt (50us..1ms = 20kHz..1kHz), um die Regelschleife
- * des PMIC und die Resonanz der Modul-Entkopplung zu treffen statt nur eine
- * einzelne Frequenz zu erwischen. Waehrend der Burst-Phase laeuft die
- * NT-Store-Flut mit dem SSO-Worst-Case-Muster (maximaler Schaltstrom, siehe
- * sso_word()), waehrend der Idle-Phase wird der Speicher NICHT angefasst.
+ * Implementation: a square load profile with a 50% duty cycle, the period
+ * swept per iteration (50us..1ms = 20kHz..1kHz) in order to hit the control
+ * loop of the PMIC and the resonance of the module decoupling instead of
+ * catching only a single frequency. During the burst phase the NT store
+ * flood runs with the SSO worst-case pattern (maximum switching current, see
+ * sso_word()), during the idle phase memory is NOT touched.
  *
- * SYNCHRONISATION OHNE BARRIER -- wichtig: der Lastsprung wirkt nur, wenn
- * ALLE Threads gleichzeitig springen; einzeln versetzt mitteln sie sich zu
- * konstanter Last weg. Die naheliegende Loesung (pthread_barrier) ist hier
- * bewusst NICHT verwendet: genau daran ist die alte ShareStorm-Version
- * gescheitert (Teilnehmerzahl != tatsaechliche Worker-Zahl -> Threads
- * verlassen die Barrier unsynchron -> False Positives, siehe ausfuehrlichen
- * Kommentar bei test_sharingstorm()). Stattdessen leitet jeder Thread seine
- * Phase aus der ABSOLUTEN Monotonic Clock ab: fmod(now, period) < period/2
- * ist fuer alle Threads zur selben Zeit wahr, ganz ohne gemeinsamen
- * Zustand, ohne Teilnehmerzahl und ohne Deadlock-Risiko beim
- * Deadline-Ausstieg. Die Threads koennen sich dadurch prinzipbedingt nicht
- * gegenseitig verklemmen, und da jeder Thread ausschliesslich in seinem
- * eigenen, disjunkten ctx->buf arbeitet, kann eine Fehlsynchronisation
- * hier auch keine False Positives erzeugen.
+ * SYNCHRONIZATION WITHOUT A BARRIER -- important: the load step only takes
+ * effect if ALL threads jump at the same time; offset individually they
+ * average out into a constant load. The obvious solution (pthread_barrier)
+ * is deliberately NOT used here: that is exactly what the old ShareStorm
+ * version failed on (participant count != actual worker count -> threads
+ * leave the barrier unsynchronized -> false positives, see the detailed
+ * comment at test_sharingstorm()). Instead every thread derives its phase
+ * from the ABSOLUTE monotonic clock: fmod(now, period) < period/2 is true
+ * for all threads at the same time, entirely without shared state, without a
+ * participant count and without a deadlock risk on the deadline exit. The
+ * threads therefore cannot block each other by construction, and since every
+ * thread works exclusively in its own disjoint ctx->buf, a
+ * missynchronization here cannot produce false positives either.
  *
- * Der Durchsatz liegt bauartbedingt bei etwa der Haelfte von SSOStorm
- * (50% Tastverhaeltnis) - das ist erwartet und kein Bug.
+ * The throughput is about half of SSOStorm by construction (50% duty cycle)
+ * - that is expected and not a bug.
  * ---------------------------------------------------------------------- */
 
-/* Halbe Periode = Burst-Dauer. Untergrenze 50us bewusst nicht kleiner: bei
- * kuerzeren Fenstern dominiert der Overhead des Chunk-Rhythmus (siehe
- * LOADSTEP_CHUNK_WORDS) die Flanke, der Lastsprung wird dann weich statt
- * steil. */
+/* Half a period = burst duration. The lower bound of 50us is deliberately
+ * not smaller: with shorter windows the overhead of the chunk rhythm (see
+ * LOADSTEP_CHUNK_WORDS) dominates the edge, and the load step becomes soft
+ * instead of steep. */
 static const long LOADSTEP_PERIODS_NS[] = {
     50000L, 100000L, 200000L, 500000L, 1000000L
 };
 #define LOADSTEP_N_PERIODS ((int)(sizeof(LOADSTEP_PERIODS_NS)/sizeof(LOADSTEP_PERIODS_NS[0])))
 
-/* NT-Stores zwischen zwei Uhrzeit-Abfragen. 256 Woerter = 2 KiB, bei
- * realistischer Schreibrate deutlich unter 1us - fein genug, um die
- * 25us-Flanke der schnellsten Periode sauber zu treffen, grob genug, damit
- * clock_gettime() nicht die Haelfte der Burst-Zeit frisst. */
+/* NT stores between two clock queries. 256 words = 2 KiB, at a realistic
+ * write rate considerably below 1us - fine enough to hit the 25us edge of
+ * the fastest period cleanly, coarse enough that clock_gettime() does not
+ * eat half of the burst time. */
 #define LOADSTEP_CHUNK_WORDS 256
 
-/* Dauer der Lastsprung-Phase je Iteration, danach wird verifiziert. */
+/* Duration of the load step phase per iteration, verification follows. */
 #define LOADSTEP_ITER_SECS   0.25
 
 static uint64_t test_loadstep(ThreadCtx *ctx)
@@ -4624,12 +4669,12 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
         int    phase     = (int)(iter % SSO_PHASES);
 
         uint64_t bytes_iter = 0;
-        size_t   idx        = 0;   /* Schreibposition im Fenster           */
-        size_t   written    = 0;   /* insgesamt geschriebene Woerter        */
+        size_t   idx        = 0;   /* write position in the window          */
+        size_t   written    = 0;   /* total words written                   */
         double   t_end      = now_secs() + LOADSTEP_ITER_SECS;
         size_t   i;
 
-        /* --- Lastsprung-Phase ------------------------------------------ */
+        /* --- Load step phase ------------------------------------------- */
         while (!g_stop) {
             double now = now_secs();
             if (now >= t_end) break;
@@ -4639,7 +4684,7 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
             }
 
             if (fmod(now, period) < half) {
-                /* Burst: volle NT-Store-Last mit maximalem Schaltstrom */
+                /* Burst: full NT store load with maximum switching current */
                 for (size_t k = 0; k < LOADSTEP_CHUNK_WORDS; k++) {
                     uint64_t val = sso_word(phase, idx / CL_WORDS);
                     _mm_stream_si64((long long *)(p + idx), (long long)val);
@@ -4649,24 +4694,25 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
                 written    += LOADSTEP_CHUNK_WORDS;
                 bytes_iter += LOADSTEP_CHUNK_WORDS * sizeof(uint64_t);
             } else {
-                /* Idle: KEIN Speicherzugriff - das ist der halbe Test. */
+                /* Idle: NO memory access - that is half the test. */
                 _mm_pause();
             }
         }
         _mm_sfence();
         _mm_mfence();
 
-        /* --- Verifikation ---------------------------------------------- */
-        /* idx startet jede Iteration bei 0 und laeuft zyklisch weiter -
-         * beschrieben (ggf. mehrfach, aber immer mit demselben positions-
-         * abhaengigen Wert) ist damit genau das Praefix [0, min(written, n)). */
+        /* --- Verification ---------------------------------------------- */
+        /* idx starts at 0 every iteration and continues cyclically - what
+         * has been written (possibly several times, but always with the same
+         * position-dependent value) is therefore exactly the prefix
+         * [0, min(written, n)). */
         size_t vn = (written < n) ? written : n;
 
-        /* Die Verify-Reads der VORIGEN Iteration liegen noch im Cache; die
-         * NT-Stores oben haben sie zwar invalidiert, aber nur fuer die
-         * tatsaechlich beschriebenen Lines. Flush deshalb ueber den ganzen
-         * zu pruefenden Bereich, sonst liest die Verifikation ggf. eine
-         * Cache-Kopie statt der DRAM-Zelle. */
+        /* The verify reads of the PREVIOUS iteration are still in the
+         * cache; the NT stores above did invalidate them, but only for the
+         * lines actually written. Flush over the whole region to be checked,
+         * therefore, otherwise the verification may read a cache copy
+         * instead of the DRAM cell. */
         flush_buffer((const uint8_t *)p, vn * sizeof(uint64_t));
 
         for (i = 0; i < vn && !g_stop; i++) {
@@ -4696,43 +4742,43 @@ loadstep_done:;
 }
 
 /* --- MaskWr ----------------------------------------------------------------
- * Partielle Writes: der Pfad, den kein anderer Test betritt.
+ * Partial writes: the path no other test enters.
  *
- * Ein normaler Store aus dem Userspace erzeugt NIE einen partiellen
- * DRAM-Write - er laedt die Line per RFO und schreibt sie spaeter komplett
- * zurueck. Auch WriteStorm/SeqStorm erzeugen keine: deren NT-Stores laufen
- * sequenziell durch den Speicher, der Write-Combining-Buffer fuellt sich
- * dabei immer vollstaendig und wird als ganze 64-Byte-Line evakuiert.
+ * A normal store from userspace NEVER produces a partial DRAM write - it
+ * loads the line via RFO and writes it back completely later. WriteStorm/
+ * SeqStorm do not produce any either: their NT stores run sequentially
+ * through memory, so the write-combining buffer always fills completely and
+ * is evacuated as a whole 64-byte line.
  *
- * Hier wird pro Cacheline gezielt genau EIN Wort per NT-Store beschrieben
- * und sofort mit sfence herausgedrueckt. Der WC-Buffer ist zu diesem
- * Zeitpunkt nur teilbefuellt, der Transfer geht damit als partieller Write
- * mit Byte-Enables auf den Bus. Fuer DDR5 ist das der teure Sonderfall:
- * das On-Die-ECC schuetzt ein komplettes Codewort, ein Teil-Write zwingt
- * den Baustein daher zu einem internen Read-Modify-Write, um das ECC-Wort
- * neu zu berechnen. Das ist ein eigener, deutlich zeitkritischerer Pfad als
- * jeder Voll-Line-Write.
+ * Here exactly ONE word per cache line is written deliberately via an NT
+ * store and pushed out immediately with an sfence. At that moment the WC
+ * buffer is only partially filled, so the transfer goes onto the bus as a
+ * partial write with byte enables. For DDR5 that is the expensive special
+ * case: the on-die ECC protects a complete code word, so a partial write
+ * forces the device into an internal read-modify-write to recompute the ECC
+ * word. That is a separate, considerably more timing-critical path than any
+ * full-line write.
  *
- * Die Verifikation prueft nicht nur das Zielwort, sondern ausdruecklich
- * auch die sieben NICHT beschriebenen Woerter derselben Line: genau deren
- * Beschaedigung waere das Symptom eines fehlgeschlagenen Byte-Maskierungs-
- * bzw. ECC-RMW-Zyklus.
+ * The verification checks not only the target word but explicitly also the
+ * seven words of the same line that were NOT written: their corruption in
+ * particular would be the symptom of a failed byte masking or ECC RMW cycle.
  *
- * Rotierend ueber die Iterationen: Zielwort-Position (0-7) und Maskenbreite
- * (8 Byte per _mm_stream_si64 bzw. 4 Byte per _mm_stream_si32), damit alle
- * Byte-Lane-Positionen drankommen.
+ * Rotating over the iterations: target word position (0-7) and mask width
+ * (8 bytes via _mm_stream_si64 or 4 bytes via _mm_stream_si32), so that all
+ * byte lane positions get their turn.
  *
- * Das sfence je Line deckelt den Durchsatz hart (jeder Store wird einzeln
- * herausgedrueckt statt kombiniert) - niedrige GB/s sind hier erwartet und
- * kein Bug, analog zu RefreshStr.
+ * The sfence per line caps the throughput hard (every store is pushed out
+ * individually instead of combined) - low GB/s are expected here and not a
+ * bug, analogous to RefreshStr.
  *
- * MASKWR_ROUNDS: die Teil-Write-Phase laeuft mehrfach je Setup. Ohne das
- * dominieren Grundmuster-Pass (64 B/Line schreiben) und Verify-Pass
- * (64 B/Line lesen) die Laufzeit voellig - im ersten Messlauf lag der Test
- * dadurch bei 19 GB/s, also nahe an normaler Voll-Line-Bandbreite, und die
- * partiellen Writes, um die es geht, waren nur eine Randerscheinung. Jede
- * Runde schreibt einen anderen Wert (round-abhaengiger Salt), verifiziert
- * wird gegen die zuletzt VOLLSTAENDIG geschriebene Runde.
+ * MASKWR_ROUNDS: the partial write phase runs several times per setup.
+ * Without that, the base pattern pass (writing 64 B/line) and the verify
+ * pass (reading 64 B/line) dominate the runtime completely - in the first
+ * measurement run the test was at 19 GB/s because of that, so close to
+ * normal full-line bandwidth, and the partial writes it is all about were
+ * only a marginal phenomenon. Every round writes a different value (a
+ * round-dependent salt), and verification is against the last round written
+ * COMPLETELY.
  * ---------------------------------------------------------------------- */
 #define MASKWR_ROUNDS 8
 static inline uint64_t maskwr_base(uint64_t key, size_t line, size_t word)
@@ -4746,12 +4792,12 @@ static inline uint64_t maskwr_base(uint64_t key, size_t line, size_t word)
 
 static inline uint64_t maskwr_over(uint64_t key, size_t line, int round)
 {
-    /* Deutlich anderes Bitbild als maskwr_base(), damit ein nicht
-     * ausgefuehrter oder an der falschen Stelle gelandeter Teil-Write
-     * garantiert auffaellt. `round` geht mit ein, damit jede der
-     * MASKWR_ROUNDS Runden einen anderen Wert an dieselbe Stelle schreibt -
-     * sonst waere ab Runde 2 nicht mehr unterscheidbar, ob der Teil-Write
-     * ueberhaupt noch ausgefuehrt wurde. */
+    /* A clearly different bit picture than maskwr_base(), so that a partial
+     * write that was not executed or landed in the wrong place is guaranteed
+     * to stand out. `round` is included so that each of the MASKWR_ROUNDS
+     * rounds writes a different value to the same spot - otherwise, from
+     * round 2 on, it would no longer be distinguishable whether the partial
+     * write was executed at all. */
     uint64_t x = ~key ^ ((uint64_t)line * 0xD6E8FEB86659FD93ULL)
                       ^ ((uint64_t)round * 0x94D049BB133111EBULL);
     x ^= x >> 32; x *= 0xD6E8FEB86659FD93ULL;
@@ -4773,12 +4819,12 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
     do {
         uint64_t key    = ctx->seed ^ (iter * 0x4D3A5F1200BEEF00ULL)
                                     ^ ((uint64_t)ctx->thread_id << 40);
-        size_t   tgt    = (size_t)(iter % CL_WORDS);        /* Zielwort in der Line */
-        int      narrow = (int)((iter / CL_WORDS) & 1);     /* 4-Byte- statt 8-Byte-Maske */
+        size_t   tgt    = (size_t)(iter % CL_WORDS);        /* target word in the line */
+        int      narrow = (int)((iter / CL_WORDS) & 1);     /* 4-byte instead of 8-byte mask */
         uint64_t bytes_iter = 0;
         size_t   l, w;
 
-        /* --- Phase 1: Grundmuster in die komplette Line ----------------- */
+        /* --- Phase 1: base pattern into the complete line --------------- */
         for (l = 0; l < lines; l++) {
             if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
@@ -4790,22 +4836,21 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
                 line[w] = maskwr_base(key, l, w);
             bytes_iter += CACHE_LINE;
         }
-        /* Alles ins DRAM zurueckschreiben und den Cache raeumen: der
-         * partielle Write unten wirkt nur, wenn die Line NICHT im Cache
-         * liegt - sonst faengt der Cache ihn ab und es entsteht am Bus
-         * ueberhaupt kein Teil-Transfer. */
+        /* Write everything back to DRAM and evict the cache: the partial
+         * write below only takes effect if the line is NOT in the cache -
+         * otherwise the cache catches it and no partial transfer appears on
+         * the bus at all. */
         flush_buffer((const uint8_t *)p, lines * CACHE_LINE);
 
-        /* --- Phase 2: je Line genau EIN Wort per NT-Store + sfence ------
-         * MASKWR_ROUNDS Durchgaenge, jeder mit eigenem Wert. `done_round`/
-         * `done_lines` halten fest, wie weit der letzte (ggf. durch die
-         * Deadline abgebrochene) Durchgang gekommen ist - die Verifikation
-         * unten braucht das, um pro Line den richtigen Erwartungswert zu
-         * bilden. Ohne diese Buchfuehrung meldete ein Abbruch mitten in
-         * einer Runde die noch nicht erreichten Lines faelschlich als
-         * Fehler (False Positives). */
-        int    done_round = -1;   /* letzte vollstaendig geschriebene Runde */
-        size_t done_lines = 0;    /* Lines mit Wert aus done_round + 1      */
+        /* --- Phase 2: exactly ONE word per line via NT store + sfence ---
+         * MASKWR_ROUNDS passes, each with its own value. `done_round`/
+         * `done_lines` record how far the last pass (possibly aborted by the
+         * deadline) got - the verification below needs that to form the
+         * right expected value per line. Without this bookkeeping, an abort
+         * in the middle of a round reported the lines not yet reached
+         * wrongly as errors (false positives). */
+        int    done_round = -1;   /* last completely written round */
+        size_t done_lines = 0;    /* lines with the value from done_round + 1 */
         int    aborted    = 0;
 
         for (int round = 0; round < MASKWR_ROUNDS && !g_stop && !aborted; round++) {
@@ -4824,10 +4869,10 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
                 else
                     _mm_stream_si64((long long *)slot, (long long)val);
 
-                /* Erzwingt die Evakuierung des nur teilbefuellten
-                 * WC-Buffers - ohne das wuerden mehrere Teil-Stores
-                 * zusammengefasst und der Transfer waere am Ende doch
-                 * wieder (fast) vollstaendig. */
+                /* Forces the evacuation of the only partially filled WC
+                 * buffer - without it several partial stores would be
+                 * combined and the transfer would in the end be (almost)
+                 * complete after all. */
                 _mm_sfence();
                 bytes_iter += narrow ? 4 : 8;
             }
@@ -4835,14 +4880,14 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
         }
         _mm_mfence();
 
-        /* Nichts geschrieben (Abbruch in Runde 0 vor der ersten Line) ->
-         * es gibt keinen sinnvollen Erwartungswert fuer das Zielwort. */
+        /* Nothing written (abort in round 0 before the first line) ->
+         * there is no meaningful expected value for the target word. */
         if (done_round < 0 && done_lines == 0) {
             __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
             goto maskwrite_done;
         }
 
-        /* --- Phase 3: Zielwort UND unberuehrte Nachbarn pruefen --------- */
+        /* --- Phase 3: check the target word AND untouched neighbors ----- */
         flush_buffer((const uint8_t *)p, lines * CACHE_LINE);
         for (l = 0; l < lines && !g_stop; l++) {
             if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
@@ -4851,21 +4896,22 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
                 goto maskwrite_done;
             }
             uint64_t *line = p + l * CL_WORDS;
-            /* Lines vor done_lines tragen bereits den Wert der angefangenen
-             * Runde done_round+1, alle uebrigen den von done_round. */
+            /* Lines before done_lines already carry the value of the round
+             * done_round+1 that was started, all others that of
+             * done_round. */
             int       vround = (l < done_lines) ? (done_round + 1) : done_round;
             uint64_t  val    = maskwr_over(key, l, vround);
 
             for (w = 0; w < CL_WORDS; w++) {
                 uint64_t exp = maskwr_base(key, l, w);
-                /* vround < 0: diese Line hat in Phase 2 nie einen Teil-Write
-                 * gesehen (Abbruch mitten in Runde 0) - dann steht auch im
-                 * Zielwort noch unveraendert das Grundmuster. */
+                /* vround < 0: this line never saw a partial write in phase 2
+                 * (abort in the middle of round 0) - then the target word
+                 * still holds the base pattern unchanged. */
                 if (w == tgt && vround >= 0) {
                     if (narrow)
-                        /* Little-Endian: _mm_stream_si32 hat genau die
-                         * unteren 4 Byte des Wortes ersetzt, die oberen 4
-                         * muessen unveraendert das Grundmuster zeigen. */
+                        /* Little endian: _mm_stream_si32 replaced exactly the
+                         * lower 4 bytes of the word, the upper 4 must show
+                         * the base pattern unchanged. */
                         exp = (exp & 0xFFFFFFFF00000000ULL)
                             | (uint64_t)(uint32_t)val;
                     else
@@ -4893,27 +4939,28 @@ maskwrite_done:;
 }
 
 /* --- BusTurnaround ---------------------------------------------------------
- * Stresst tRDWR und tWRRD: den Switching-Delay zwischen Read- und Write-
- * Bursts auf demselben Speicherbus.
- * Der IMC muss beim Wechsel von Reads zu Writes (und zurück) eine
- * Totzeit einhalten — tRDWR (Read→Write) und tWRRD (Write→Read).
- * Zu enge Werte führen zu Bus-Kollisionen die sich als Datenfehler zeigen.
+ * Stresses tRDWR and tWRRD: the switching delay between read and write
+ * bursts on the same memory bus.
+ * When switching from reads to writes (and back), the IMC has to observe a
+ * dead time - tRDWR (read->write) and tWRRD (write->read).
+ * Values that are too tight lead to bus collisions that show up as data
+ * errors.
  *
- * v0.7.0 (C-13): der fruehere 1-MiB-Chunk-Ansatz (write ganzer Chunk, dann
- * read ganzer Chunk) passt vollstaendig in die L3 jeder realistischen
- * AM5-CPU - der Read-Burst erreichte den Speicherbus dadurch nachweislich
- * nie (gemessen 4,74 ns/Line, exakt auf L3-Referenzniveau 4,96, gegen
- * 11,24 ns/Line fuer echtes DRAM). Neues Muster auf Cacheline-Granularitaet:
- * pro Line ein NT-Store (umgeht den Cache beim Schreiben ohnehin), sfence,
- * dann clflush + Read der direkt zuvor beschriebenen Nachbar-Line - die wird
- * damit garantiert aus jeder Cache-Ebene entfernt, bevor gelesen wird. Jeder
- * Schritt ist dadurch ein echter Turnaround ueber den Speicherbus,
- * unabhaengig von der Chunk-Groesse. */
+ * v0.7.0 (C-13): the earlier 1 MiB chunk approach (write the whole chunk,
+ * then read the whole chunk) fits entirely into the L3 of every realistic
+ * AM5 CPU - the read burst therefore demonstrably never reached the memory
+ * bus (measured 4.74 ns/line, exactly at the L3 reference level of 4.96,
+ * against 11.24 ns/line for real DRAM). New pattern at cache line
+ * granularity: one NT store per line (which bypasses the cache on writing
+ * anyway), sfence, then clflush + read of the neighboring line written just
+ * before - which is thereby guaranteed to be removed from every cache level
+ * before it is read. Every step is therefore a real turnaround over the
+ * memory bus, independent of the chunk size. */
 static inline uint64_t busturn_word(uint64_t seed, size_t l, size_t w, uint64_t key)
 {
-    /* Reiner Funktionswert aus (l, w), kein laufender RNG-Zustand: Schreiben
-     * und das um eine Line versetzte Verifizieren muessen unabhaengig
-     * voneinander denselben Erwartungswert berechnen koennen. */
+    /* A pure function of (l, w), no running RNG state: writing and the
+     * verification offset by one line have to be able to compute the same
+     * expected value independently of each other. */
     uint64_t s = seed ^ ((uint64_t)l * 0x9E3779B97F4A7C15ULL)
                       ^ ((uint64_t)w * 0xBF58476D1CE4E5B9ULL);
     return xorshift64(&s) ^ key;
@@ -4935,8 +4982,8 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
         uint64_t key  = seed ^ 0x5A5A5A5A5A5A5A5AULL;
         uint64_t bytes_iter = 0;
 
-        /* Line 0 vorab schreiben (NT-Store) - es gibt noch keine vorherige
-         * Line, die im selben Schritt mitverifiziert werden koennte. */
+        /* Write line 0 up front (NT store) - there is no previous line yet
+         * that could be verified along with it in the same step. */
         for (size_t w = 0; w < CL_WORDS; w++)
             _mm_stream_si64((long long *)(p + w),
                              (long long)busturn_word(seed, 0, w, key));
@@ -4944,10 +4991,11 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
         bytes_iter += CACHE_LINE;
 
         for (size_t l = 1; l < n_lines && !g_stop; l++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF Lines = 4 MiB
-             * zwischen Checks) - pro Line zwar bereits clflush+mfence-
-             * Overhead, bei sehr grossen Puffern (Millionen Lines) waere
-             * ungemaskert trotzdem spuerbarer clock_gettime()-Overhead. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF lines = 4 MiB
+             * between checks) - there is already clflush+mfence overhead per
+             * line, but with very large buffers (millions of lines) the
+             * clock_gettime() overhead would still be noticeable
+             * unmasked. */
             if ((l & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -4956,14 +5004,14 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
             uint64_t *cur  = p + l       * CL_WORDS;
             uint64_t *prev = p + (l - 1) * CL_WORDS;
 
-            /* Write: aktuelle Line per NT-Store (Cache wird nie beruehrt) */
+            /* Write: current line via NT store (the cache is never touched) */
             for (size_t w = 0; w < CL_WORDS; w++)
                 _mm_stream_si64((long long *)(cur + w),
                                  (long long)busturn_word(seed, l, w, key));
             _mm_sfence();
 
-            /* Turnaround: vorherige Line raeumen, dann lesen - erzwingt
-             * einen echten DRAM-Zugriff direkt nach dem Schreiben. */
+            /* Turnaround: evict the previous line, then read it - forces a
+             * real DRAM access directly after the write. */
             for (size_t w = 0; w < CL_WORDS; w++)
                 _mm_clflush((void *)(prev + w));
             _mm_mfence();
@@ -4980,10 +5028,10 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
             bytes_iter += 2ULL * CACHE_LINE;
         }
 
-        /* Letzte geschriebene Line hat noch keinen Verify-Read erhalten
-         * (der faende erst im naechsten Schleifenschritt statt) - hier
-         * nachholen, damit fail-fast wie bei jedem anderen Test jede
-         * geschriebene Line noch in derselben Iteration prueft. */
+        /* The last written line has not received a verify read yet (that
+         * would only happen in the next loop step) - catch up here, so that
+         * fail-fast checks every written line within the same iteration, as
+         * in every other test. */
         if (!g_stop) {
             size_t last = n_lines - 1;
             uint64_t *lp = p + last * CL_WORDS;
@@ -5013,13 +5061,14 @@ busturnaround_done:;
 }
 
 /* --- RdRdStress ------------------------------------------------------------
- * Stresst tRDRD_SC (Same Chip), tRDRD_SD (Same DIMM), tRDRD_DD (Diff DIMM).
- * Diese Timings regeln den Mindestabstand zwischen aufeinanderfolgenden
- * Read-Kommandos je nach Quelle (Sub-Channel / DIMM).
- * Zu enge Werte führen zu Bus-Konflikten bei schnellen Read-Sequenzen.
- * Strategie: mehrere Threads lesen gleichzeitig aus verschiedenen
- * Speicherbereichen die verschiedene Sub-Channels / DIMMs repräsentieren,
- * mit minimalen Abständen zwischen den Reads.
+ * Stresses tRDRD_SC (same chip), tRDRD_SD (same DIMM), tRDRD_DD (diff DIMM).
+ * These timings govern the minimum distance between consecutive read
+ * commands depending on the source (sub-channel / DIMM).
+ * Values that are too tight lead to bus conflicts during fast read
+ * sequences.
+ * Strategy: several threads read at the same time from different memory
+ * regions that represent different sub-channels / DIMMs, with minimum
+ * distances between the reads.
  * ---------------------------------------------------------------------- */
 static uint64_t test_rdrdstress(ThreadCtx *ctx)
 {
@@ -5039,8 +5088,8 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
     uint64_t *r2 = p + region * 2;
     uint64_t *r3 = p + region * 3;
 
-    /* v0.7.0 (C-17): region aendert sich innerhalb der Funktion nicht,
-     * Bit-Breite fuer die Feistel-Bijektion daher einmalig vorab. */
+    /* v0.7.0 (C-17): region does not change within the function, so the
+     * bit width for the Feistel bijection is computed once up front. */
     int half_bits = feistel_half_bits_for(region);
 
     do {
@@ -5051,13 +5100,13 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* Phase 1: write all 4 regions - Inhalt haengt nur vom jeweiligen
-         * Index ab (kein laufender RNG-Zustand mehr wie zuvor), damit
-         * Phase 2 in beliebiger Reihenfolge denselben Erwartungswert ohne
-         * Replay zurueckrechnen kann. */
+        /* Phase 1: write all 4 regions - the content depends only on the
+         * respective index (no running RNG state as before), so that phase 2
+         * can recompute the same expected value in an arbitrary order
+         * without a replay. */
         for (i = 0; i < region; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - 4 Woerter
-             * pro Schritt, bei sehr grossen Regionen trotzdem viele Schritte. */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - 4 words per
+             * step, but still many steps with very large regions. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -5071,14 +5120,14 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
         }
         flush_buffer(ctx->buf, ctx->size);
 
-        /* Phase 2 (C-17): Index innerhalb jeder Region per Feistel-Bijektion
-         * statt streng sequentiell - der bisherige Zugriff liess den
-         * Hardware-Prefetcher vier saubere Vorwaerts-Streams erkennen und
-         * bedienen (gemessen 0,57 ns/Zugriff, L1-Niveau, gegen 5,84 ns bei
-         * gestreutem Zugriff auf dieselben Adressen - Faktor 10,3). Die
-         * Aufteilung in 4 Regionen und das "ein Wort je Region pro
-         * Schritt"-Muster bleiben unveraendert, nur der Index springt jetzt
-         * unvorhersagbar (Deckung bleibt vollstaendig, da bijektiv). */
+        /* Phase 2 (C-17): the index within each region via a Feistel
+         * bijection instead of strictly sequential - the previous access let
+         * the hardware prefetcher recognize and serve four clean forward
+         * streams (measured 0.57 ns/access, L1 level, against 5.84 ns with
+         * scattered access to the same addresses - a factor of 10.3). The
+         * split into 4 regions and the "one word per region per step"
+         * pattern stay unchanged, only the index now jumps unpredictably
+         * (coverage stays complete, since it is bijective). */
         for (i = 0; i < region && !g_stop; i++) {
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
@@ -5115,18 +5164,18 @@ rdrdstress_done:;
 }
 
 /* --- WrWrStress ------------------------------------------------------------
- * Stresst tWRWR_SC (Same Chip), tWRWR_SD (Same DIMM), tWRWR_DD (Diff DIMM).
- * Analog zu RdRdStress, aber für Write-to-Write Scheduling-Delays.
- * Zu enge tWRWR-Werte führen zu Write-Bus-Kollisionen: zwei Writes landen
- * gleichzeitig auf dem Bus und überlagern sich — klassisches Symptom sind
- * Fehler die nur bei parallelen Schreibzugriffen auftreten.
- * Strategie: rapid interleaved Writes in 4 Regionen, dann Verify.
+ * Stresses tWRWR_SC (same chip), tWRWR_SD (same DIMM), tWRWR_DD (diff DIMM).
+ * Analogous to RdRdStress, but for write-to-write scheduling delays.
+ * tWRWR values that are too tight lead to write bus collisions: two writes
+ * land on the bus at the same time and overlap - the classic symptom is
+ * errors that only appear with parallel write accesses.
+ * Strategy: rapid interleaved writes into 4 regions, then verify.
  * ---------------------------------------------------------------------- */
 static uint64_t test_wrwrstress(ThreadCtx *ctx)
 {
-    /* Fenster statt ganzem Chunk, siehe WRWR_WINDOW_BYTES. Zugriffsmuster,
-     * Regionenaufteilung und Verifikation bleiben unveraendert - es
-     * schrumpft nur der Bereich, ueber den sie laufen. */
+    /* A window instead of the whole chunk, see WRWR_WINDOW_BYTES. The access
+     * pattern, the region split and the verification stay unchanged - only
+     * the region they run over shrinks. */
     size_t win_off, win_size;
     compute_stress_window(ctx, WRWR_WINDOW_BYTES, &win_off, &win_size);
     uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
@@ -5141,8 +5190,8 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
     uint64_t *r2 = p + region * 2;
     uint64_t *r3 = p + region * 3;
 
-    /* v0.7.0 (C-17): region aendert sich innerhalb der Funktion nicht,
-     * Bit-Breite fuer die Feistel-Bijektion daher einmalig vorab. */
+    /* v0.7.0 (C-17): region does not change within the function, so the
+     * bit width for the Feistel bijection is computed once up front. */
     int half_bits = feistel_half_bits_for(region);
 
     do {
@@ -5153,15 +5202,15 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* Phase 1 (C-17): geschriebene Reihenfolge innerhalb jeder Region
-         * per Feistel-Bijektion statt streng sequentiell - Begruendung wie
-         * bei RdRdStress (Prefetcher erkennt sonst vier saubere
-         * Vorwaerts-Streams, gemessen Faktor 10,3). Kein Fence zwischen den
-         * vier Woertern eines Schritts, damit der IMC weiterhin alle vier
-         * Writes in rascher Folge einplanen muss (unveraendert gegenueber
-         * vorher). Inhalt haengt wie zuvor nur vom Index ab. */
+        /* Phase 1 (C-17): the written order within each region via a Feistel
+         * bijection instead of strictly sequential - rationale as in
+         * RdRdStress (otherwise the prefetcher recognizes four clean forward
+         * streams, measured a factor of 10.3). No fence between the four
+         * words of a step, so that the IMC still has to schedule all four
+         * writes in rapid succession (unchanged from before). The content
+         * depends only on the index, as before. */
         for (i = 0; i < region && !g_stop; i++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+            /* C-11: mid-loop deadline check, masked (0xFFFF). */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -5177,9 +5226,9 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
         _mm_sfence();
         flush_buffer((const uint8_t *)p, win_size);
 
-        /* Phase 2: verify - eigene, unabhaengige Permutation, damit die
-         * Verify-Reihenfolge nicht zufaellig mit der Schreibreihenfolge
-         * zusammenfaellt. */
+        /* Phase 2: verify - its own independent permutation, so that the
+         * verify order does not coincide with the write order by
+         * accident. */
         uint64_t permkey2 = permkey1 ^ 0x9E9E9E9E9E9E9E9EULL;
         for (i = 0; i < region && !g_stop; i++) {
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
@@ -5206,7 +5255,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
         }
 
         /* Phase 3: inverted interleaved write + verify (different bit patterns),
-         * je eigene Permutation fuer Schreiben und Verifizieren. */
+         * with a separate permutation each for writing and verifying. */
         if (!g_stop) {
             uint64_t permkey3 = permkey1 ^ 0x5151515151515151ULL;
             for (i = 0; i < region && !g_stop; i++) {
@@ -5263,13 +5312,13 @@ wrwrstress_done:;
 
 
 /* --- FabricFlood -----------------------------------------------------------
- * Stresst den Infinity Fabric (CCD↔IOD↔IMC) durch simultane unabhängige
- * Cache-Line-Requests aus allen Threads gleichzeitig.
- * Sequentielle Bursts sind für den Fabric einfach (Stream-Modus).
- * Viele parallele zufällige Cache-Line-Requests füllen die Fabric-Request-
- * Queue und zwingen den Scheduler zu maximalem Arbitrierungs-Aufwand.
- * Bei FCLK-Marginals: Fehlerkorrektur erhöht Latenz messbar, und bei
- * ausreichend Last treten Datenfehler auf.
+ * Stresses the Infinity Fabric (CCD<->IOD<->IMC) through simultaneous
+ * independent cache line requests from all threads at once.
+ * Sequential bursts are easy for the fabric (stream mode).
+ * Many parallel random cache line requests fill the fabric request queue and
+ * force the scheduler into maximum arbitration effort.
+ * With FCLK marginals: error correction raises the latency measurably, and
+ * with enough load data errors appear.
  * ---------------------------------------------------------------------- */
 static uint64_t test_fabricflood(ThreadCtx *ctx)
 {
@@ -5289,16 +5338,15 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* Phase 1: adressbasiertes Muster schreiben (O(1)-Verifikation ohne
-         * Zusatzspeicher, siehe Phase 2).
+        /* Phase 1: write the address-based pattern (O(1) verification without
+         * extra memory, see phase 2).
          *
-         * v0.7.3: Hier stand vorher ein ZUSAETZLICHER kompletter Schreib-
-         * durchlauf mit einem xorshift-Muster, inklusive eigenem
-         * flush_buffer() -- dessen Werte hat nie jemand gelesen, sie wurden
-         * unmittelbar danach vom adressbasierten Muster ueberschrieben. Rund
-         * ein Drittel der Testzeit ging fuer Daten drauf, die niemand
-         * verifiziert; ohne den toten Durchlauf passen entsprechend mehr
-         * Flood-Reads in dasselbe Zeitfenster. */
+         * v0.7.3: there used to be an ADDITIONAL complete write pass with an
+         * xorshift pattern here, including its own flush_buffer() -- nobody
+         * ever read its values, they were overwritten by the address-based
+         * pattern immediately afterwards. About a third of the test time went
+         * into data nobody verifies; without the dead pass, correspondingly
+         * more flood reads fit into the same time window. */
         uint64_t rng = seed ^ 0xDEADF00D00000000ULL;
         for (i = 0; i < n; i++) {
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
@@ -5313,8 +5361,8 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
 
         /* Now flood: random CL reads, verify first word of each CL */
         for (size_t hit = 0; hit < n_cls && !g_stop; hit++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - jeder Hit
-             * liest bereits eine ganze Cacheline (8 Woerter). */
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - every hit
+             * already reads a whole cache line (8 words). */
             if ((hit & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -5339,7 +5387,7 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* 1x Voll-Write (Adressmuster) + n_cls Flood-Reads a CL Worte */
+        /* 1x full write (address pattern) + n_cls flood reads of CL words */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 fabricflood_done:;
@@ -5349,21 +5397,21 @@ fabricflood_done:;
 }
 
 /* --- ProducerConsumer ------------------------------------------------------
- * Producer/Consumer-Pattern: eine Hälfte der Threads schreibt, die andere
- * liest sofort dieselben Adressen.
- * Erzwingt maximalen Coherency-Invalidierungs-Traffic über den Infinity
- * Fabric: jeder Write des Producers invalidiert die Cache-Line beim Consumer,
- * der daraufhin einen Fresh-Fetch über den Fabric auslöst.
- * Bei FCLK-Marginals akkumulieren sich Fehler in den Coherency-Transfers
- * bevor die Fehlerkorrektur greift.
- * Implementierung: zwei Thread-Gruppen teilen einen Shared-Buffer.
- * Producer schreibt sequenziell, Consumer liest mit minimalem Delay.
- * Die Rollen sind alternierend ueber die logischen CPUs verteilt und jeder
- * Worker pinnt sich selbst -- beides ist fuer die Wirksamkeit des Tests
- * zwingend, siehe die Begruendungen in pc_worker() und test_prodcons().
+ * Producer/consumer pattern: one half of the threads writes, the other reads
+ * the same addresses immediately.
+ * Forces maximum coherency invalidation traffic over the Infinity Fabric:
+ * every write of the producer invalidates the cache line at the consumer,
+ * which then triggers a fresh fetch over the fabric.
+ * With FCLK marginals, errors accumulate in the coherency transfers before
+ * the error correction takes hold.
+ * Implementation: two thread groups share a buffer. The producer writes
+ * sequentially, the consumer reads with minimum delay.
+ * The roles are distributed alternately over the logical CPUs and every
+ * worker pins itself -- both are mandatory for the test to be effective, see
+ * the rationale in pc_worker() and test_prodcons().
  * ---------------------------------------------------------------------- */
 
-/* Shared state zwischen Producer- und Consumer-Threads */
+/* Shared state between producer and consumer threads */
 typedef struct {
     volatile uint64_t  seq;       /* sequence counter, written by producer  */
     uint64_t           pad[7];    /* pad to full cache line                  */
@@ -5375,41 +5423,39 @@ static ProdConsSlot *g_pc_slots    = NULL;
 static size_t        g_pc_nslots   = 0;
 static volatile int  g_pc_running  = 0;
 static uint64_t      g_pc_key      = 0;
-/* v0.7.3: Schrittweite des Arena-Durchlaufs. Zu g_pc_nslots teilerfremd, damit
- * ein Durchlauf trotzdem jeden Slot exakt einmal trifft (siehe
- * test_prodcons()). Ein sequentieller Sweep (Stride 1) wurde vom
- * Hardware-Prefetcher bedient -- die Lines kamen dann zwar aus dem DRAM, aber
- * im fuer den Fabric einfachen Stream-Modus statt als echte Demand-Misses. */
+/* v0.7.3: step size of the arena traversal. Coprime to g_pc_nslots so that
+ * a traversal still hits every slot exactly once (see test_prodcons()). A
+ * sequential sweep (stride 1) was served by the hardware prefetcher -- the
+ * lines did come from DRAM then, but in the stream mode that is easy for the
+ * fabric instead of as real demand misses. */
 static size_t        g_pc_stride   = 1;
 
-/* v0.7.3 -- SELBSTVALIDIERENDER PAYLOAD, nicht zurueckbauen.
+/* v0.7.3 -- SELF-VALIDATING PAYLOAD, do not revert.
  *
- * Vorher pruefte der Consumer ausschliesslich `if (seq_got == 0)`, also ob
- * der dekodierte Wert exakt 0 ist. Das trifft nur zu, wenn das gelesene Wort
- * zufaellig genau `key ^ i` ist -- bei echter Korruption praktisch nie. Per
- * Fehlerinjektion nachgewiesen: eine dauerhaft defekte Zelle, die jeder
- * Consumer tausendfach pro Sekunde liest, lieferte 0 Fehler/PASS; selbst mit
- * JEDEM Slot dauerhaft korrumpiert blieb es bei 0 Fehlern/PASS. ProdCons war
- * damit kein Test, sondern ein reiner Lastgenerator.
+ * Previously the consumer checked exclusively `if (seq_got == 0)`, i.e.
+ * whether the decoded value is exactly 0. That only holds if the word read
+ * happens to be exactly `key ^ i` -- with real corruption practically never.
+ * Demonstrated by error injection: a permanently defective cell that every
+ * consumer reads thousands of times per second yielded 0 errors/PASS; even
+ * with EVERY slot permanently corrupted it stayed at 0 errors/PASS. ProdCons
+ * was therefore not a test but a pure load generator.
  *
- * Warum nicht einfach gegen den erwarteten seq-Wert pruefen: mehrere
- * Producer schreiben dieselben Slots konkurrierend, der Consumer kann den
- * aktuellen seq-Stand also grundsaetzlich nicht kennen (genau das ist beim
- * Producer/Consumer-Muster gewollt). Loesung: der Wert traegt seine eigene
- * Pruefsumme. Low 32 Bit = Sequenznummer, High 32 Bit = daraus und dem
- * Slot-Index abgeleitetes Prueffeld. Der Consumer dekodiert die
- * Sequenznummer aus dem gelesenen Wort und rechnet das Prueffeld nach --
- * das funktioniert unabhaengig davon, welcher Producer wann geschrieben hat.
- * Ein Bitflip in einer der beiden Haelften bricht die Konsistenz und wird
- * mit Wahrscheinlichkeit 1 - 2^-32 erkannt.
+ * Why not simply check against the expected seq value: several producers
+ * write the same slots concurrently, so the consumer fundamentally cannot
+ * know the current seq state (which is exactly the intent of the
+ * producer/consumer pattern). Solution: the value carries its own checksum.
+ * Low 32 bits = sequence number, high 32 bits = a check field derived from
+ * it and the slot index. The consumer decodes the sequence number from the
+ * word read and recomputes the check field -- that works regardless of which
+ * producer wrote when. A bit flip in either half breaks the consistency and
+ * is detected with probability 1 - 2^-32.
  *
- * Der Key ist bewusst GLOBAL (g_pc_key) statt pro Thread: bei einem
- * Per-Thread-Key koennte ein Consumer den Wert eines fremden Producers nicht
- * nachrechnen -- exakt der Grund, warum die alte Pruefung nichts pruefen
- * konnte. */
+ * The key is deliberately GLOBAL (g_pc_key) instead of per thread: with a
+ * per-thread key a consumer could not recompute the value of another
+ * producer -- exactly the reason the old check could not check anything. */
 static inline uint64_t pc_check32(uint64_t seq32, uint64_t idx, uint64_t key)
 {
-    /* splitmix64-Finalizer, wie anderswo im Code (starke Avalanche). */
+    /* splitmix64 finalizer, as elsewhere in the code (strong avalanche). */
     uint64_t x = (seq32 << 20) ^ idx ^ key;
     x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ULL;
     x ^= x >> 27; x *= 0x94D049BB133111EBULL;
@@ -5426,7 +5472,7 @@ static inline uint64_t pc_payload(uint64_t seq, uint64_t idx, uint64_t key)
 typedef struct {
     int      is_producer;
     int      thread_id;
-    int      cpu_id;      /* v5.14: eigene logische CPU, siehe pc_worker() */
+    int      cpu_id;      /* v5.14: its own logical CPU, see pc_worker() */
     uint64_t errors;
     uint64_t seed;
     struct timespec deadline;
@@ -5434,42 +5480,42 @@ typedef struct {
 
 static void *pc_worker(void *arg)
 {
-    /* C-11: bewusst OHNE zusaetzlichen Mid-Loop-Deadline-Check innerhalb der
-     * for-Schleifen unten. Anders als bei den uebrigen Tests haengt die
-     * Schleifenlaenge hier NICHT von ctx->size/RAM% ab, sondern ist fix auf
-     * ns = g_pc_nslots = 64K Slots (4 MiB) begrenzt (siehe test_prodcons()).
-     * Ein voller Durchlauf dauert dadurch strukturell nur einige hundert
-     * Mikrosekunden, das Overshoot-Risiko (zweistellige Sekunden bei
-     * BitReversal/RMWStorm mit grossem Chunk) besteht hier gar nicht erst.
-     * Die Deadline wird bereits im Treiber test_prodcons() per 50ms-Poll
-     * durchgesetzt (g_pc_running), das begrenzt den maximalen Overshoot auf
-     * einen Slot-Durchlauf + 50ms - unkritisch. */
+    /* C-11: deliberately WITHOUT an additional mid-loop deadline check inside
+     * the for loops below. Unlike in the other tests, the loop length here
+     * does NOT depend on ctx->size/RAM% but is fixed at ns = g_pc_nslots =
+     * 64K slots (4 MiB) (see test_prodcons()). A full traversal therefore
+     * structurally takes only a few hundred microseconds, so the overshoot
+     * risk (double-digit seconds with BitReversal/RMWStorm on a large chunk)
+     * does not exist here in the first place. The deadline is already
+     * enforced by the driver test_prodcons() via a 50ms poll (g_pc_running),
+     * which limits the maximum overshoot to one slot traversal + 50ms -
+     * uncritical. */
     PCThreadArg *a = (PCThreadArg *)arg;
     uint64_t err   = 0;
-    /* v0.7.3: globaler Key statt eines pro Thread abgeleiteten -- siehe die
-     * Begruendung bei pc_payload(). */
+    /* v0.7.3: a global key instead of one derived per thread -- see the
+     * rationale at pc_payload(). */
     uint64_t key   = g_pc_key;
     size_t   ns    = g_pc_nslots;
 
-    /* v5.14 (Bugfix): diese Threads werden aus dem Framework-Thread 0 heraus
-     * erzeugt, der in thread_worker() bereits auf CPU 0 gepinnt wurde. Unter
-     * Linux erben sie dessen Maske -- ALLE Producer und Consumer liefen
-     * dadurch auf der einen logischen CPU 0. Damit lief der gesamte
-     * Coherency-Verkehr innerhalb eines einzigen Kerns ueber dessen L1/L2 und
-     * beruehrte den Infinity Fabric nie, obwohl ProdCons genau als
-     * FCLK-/Fabric-Test deklariert ist. Jeder Worker setzt seine Maske daher
-     * explizit selbst -- das ueberschreibt die geerbte Maske. */
+    /* v5.14 (bugfix): these threads are created from framework thread 0,
+     * which has already been pinned to CPU 0 in thread_worker(). On Linux
+     * they inherit its mask -- ALL producers and consumers therefore ran on
+     * the single logical CPU 0. The entire coherency traffic thus ran within
+     * a single core over its L1/L2 and never touched the Infinity Fabric,
+     * even though ProdCons is declared precisely as an FCLK/fabric test.
+     * Every worker therefore sets its mask explicitly itself -- that
+     * overrides the inherited mask. */
     if (a->cpu_id >= 0)
         ram_set_thread_affinity(a->cpu_id);
 
-    /* v0.7.3: gestaffelter Startoffset. Vorher liefen alle Consumer synchron
-     * bei Slot 0 los und sweepten die Arena im Gleichschritt -- der erste
-     * Consumer zog die Line in den gemeinsamen L3, die uebrigen sieben trafen
-     * sie dort. Gemessen kamen dadurch 93,7% aller Fills aus L2/L3 und nur
-     * 6,3% aus dem DRAM, obwohl ProdCons als Fabric-Test deklariert ist (auf
-     * einer 1-CCD-CPU ist der L3 der gemeinsame CCX-Cache, Coherency-Verkehr
-     * darin beruehrt den Fabric nie). Mit versetzten Startpunkten arbeiten
-     * die Threads auf verschiedenen Bereichen der Arena. */
+    /* v0.7.3: staggered start offset. Previously all consumers started
+     * synchronously at slot 0 and swept the arena in lockstep -- the first
+     * consumer pulled the line into the shared L3 and the other seven found
+     * it there. Measured, 93.7% of all fills came from L2/L3 and only 6.3%
+     * from DRAM, even though ProdCons is declared as a fabric test (on a
+     * 1-CCD CPU the L3 is the shared CCX cache, and coherency traffic inside
+     * it never touches the fabric). With offset start points the threads work
+     * on different regions of the arena. */
     size_t start = ns ? (size_t)(((uint64_t)a->thread_id * 2654435761ULL) % ns) : 0;
 
     if (a->is_producer) {
@@ -5479,31 +5525,31 @@ static void *pc_worker(void *arg)
             for (size_t j = 0; j < ns && !g_stop; j++) {
                 /* Write self-validating value (see pc_payload() above) */
                 g_pc_slots[i].seq = pc_payload(seq, (uint64_t)i, key);
-                /* CLFLUSH ist gegenueber vorangehenden Schreibzugriffen auf
-                 * DIESELBE Cache-Line bereits geordnet -- die frueher hier
-                 * stehende _mm_sfence() nach JEDEM Flush war dafuer nicht
-                 * noetig und drosselte den Producer auf eine Fence pro
-                 * 64-Byte-Line (keine Requests in flight). Eine einzige
-                 * Fence am Ende des Durchlaufs genuegt. */
+                /* CLFLUSH is already ordered with respect to preceding writes
+                 * to THE SAME cache line -- the _mm_sfence() that used to be
+                 * here after EVERY flush was not needed for that and
+                 * throttled the producer to one fence per 64-byte line (no
+                 * requests in flight). A single fence at the end of the
+                 * traversal is enough. */
                 _mm_clflush(&g_pc_slots[i]);
                 i += g_pc_stride; if (i >= ns) i -= ns;
             }
             _mm_sfence();
-            /* Ein Slot ist eine volle Cache-Line: der Store dirtied 64 Byte,
-             * der CLFLUSH schreibt 64 Byte zurueck. Frueher wurden hier nur
-             * 8 Byte je Slot verbucht -- 8x zu wenig. */
+            /* A slot is a full cache line: the store dirties 64 bytes, the
+             * CLFLUSH writes 64 bytes back. Previously only 8 bytes per slot
+             * were booked here -- 8x too few. */
             __atomic_fetch_add(&g_bytes_done,
                                (uint64_t)ns * sizeof(ProdConsSlot),
                                __ATOMIC_RELAXED);
             seq++;
         }
     } else {
-        /* Consumer: jeden Slot gegen sein eigenes Prueffeld verifizieren.
-         * Kein Warten auf den ersten Producer-Durchlauf und kein Ueberspringen
-         * von Nullwerten mehr noetig: test_prodcons() belegt die Arena vor dem
-         * Start mit gueltigen seq=0-Payloads vor. Dadurch ist JEDER gelesene
-         * Wert pruefbar -- eine dauerhaft auf 0 haengende Zelle (frueher per
-         * `continue` stillschweigend uebersprungen) faellt jetzt ebenfalls auf. */
+        /* Consumer: verify every slot against its own check field. No
+         * waiting for the first producer traversal and no skipping of zero
+         * values needed any more: test_prodcons() pre-fills the arena with
+         * valid seq=0 payloads before the start. That makes EVERY value read
+         * checkable -- a cell permanently stuck at 0 (previously skipped
+         * silently via `continue`) now stands out as well. */
         while (!g_stop && g_pc_running) {
             size_t i = start;
             for (size_t j = 0; j < ns && !g_stop; j++) {
@@ -5536,18 +5582,18 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
     uint64_t err = 0;
 
-    /* v0.7.3: Arena an den L3 gekoppelt statt fix 4 MiB. Die alten 64K Slots
-     * (4 MiB) waren auf einer X3D-CPU 1/24 des 96-MiB-L3 -- die komplette
-     * Arena blieb dauerhaft cache-resident, die Consumer trafen fast immer
-     * den L3 statt des DRAM (gemessen: nur 6,3% der Fills aus dem DRAM). Mit
-     * 2x L3 passt sie strukturell nicht mehr hinein. Fallback auf die
-     * bisherigen 4 MiB, falls die L3-Groesse nicht ermittelbar ist.
+    /* v0.7.3: the arena is tied to the L3 instead of a fixed 4 MiB. The old
+     * 64K slots (4 MiB) were 1/24 of the 96 MiB L3 on an X3D CPU -- the
+     * complete arena stayed cache-resident permanently, and the consumers
+     * almost always hit the L3 instead of DRAM (measured: only 6.3% of the
+     * fills from DRAM). At 2x L3 it no longer fits structurally. Falls back
+     * to the previous 4 MiB if the L3 size cannot be determined.
      *
-     * Die Arena liegt jetzt IM Hauptpuffer statt in einem eigenen Block
-     * (siehe g_buf): waehrend ProdCons laeuft, kehren alle uebrigen
-     * Framework-Threads sofort zurueck, der Puffer ist also exklusiv
-     * verfuegbar. Spart eine 192-MiB-Zusatzallokation neben einem Puffer,
-     * der bereits ~90% des freien RAM haelt. */
+     * The arena now lives IN the main buffer instead of in its own block
+     * (see g_buf): while ProdCons runs, all other framework threads return
+     * immediately, so the buffer is exclusively available. Saves a 192 MiB
+     * extra allocation next to a buffer that already holds ~90% of the free
+     * RAM. */
     size_t l3     = ram_get_l3_cache_bytes();
     size_t arena  = (l3 > 0) ? (2 * l3) : (4UL * 1024 * 1024);
     if (!g_buf || g_bufsize < sizeof(ProdConsSlot) * 1024) {
@@ -5559,10 +5605,10 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
     ProdConsSlot *slots = (ProdConsSlot *)g_buf;
 
-    /* Mit gueltigen seq=0-Payloads vorbelegen statt mit Nullen: dadurch ist
-     * jeder Slot ab dem ersten Consumer-Lesezugriff verifizierbar, ohne auf
-     * den ersten Producer-Durchlauf warten oder Nullwerte ueberspringen zu
-     * muessen (siehe pc_worker()). */
+    /* Pre-fill with valid seq=0 payloads instead of zeros: this makes every
+     * slot verifiable from the first consumer read on, without having to
+     * wait for the first producer traversal or skip zero values (see
+     * pc_worker()). */
     g_pc_key = ctx->seed ^ 0xCAFEBABE00000000ULL;
     for (size_t i = 0; i < nslots; i++) {
         memset(&slots[i], 0, sizeof(ProdConsSlot));
@@ -5570,11 +5616,11 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     }
     flush_buffer((const uint8_t *)slots, nslots * sizeof(ProdConsSlot));
 
-    /* Schrittweite waehlen: die erste Primzahl aus der Liste, die zu nslots
-     * teilerfremd ist. Nur dann trifft ein Durchlauf ueber nslots Schritte
-     * jeden Slot exakt einmal (zyklische Gruppe) -- bei einem gemeinsamen
-     * Teiler bliebe ein Teil der Arena pro Durchlauf unberuehrt. Fallback 1
-     * (sequentiell), falls wider Erwarten keine passt. */
+    /* Choose the step size: the first prime from the list that is coprime to
+     * nslots. Only then does a traversal over nslots steps hit every slot
+     * exactly once (a cyclic group) -- with a common divisor part of the
+     * arena would stay untouched per traversal. Fallback 1 (sequential) if,
+     * against expectation, none fits. */
     {
         static const size_t cand[] = { 521, 1031, 2053, 4099, 8209 };
         g_pc_stride = 1;
@@ -5589,7 +5635,7 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     g_pc_nslots  = nslots;
     g_pc_running = 1;
 
-    /* Producer/Consumer alternierend ueber die topologiebewusste Reihenfolge */
+    /* Producer/consumer alternating over the topology-aware order */
     int ncpus    = ram_get_ncpus();
     int npc      = (ncpus < 2) ? 2 : ncpus;
     int nproducers = 0, nconsumers = 0;
@@ -5604,23 +5650,23 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     int norder = ram_build_cpu_order(cpu_order, npc);
 
     for (int i = 0; i < npc; i++) {
-        /* v5.14: Rollen ALTERNIEREND ueber cpu_order[] statt ueber die rohen
-         * CPU-Nummern. cpu_order[] ist so aufgebaut, dass aufeinander-
-         * folgende Eintraege auf verschiedenen physischen Kernen liegen
-         * (siehe ram_build_cpu_order()) -- damit sitzen Producer und
-         * Consumer garantiert nie auf demselben SMT-Paar, unabhaengig davon
-         * wie OS bzw. BIOS die logischen Prozessoren nummerieren.
-         * Ein Alternieren ueber die rohen Nummern waere dagegen nur unter
-         * Linux richtig und unter Windows (kernweise Nummerierung, LP 0/1 =
-         * Kern 0) genau verkehrt: dort laegen Producer und Consumer dann
-         * paarweise auf demselben Kern und der Coherency-Verkehr wuerde im
-         * gemeinsamen L1/L2 aufgeloest, statt ueber den Fabric zu laufen.
-         * Auf Mehr-CCD-CPUs verteilt die Reihenfolge zusaetzlich ueber die
-         * CCD-Grenze. */
+        /* v5.14: roles ALTERNATING over cpu_order[] instead of over the raw
+         * CPU numbers. cpu_order[] is built so that consecutive entries lie
+         * on different physical cores (see ram_build_cpu_order()) -- this
+         * guarantees producer and consumer never sit on the same SMT pair,
+         * regardless of how the OS or BIOS numbers the logical processors.
+         * Alternating over the raw numbers, by contrast, would only be right
+         * on Linux and exactly wrong on Windows (per-core numbering, LP 0/1 =
+         * core 0): there producer and consumer would end up pairwise on the
+         * same core and the coherency traffic would be resolved in the shared
+         * L1/L2 instead of running over the fabric.
+         * On multi-CCD CPUs the order additionally spreads across the CCD
+         * boundary. */
         args[i].is_producer = (i % 2 == 0) ? 1 : 0;
         if (args[i].is_producer) nproducers++; else nconsumers++;
         args[i].thread_id   = i;
-        args[i].cpu_id      = (norder > 0) ? cpu_order[i % norder] : (i % ncpus);
+        args[i].cpu_id      = (norder > 0) ? cpu_order[i % norder]
+                                          : ram_cpu_id_at(i);
         args[i].errors      = 0;
         args[i].seed        = ctx->seed ^ ((uint64_t)i << 32);
         args[i].deadline    = ctx->deadline;
@@ -5647,7 +5693,7 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 
     __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
 
-    /* kein free(slots) mehr -- die Arena liegt im Hauptpuffer (siehe oben) */
+    /* no free(slots) any more -- the arena lives in the main buffer (see above) */
     free(args);
     free(tids);
     free(cpu_order);
@@ -5661,36 +5707,34 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
 }
 
 /* --- CCDCross (v0.8.1) -----------------------------------------------------
- * Coherency-Verkehr, der die CCD-Grenze ueberqueren MUSS.
+ * Coherency traffic that MUST cross the CCD boundary.
  *
- * Abgrenzung zu ProdCons: der verteilt Producer und Consumer alternierend
- * ueber ram_build_cpu_order(). Das garantiert nur verschiedene physische
- * KERNE. Auf einer Ein-CCD-CPU liegen beide Rollen damit im selben CCX und
- * der gemeinsame L3 loest einen Grossteil des Verkehrs auf, ohne dass er den
- * Fabric je beruehrt -- fuer ProdCons ist das gemessen und dokumentiert
- * (v0.7.3: 93,7% der Fills aus L2/L3). Auf einer Zwei-CCD-CPU verteilt
- * cpu_order() zwar ueber beide CCDs, aber eben unsystematisch: rund die
- * Haelfte der Producer/Consumer-Paare landet trotzdem innerhalb desselben
- * CCD.
+ * Distinction from ProdCons: that one distributes producers and consumers
+ * alternately over ram_build_cpu_order(). That only guarantees different
+ * physical CORES. On a single-CCD CPU both roles therefore lie in the same
+ * CCX and the shared L3 resolves a large part of the traffic without it ever
+ * touching the fabric -- for ProdCons that is measured and documented
+ * (v0.7.3: 93.7% of the fills from L2/L3). On a two-CCD CPU cpu_order() does
+ * spread across both CCDs, but unsystematically: about half of the
+ * producer/consumer pairs still end up within the same CCD.
  *
- * Hier werden die Rollen stattdessen strikt nach L3-DOMAENE vergeben: alle
- * Producer sitzen in Domaene 0 und den weiteren geradzahligen, alle Consumer
- * in Domaene 1 und den weiteren ungeradzahligen. Damit gibt es keinen
- * gemeinsamen L3 mehr, in dem eine Line landen koennte -- jeder einzelne
- * Transfer laeuft zwangslaeufig ueber IOD und Infinity Fabric. Das ist der
- * laengste Coherency-Pfad, den die Hardware anbietet.
+ * Here the roles are assigned strictly by L3 DOMAIN instead: all producers
+ * sit in domain 0 and the other even-numbered ones, all consumers in domain 1
+ * and the other odd-numbered ones. That leaves no shared L3 in which a line
+ * could land -- every single transfer inevitably runs over IOD and Infinity
+ * Fabric. That is the longest coherency path the hardware offers.
  *
- * Auf Ein-Domaenen-CPUs (9800X3D, 5800X3D, 8700F) ist der Test strukturell
- * nicht durchfuehrbar und meldet sich ueber ccdcross_avail() als SKIP ab,
- * bevor Threads starten -- er degeneriert dort NICHT stillschweigend zu
- * ProdCons, sonst stuende in der Ergebnistabelle ein Test, der etwas anderes
- * geprueft hat als sein Name sagt.
+ * On single-domain CPUs (9800X3D, 5800X3D, 8700F) the test is structurally
+ * impossible and reports SKIP via ccdcross_avail() before threads start --
+ * it does NOT silently degenerate into ProdCons there, otherwise the result
+ * table would carry a test that checked something different from what its
+ * name says.
  *
- * Payload und Pruefsummenverfahren werden von ProdCons mitbenutzt
- * (pc_payload()/pc_check32()): mehrere Producer schreiben denselben Slot
- * konkurrierend, ein Consumer kann den aktuellen seq-Stand also nicht
- * kennen. Der Wert traegt seine Pruefsumme deshalb selbst -- die
- * ausfuehrliche Begruendung steht bei pc_payload().
+ * The payload and checksum scheme are shared with ProdCons
+ * (pc_payload()/pc_check32()): several producers write the same slot
+ * concurrently, so a consumer cannot know the current seq state. The value
+ * therefore carries its checksum itself -- the detailed rationale is at
+ * pc_payload().
  * ---------------------------------------------------------------------- */
 static ProdConsSlot *g_cc_slots   = NULL;
 static size_t        g_cc_nslots  = 0;
@@ -5698,12 +5742,12 @@ static volatile int  g_cc_running = 0;
 static uint64_t      g_cc_key     = 0;
 static size_t        g_cc_stride  = 1;
 
-/* Verfuegbarkeitspruefung (siehe TestAvailFn). Laeuft im Haupt-Thread vor
- * dem Thread-Start, nicht im Test selbst -- Begruendung dort. */
+/* Availability check (see TestAvailFn). Runs in the main thread before the
+ * threads start, not in the test itself -- rationale there. */
 static const char *ccdcross_avail(void)
 {
-    /* RamL3Map ist ~16 KiB, daher nicht auf den Stack. Der Aufruf erfolgt
-     * ausschliesslich aus dem Treiber-Thread, static ist hier unkritisch. */
+    /* RamL3Map is ~16 KiB, hence not on the stack. The call is made
+     * exclusively from the driver thread, so static is uncritical here. */
     static RamL3Map map;
     int nd = ram_build_l3_map(&map);
     if (nd <= 0) return "CPU topology unavailable";
@@ -5727,17 +5771,17 @@ static void *cc_worker(void *arg)
     uint64_t     key = g_cc_key;
     size_t       ns  = g_cc_nslots;
 
-    /* Wie bei pc_worker() zwingend: diese Threads erben sonst die
-     * Ein-CPU-Maske des Framework-Threads 0 und liefen alle auf CPU 0 --
-     * dann gaebe es keine CCD-Grenze mehr zu ueberqueren und der Test
-     * wuerde nichts messen. */
+    /* Mandatory as in pc_worker(): otherwise these threads inherit the
+     * single-CPU mask of framework thread 0 and would all run on CPU 0 --
+     * then there would be no CCD boundary left to cross and the test would
+     * measure nothing. */
     if (a->cpu_id >= 0)
         ram_set_thread_affinity(a->cpu_id);
 
-    /* Gestaffelter Startoffset wie bei ProdCons: laufen alle Consumer im
-     * Gleichschritt, zieht der erste die Line in seinen L3 und die uebrigen
-     * Consumer DERSELBEN Domaene treffen sie dort, statt sie einzeln ueber
-     * den Fabric zu holen. */
+    /* Staggered start offset as in ProdCons: if all consumers run in
+     * lockstep, the first one pulls the line into its L3 and the remaining
+     * consumers of THE SAME domain find it there instead of fetching it
+     * individually over the fabric. */
     size_t start = ns ? (size_t)(((uint64_t)a->thread_id * 2654435761ULL) % ns) : 0;
 
     if (a->is_producer) {
@@ -5780,29 +5824,28 @@ static void *cc_worker(void *arg)
 
 static uint64_t test_ccdcross(ThreadCtx *ctx)
 {
-    /* Wie ProdCons: nur Thread 0 treibt den Test, er bringt seine eigene
-     * Threadverteilung mit. Die uebrigen Framework-Threads kehren sofort
-     * zurueck, der Hauptpuffer steht damit exklusiv zur Verfuegung. */
+    /* Like ProdCons: only thread 0 drives the test, it brings its own thread
+     * distribution. The other framework threads return immediately, so the
+     * main buffer is exclusively available. */
     if (ctx->thread_id != 0) return 0;
 
     uint64_t err = 0;
 
     RamL3Map *map = (RamL3Map *)malloc(sizeof(RamL3Map));
     if (!map) return 0;
-    if (ram_build_l3_map(map) < 2) {   /* sollte ccdcross_avail() bereits
-                                        * abgefangen haben -- doppelt
-                                        * geprueft, damit der Test bei einem
-                                        * kuenftigen Aufruf ohne avail()-Pfad
-                                        * nicht auf einer Domaene arbeitet */
+    if (ram_build_l3_map(map) < 2) {   /* ccdcross_avail() should already have
+                                        * caught this -- checked twice so
+                                        * that a future call without the
+                                        * avail() path does not have the test
+                                        * work on a single domain */
         free(map);
         return 0;
     }
 
-    /* Arena wie bei ProdCons an den L3 gekoppelt und IM Hauptpuffer. Auf
-     * einer Mehr-CCD-CPU meldet ram_get_l3_cache_bytes() den L3 EINER
-     * Domaene; 2x davon reicht hier trotzdem, da die Arena von beiden
-     * Domaenen gemeinsam benutzt wird und in keiner der beiden vollstaendig
-     * residieren darf. */
+    /* The arena is tied to the L3 and lives IN the main buffer, as in
+     * ProdCons. On a multi-CCD CPU ram_get_l3_cache_bytes() reports the L3 of
+     * ONE domain; 2x that is still enough here, since the arena is used
+     * jointly by both domains and must not reside completely in either. */
     size_t l3 = ram_get_l3_cache_bytes();
     size_t arena = (l3 > 0) ? l3 * 2 : (4UL * 1024 * 1024);
     if (!g_buf || g_bufsize < sizeof(ProdConsSlot) * 1024) {
@@ -5816,15 +5859,15 @@ static uint64_t test_ccdcross(ThreadCtx *ctx)
     ProdConsSlot *slots = (ProdConsSlot *)g_buf;
     g_cc_key = ctx->seed ^ 0x5CD0C0DE5CD0C0DEULL;
 
-    /* Arena vorbelegen, damit JEDER gelesene Wert von Anfang an pruefbar ist
-     * (siehe die Begruendung bei pc_worker()). */
+    /* Pre-fill the arena so that EVERY value read is checkable from the
+     * start (see the rationale at pc_worker()). */
     for (size_t i = 0; i < nslots; i++)
         slots[i].seq = pc_payload(0, (uint64_t)i, g_cc_key);
     flush_buffer((const uint8_t *)slots, nslots * sizeof(ProdConsSlot));
 
-    /* Schrittweite teilerfremd zu nslots, sonst bleibt ein Teil der Arena je
-     * Durchlauf unberuehrt -- identisch zu ProdCons, dort ausfuehrlicher
-     * begruendet. */
+    /* The step size is coprime to nslots, otherwise part of the arena stays
+     * untouched per traversal -- identical to ProdCons, where it is
+     * explained in more detail. */
     {
         static const size_t cand[] = { 521, 1031, 2053, 4099, 8209 };
         g_cc_stride = 1;
@@ -5839,9 +5882,9 @@ static uint64_t test_ccdcross(ThreadCtx *ctx)
     g_cc_nslots  = nslots;
     g_cc_running = 1;
 
-    /* Rollen strikt nach L3-Domaene: geradzahlige Domaenen produzieren,
-     * ungeradzahlige konsumieren. Kein Alternieren ueber CPU-Nummern -- genau
-     * das waere wieder ProdCons. */
+    /* Roles strictly by L3 domain: even-numbered domains produce,
+     * odd-numbered ones consume. No alternating over CPU numbers -- that
+     * would be ProdCons again. */
     int nthreads = 0;
     for (int d = 0; d < map->ndomains; d++) nthreads += map->n[d];
     if (nthreads < 2) { free(map); g_cc_running = 0; return 0; }
@@ -5892,36 +5935,36 @@ static uint64_t test_ccdcross(ThreadCtx *ctx)
 }
 
 
-/* Globaler, lazily initialisierter Shared-Buffer fuer FabChain (siehe
- * ausfuehrliche Begruendung im Kommentar bei test_fabricchain unten).
- * Groesse an den L3 gekoppelt, unabhaengig von der pro-Thread-Puffergroesse.
+/* Global, lazily initialized shared buffer for FabChain (see the detailed
+ * rationale in the comment at test_fabricchain below). The size is tied to
+ * the L3, independent of the per-thread buffer size.
  *
- * v0.7.3 -- zwei Aenderungen, beide nicht zurueckbauen:
+ * v0.7.3 -- two changes, neither to be reverted:
  *
- * 1. KEIN malloc()tes perm[]-Array mehr. Vorher lag neben dem 128-MiB-Puffer
- *    ein gleich grosses size_t-Array, das die ganze Prozesslaufzeit gehalten
- *    UND im Hot Loop gelesen wurde -- exakt das Allokationsmuster, das bei
- *    DepChain/PtrChase den Reclaim-Livelock-Freeze ausgeloest hat (dort
- *    pro Thread, hier nur einmalig, deshalb entschaerft, aber unnoetig).
- *    Der Chain-Aufbau braucht ausschliesslich die VORWAERTS-Permutation
- *    (buf[F(k)] = F(k+1) ^ key) und der Walk ebenfalls nur F(step+1) -- eine
- *    Inverse wird nirgends gebraucht. feistel_permute() passt damit 1:1 und
- *    ersetzt das Array ersatzlos, wie bei DepChain/PtrChase seit v0.5.10.
+ * 1. NO malloc'ed perm[] array any more. Previously there was an equally
+ *    large size_t array next to the 128 MiB buffer, held for the whole
+ *    process runtime AND read in the hot loop -- exactly the allocation
+ *    pattern that triggered the reclaim livelock freeze in DepChain/PtrChase
+ *    (per thread there, only once here, hence defused but unnecessary).
+ *    The chain build needs exclusively the FORWARD permutation
+ *    (buf[F(k)] = F(k+1) ^ key) and the walk likewise only F(step+1) -- an
+ *    inverse is needed nowhere. feistel_permute() therefore fits 1:1 and
+ *    replaces the array outright, as in DepChain/PtrChase since v0.5.10.
  *
- * 2. Groesse = 4x L3 statt fix 128 MiB. Auf einer X3D-CPU (96 MiB L3) waren
- *    die alten 128 MiB nur 1,33x L3 -- und weil ALLE Threads dieselbe Kette
- *    chasen, hielten sie sich das Working Set gegenseitig heiss. Gemessen
- *    kamen dadurch 89% aller Fills aus L2/L3 und nur 10,8% aus dem DRAM,
- *    obwohl FabChain als Fabric-Test deklariert ist. Netto-Speicherbedarf
- *    bleibt trotz groesserem Puffer nahezu gleich, da das perm[]-Array
- *    (Punkt 1) entfaellt. */
+ * 2. Size = 4x L3 instead of a fixed 128 MiB. On an X3D CPU (96 MiB L3) the
+ *    old 128 MiB were only 1.33x L3 -- and because ALL threads chase the same
+ *    chain, they kept the working set hot for each other. Measured, 89% of
+ *    all fills came from L2/L3 and only 10.8% from DRAM, even though FabChain
+ *    is declared as a fabric test. The net memory requirement stays almost
+ *    the same despite the larger buffer, since the perm[] array (point 1) is
+ *    gone. */
 static uint64_t        *g_fabchain_shared = NULL;
 static size_t             g_fabchain_words = 0;
 static uint64_t           g_fabchain_key   = 0;
 static int                g_fabchain_hbits = 0;
 static pthread_mutex_t    g_fabchain_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-#define FABCHAIN_FALLBACK_WORDS (16UL * 1024 * 1024) /* 128 MiB, wenn L3 unbekannt */
+#define FABCHAIN_FALLBACK_WORDS (16UL * 1024 * 1024) /* 128 MiB if L3 unknown */
 #define FABCHAIN_MAX_WORDS      (64UL * 1024 * 1024) /* 512 MiB Obergrenze         */
 
 static int fabchain_ensure_shared(void)
@@ -5938,16 +5981,15 @@ static int fabchain_ensure_shared(void)
         uint64_t *buf = ram_aligned_alloc(CACHE_LINE, wn * sizeof(uint64_t));
 
         if (buf) {
-            /* Fixer, nicht-thread-spezifischer Key: die Kette muss fuer
-             * ALLE Threads identisch bekannt sein (siehe Begruendung
-             * unten, warum das Pattern nach dem Setup nie mehr
-             * geschrieben wird). */
+            /* A fixed, non-thread-specific key: the chain has to be known
+             * identically for ALL threads (see the rationale below for why
+             * the pattern is never written again after the setup). */
             uint64_t key   = 0xFAB01234FAB05678ULL;
             uint64_t pkey  = 0x5EED5EED5EED5EEDULL;
             int      hbits = feistel_half_bits_for((uint64_t)wn);
 
-            /* buf[F(k)] = F(k+1) ^ key -- F ist bijektiv ueber [0, wn),
-             * die Kette laeuft also durch alle Woerter genau einmal. */
+            /* buf[F(k)] = F(k+1) ^ key -- F is bijective over [0, wn), so
+             * the chain runs through all words exactly once. */
             uint64_t cur = feistel_permute(0, pkey, hbits, (uint64_t)wn);
             for (size_t k = 0; k < wn; k++) {
                 uint64_t next = feistel_permute((uint64_t)((k + 1) % wn),
@@ -5969,45 +6011,45 @@ static int fabchain_ensure_shared(void)
 }
 
 /* --- FabricChain -----------------------------------------------------------
- * Abhängige Fabric-Ketten: alle Threads greifen gleichzeitig auf denselben
- * Adressraum zu, jeder Zugriff hängt vom Ergebnis des vorherigen ab.
- * Im Gegensatz zu DepChain (DRAM-Latenz) liegt der Stress hier auf dem
- * Fabric-Pfad: viele parallele abhängige Transfers aus verschiedenen Threads
- * die alle über denselben CCD↔IOD-Pfad müssen.
- * Bei FCLK-Marginal: Retry-Kaskaden weil jeder fehlerhafte Transfer den
- * nächsten blockiert — die Fehlerkorrektur kommt nicht mehr hinterher.
+ * Dependent fabric chains: all threads access the same address space at the
+ * same time, and every access depends on the result of the previous one.
+ * Unlike DepChain (DRAM latency), the stress here is on the fabric path:
+ * many parallel dependent transfers from different threads that all have to
+ * go over the same CCD<->IOD path.
+ * With an FCLK marginal: retry cascades because every faulty transfer blocks
+ * the next one - the error correction can no longer keep up.
  *
- * BUGFIX v5.0: `shared = p` war vorher nur ein Alias auf ctx->buf — den
- * DISJUNKTEN Chunk des jeweils aufrufenden Threads (siehe main():
- * ctxs[t].buf = buf + t*chunk). Der Kommentar "all threads share the
- * start of the buffer" stimmte nicht: es gab nie echtes Cross-Thread-
- * Sharing, der Test war faktisch nur DepChain mit fixem statt
- * wanderndem Fenster — der eigentliche Witz von FabChain (Cross-Thread-
- * Fabric-Konflikt zusätzlich zur Latenzkette) fehlte komplett.
+ * BUGFIX v5.0: `shared = p` was previously only an alias for ctx->buf -- the
+ * DISJOINT chunk of the respective calling thread (see main():
+ * ctxs[t].buf = buf + t*chunk). The comment "all threads share the start of
+ * the buffer" was not true: there was never any real cross-thread sharing,
+ * the test was effectively just DepChain with a fixed instead of a moving
+ * window -- the actual point of FabChain (cross-thread fabric conflict on top
+ * of the latency chain) was missing entirely.
  *
- * Fix: ein wirklich globaler, lazily allokierter Shared-Buffer (siehe
- * fabchain_ensure_shared() unten), unabhängig von ctx->buf.
+ * Fix: a genuinely global, lazily allocated shared buffer (see
+ * fabchain_ensure_shared() below), independent of ctx->buf.
  *
- * WICHTIG — bewusst READ-ONLY nach dem einmaligen Setup: Permutation und
- * erwartete Kette werden EINMAL global generiert (fixer Seed, nicht pro
- * Thread) und danach nie wieder beschrieben. Der naheliegende Ansatz
- * ("jeder Thread schreibt mit eigenem Key in den Shared-Bereich") wurde
- * bewusst verworfen: das ist exakt das Race-Bug-Muster, das ShareStorm vor
- * dem Fix in 2.17/2.18 hatte — mehrere Threads überschreiben sich
- * gegenseitig, der jeweils lesende Thread sieht Fremdwerte und meldet sie
- * fälschlich als Speicherfehler (False Positives statt echter Befunde).
- * Stattdessen chasen alle Threads gleichzeitig dieselbe, unveränderliche
- * Kette — das erzeugt echten simultanen Cross-Core-Lesedruck auf
- * denselben Cache-Lines (der eigentliche Fabric-Stress-Mechanismus), ohne
- * jedes Risiko konkurrierender Schreibzugriffe. Ein spontaner Bitflip in
- * der Kette (z.B. durch die Fabric-Last selbst) wird trotzdem erkannt,
- * da alle Threads gegen dieselbe fest bekannte erwartete Kette verifizieren.
- * Trade-off: das Pattern ist fix für die komplette Prozesslaufzeit statt
- * pro Iteration neu (Zuverlässigkeit vor Pattern-Frische — auf
- * ausdrücklichen Wunsch, Härte/Robustheit hat Priorität). ctx->buf/
- * ctx->size bleiben fuer diesen Test ungenutzt (der Puffer ist
- * ausschliesslich der globale Shared-Bereich, nicht Teil der pro-Thread-
- * Coverage). ---------------------------------------------------------- */
+ * IMPORTANT - deliberately READ-ONLY after the one-off setup: the
+ * permutation and the expected chain are generated ONCE globally (a fixed
+ * seed, not per thread) and never written again afterwards. The obvious
+ * approach ("every thread writes into the shared region with its own key")
+ * was deliberately rejected: that is exactly the race bug pattern ShareStorm
+ * had before the fix in 2.17/2.18 -- several threads overwrite each other,
+ * the reading thread sees foreign values and wrongly reports them as memory
+ * errors (false positives instead of real findings).
+ * Instead all threads chase the same immutable chain at the same time --
+ * that produces real simultaneous cross-core read pressure on the same cache
+ * lines (the actual fabric stress mechanism), without any risk of competing
+ * writes. A spontaneous bit flip in the chain (e.g. from the fabric load
+ * itself) is still detected, since all threads verify against the same
+ * firmly known expected chain.
+ * Trade-off: the pattern is fixed for the complete process runtime instead of
+ * regenerated per iteration (reliability before pattern freshness -- by
+ * explicit request, hardness/robustness has priority). ctx->buf/ctx->size
+ * stay unused for this test (the buffer is exclusively the global shared
+ * region, not part of the per-thread coverage).
+ * ---------------------------------------------------------------- */
 static uint64_t test_fabricchain(ThreadCtx *ctx)
 {
     uint64_t err = 0;
@@ -6018,19 +6060,19 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
     size_t    wn     = g_fabchain_words;
     uint64_t  key    = g_fabchain_key;
     int       hbits  = g_fabchain_hbits;
-    /* v0.7.3: derselbe Permutations-Key wie beim Aufbau in
-     * fabchain_ensure_shared() -- die Kette muss identisch reproduziert
-     * werden, sonst schlaegt die Verifikation flaechendeckend fehl. */
+    /* v0.7.3: the same permutation key as during the build in
+     * fabchain_ensure_shared() -- the chain has to be reproduced identically,
+     * otherwise the verification fails across the board. */
     const uint64_t pkey = 0x5EED5EED5EED5EEDULL;
 
-    /* v0.7.3: eigener Einstiegspunkt je Thread. Vorher startete JEDER Thread
-     * bei F(0) und lief danach exakt dieselbe Adressfolge -- die Threads
-     * liefen im Gleichschritt, der erste zog jede Line in den Cache und die
-     * uebrigen 15 trafen sie dort. Effektiv erzeugten 16 Threads nur die
-     * Miss-Last eines einzigen. Mit versetztem Start arbeiten sie auf
-     * verschiedenen Abschnitten der Kette. Die Kette selbst bleibt
-     * unveraendert (read-only, identisch fuer alle Threads) -- es aendert
-     * sich nur, wo ein Thread einsteigt, nicht was er verifiziert. */
+    /* v0.7.3: a separate entry point per thread. Previously EVERY thread
+     * started at F(0) and then ran exactly the same address sequence -- the
+     * threads ran in lockstep, the first one pulled every line into the cache
+     * and the other 15 found it there. Effectively 16 threads produced only
+     * the miss load of a single one. With an offset start they work on
+     * different sections of the chain. The chain itself stays unchanged
+     * (read-only, identical for all threads) -- only where a thread enters
+     * changes, not what it verifies. */
     int    nthr  = (g_nthreads > 0) ? g_nthreads : 1;
     size_t step0 = (size_t)(((uint64_t)ctx->thread_id * (uint64_t)wn)
                             / (uint64_t)nthr);
@@ -6038,13 +6080,13 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
     do {
         size_t pos = (size_t)feistel_permute((uint64_t)step0, pkey, hbits,
                                              (uint64_t)wn);
-        uint64_t bytes_iter = 0; /* nur fuer den C-11-Deadline-Ausstieg; der
-                                   * reguläre Ende-Pfad (auch bei frühem break
-                                   * wegen Fehler) verbucht weiterhin die volle
-                                   * wn wie zuvor. */
+        uint64_t bytes_iter = 0; /* only for the C-11 deadline exit; the
+                                   * regular end path (also on an early break
+                                   * due to an error) still books the full wn
+                                   * as before. */
         for (size_t step = 0; step < wn && !g_stop; step++) {
-            /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF) - wn haengt an
-             * der L3-Groesse (siehe fabchain_ensure_shared()), nicht an
+            /* C-11: mid-loop deadline check, masked (0xFFFF) - wn depends on
+             * the L3 size (see fabchain_ensure_shared()), not on
              * ctx->size/RAM%. */
             if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
@@ -6078,13 +6120,13 @@ fabricchain_done:;
 }
 
 /* --- LLCThrash -------------------------------------------------------------
- * Simultaner LLC-Thrash + IMC-Write-Flood.
- * Zwei Hälften der Threads arbeiten gleichzeitig:
- * - LLC-Eviction-Hälfte: liest zufällig durch den gesamten Buffer,
- *   überschreitet die LLC-Kapazität → erzwingt Evictions CCD→IOD (Fabric)
- * - Write-Flood-Hälfte: schreibt NT-Stores → erzwingt IMC-Writes IOD→DRAM
- * Beide Richtungen auf dem Fabric gleichzeitig → maximaler bidirektionaler
- * Fabric-Stress. Mit Verifikation ob Daten nach dem Sturm noch korrekt sind.
+ * Simultaneous LLC thrash + IMC write flood.
+ * Two halves of the threads work at the same time:
+ * - LLC eviction half: reads randomly through the entire buffer, exceeds the
+ *   LLC capacity -> forces evictions CCD->IOD (fabric)
+ * - Write flood half: writes NT stores -> forces IMC writes IOD->DRAM
+ * Both directions on the fabric at once -> maximum bidirectional fabric
+ * stress. With verification that the data is still correct after the storm.
  * ---------------------------------------------------------------------- */
 static uint64_t test_llcthrash(ThreadCtx *ctx)
 {
@@ -6105,7 +6147,7 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
             /* Writer: NT-store flood through entire buffer */
             uint64_t s = seed;
             for (i = 0; i < n; i++) {
-                /* C-11: Mid-Loop-Deadline-Check, maskiert (0xFFFF). */
+                /* C-11: mid-loop deadline check, masked (0xFFFF). */
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -6137,21 +6179,21 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
             }
         } else {
             /* Reader: random reads across entire buffer to thrash LLC.
-             * Use LCG for speed — we want maximum cache-miss rate.
+             * Use LCG for speed - we want maximum cache-miss rate.
              *
-             * v0.7.3: Die Reader-Haelfte verifizierte bisher UEBERHAUPT
-             * NICHTS -- die gelesenen Werte flossen in eine `checksum`, die
-             * per `(void)checksum` weggeworfen wurde. Die Haelfte aller
-             * Threads trug damit null Fehlererkennung bei, und ihr Chunk
-             * blieb waehrend dieses Tests komplett ungeprueft. Behoben ueber
-             * ein adressabgeleitetes Muster (wie bei FabricFld): der
-             * erwartete Wert ergibt sich in O(1) aus dem Index, also ohne
-             * Zusatzspeicher und ohne das Zugriffsmuster zu aendern. */
+             * v0.7.3: the reader half previously verified NOTHING AT ALL --
+             * the values read went into a `checksum` that was thrown away via
+             * `(void)checksum`. Half of all threads therefore contributed
+             * zero error detection, and their chunk stayed completely
+             * unchecked during this test. Fixed via an address-derived
+             * pattern (as in FabricFld): the expected value follows from the
+             * index in O(1), so without extra memory and without changing the
+             * access pattern. */
             uint64_t rng = seed ^ 0xDEAD000000000000ULL;
 
-            /* Phase 1: adressabgeleitetes Muster schreiben und aus dem Cache
-             * raeumen, damit die Random-Reads danach echte DRAM-Zugriffe
-             * sind und nicht den gerade geschriebenen Cache-Inhalt sehen. */
+            /* Phase 1: write the address-derived pattern and evict it from the
+             * cache, so that the random reads afterwards are real DRAM
+             * accesses and do not see the cache contents just written. */
             for (i = 0; i < n; i++) {
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -6163,7 +6205,7 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
             }
             flush_buffer(ctx->buf, ctx->size);
 
-            /* Phase 2: Random-Reads MIT Verifikation */
+            /* Phase 2: random reads WITH verification */
             for (i = 0; i < n && !g_stop; i++) {
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -6185,8 +6227,8 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Writer: NT-Write + Verify-Read = 2x ctx->size. Reader: n zufaellige
-         * 8-Byte-Reads durch den gesamten Buffer = 1x ctx->size. */
+        /* Writer: NT write + verify read = 2x ctx->size. Reader: n random
+         * 8-byte reads through the entire buffer = 1x ctx->size. */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 llcthrash_done:;
@@ -6196,74 +6238,74 @@ llcthrash_done:;
 }
 
 /* --- SharingStorm ----------------------------------------------------------
- * False-Sharing-Storm mit Verifikation — Redesign ohne globale Barrier.
+ * False sharing storm with verification - a redesign without a global
+ * barrier.
  *
- * Alte Version (entfernt): globaler Shared-Buffer + pthread_barrier mit
- * Teilnehmerzahl = get_nprocs(). Bug: get_nprocs() (logische CPUs des
- * Systems) muss NICHT der tatsächlichen Anzahl paralleler Worker-Threads
- * entsprechen (die von -t abhängt). Bei Mismatch verlassen Threads die
- * Barrier nie synchron zueinander -> Timing-Races zwischen Schreib- und
- * Lesezugriffen auf denselben Arena-Bereich -> False-Positives, die keine
- * echten RAM-Fehler sind. Nachweislich reproduziert auf einem System das
- * seit >1 Jahr stabil bei FCLK 2167 MHz läuft.
+ * Old version (removed): a global shared buffer + a pthread_barrier with a
+ * participant count of get_nprocs(). Bug: get_nprocs() (the logical CPUs of
+ * the system) does NOT have to match the actual number of parallel worker
+ * threads (which depends on -t). On a mismatch, threads never leave the
+ * barrier in sync with each other -> timing races between write and read
+ * accesses to the same arena region -> false positives that are not real RAM
+ * errors. Demonstrably reproduced on a system that had been running stable at
+ * FCLK 2167 MHz for over a year.
  *
- * Zweiter Anlauf (v0.7.0-Stand, ebenfalls entfernt): jeder Thread haemmerte
- * Kopf- und Fuss-Zone SEINER EIGENEN Region ctx->buf/ctx->size und setzte
- * darauf, dass die Grenze zwischen zwei Thread-Regionen mitten in einer
- * 64-Byte-Line liegt ("weil chunk i.d.R. kein Vielfaches von CACHE_LINE
- * ist"). Diese Annahme ist bei Zweierpotenz-Threadzahlen NACHWEISLICH IMMER
- * FALSCH: bufsize wird in main() auf ein Vielfaches von 2 MiB gerundet,
- * chunk = bufsize/nthreads ist damit bei 8, 16 oder 32 Threads ausnahmslos
- * ein Vielfaches von 64 Byte (durchgerechnet ueber 20000 moegliche
- * Puffergroessen: 0 davon unaligned). Auf 9800X3D, 5800X3D, 8700F und
- * 9950X3D fand also NIE False Sharing statt, nur auf 12-/24-Thread-CPUs.
- * Messung bestaetigte es: 179,8 Mrd. Stores erzeugten ganze 458 Mio. Fills
- * (1 Fill je 392 Stores) -- die Storm-Phase lag zu 100% im L1 in M-State,
- * wurde von niemandem invalidiert und lieferte mit ~260 GB/s schlicht
- * L1-Schreibbandbreite. Weder MESI-Kaskade noch Fabric-Last.
+ * Second attempt (the v0.7.0 state, likewise removed): every thread hammered
+ * the head and tail zone of ITS OWN region ctx->buf/ctx->size and relied on
+ * the boundary between two thread regions falling in the middle of a 64-byte
+ * line ("because chunk is usually not a multiple of CACHE_LINE"). That
+ * assumption is DEMONSTRABLY ALWAYS FALSE for power-of-two thread counts:
+ * bufsize is rounded to a multiple of 2 MiB in main(), so chunk =
+ * bufsize/nthreads is without exception a multiple of 64 bytes at 8, 16 or 32
+ * threads (computed over 20000 possible buffer sizes: 0 of them unaligned).
+ * On 9800X3D, 5800X3D, 8700F and 9950X3D there was therefore NEVER any false
+ * sharing, only on 12-/24-thread CPUs. The measurement confirmed it: 179.8
+ * billion stores produced all of 458 million fills (1 fill per 392 stores) --
+ * the storm phase lay 100% in L1 in M state, was invalidated by nobody and at
+ * ~260 GB/s simply delivered L1 write bandwidth. Neither a MESI cascade nor
+ * fabric load.
  *
- * AKTUELLER ANSATZ -- Sharing explizit herstellen statt darauf zu hoffen:
- * gemeinsame Arena im Hauptpuffer (siehe g_buf), in der jeder Thread eine
- * feste "Lane" besitzt: Thread mit Topologie-Position pos schreibt
- * ausschliesslich das 8-Byte-Wort Nr. (pos % 8) JEDER Cache-Line seiner
- * Gruppe. Acht Threads teilen sich damit dieselben Lines und invalidieren
- * sich bei jedem Store gegenseitig -- echtes False Sharing per Konstruktion,
- * unabhaengig von Puffergroesse und Threadzahl.
+ * CURRENT APPROACH -- establish the sharing explicitly instead of hoping for
+ * it: a shared arena in the main buffer (see g_buf) in which every thread
+ * owns a fixed "lane": the thread with topology position pos writes
+ * exclusively the 8-byte word no. (pos % 8) of EVERY cache line of its group.
+ * Eight threads therefore share the same lines and invalidate each other on
+ * every store -- real false sharing by construction, independent of buffer
+ * size and thread count.
  *
- * Die Race-Freiheit des 2.17/2.18-Redesigns bleibt dabei vollstaendig
- * erhalten: jedes einzelne BYTE gehoert weiterhin exakt einem Thread. Kein
- * Thread liest oder schreibt je ein fremdes Wort, die Verifikation ist pro
- * Thread deterministisch und braucht weder Barrier noch Mutex -- genau die
- * Eigenschaft, wegen der die Barrier-Version verworfen wurde.
+ * The race freedom of the 2.17/2.18 redesign is fully preserved in the
+ * process: every single BYTE still belongs to exactly one thread. No thread
+ * ever reads or writes a foreign word, the verification is deterministic per
+ * thread and needs neither a barrier nor a mutex -- exactly the property for
+ * which the barrier version was rejected.
  *
- * Positionsbestimmung ueber ram_build_cpu_order() statt ueber die rohe
- * CPU-Nummer: nur so liegen die acht Threads einer Gruppe garantiert auf
- * acht VERSCHIEDENEN physischen Kernen (auf Mehr-CCD-CPUs zusaetzlich ueber
- * die CCD-Grenze verteilt, wo die Invalidierung dann tatsaechlich den Fabric
- * kreuzt). Ein Alternieren ueber rohe CPU-Nummern waere wie bei ProdCons auf
- * genau einer Plattform richtig -- siehe die Begruendung dort.
+ * The position is determined via ram_build_cpu_order() instead of the raw CPU
+ * number: only that way are the eight threads of a group guaranteed to sit on
+ * eight DIFFERENT physical cores (on multi-CCD CPUs additionally spread
+ * across the CCD boundary, where the invalidation then really crosses the
+ * fabric). Alternating over raw CPU numbers would, as in ProdCons, only be
+ * right on exactly one platform -- see the rationale there.
  *
- * Blockweises Haemmern (SHARE_BLOCK_BYTES) statt eines einzigen Sweeps ueber
- * die ganze Arena: innerhalb eines Blocks entsteht die eigentliche
- * MESI-Ping-Pong-Kaskade (Block ist klein genug, um im L3 zu bleiben, aber
- * groesser als der private L2), der Blockwechsel ueber eine Arena > L3
- * erzwingt zusaetzlich echten DRAM-/Fabric-Verkehr. Beide Mechanismen also
- * gleichzeitig, wie in der Test-Tabelle fuer die drei haertesten FCLK-Tests
- * behauptet.
+ * Block-wise hammering (SHARE_BLOCK_BYTES) instead of a single sweep over the
+ * whole arena: within a block the actual MESI ping-pong cascade arises (the
+ * block is small enough to stay in the L3 but larger than the private L2),
+ * while the block change over an arena > L3 additionally forces real
+ * DRAM/fabric traffic. So both mechanisms at the same time, as claimed in the
+ * test table for the three hardest FCLK tests.
  *
- * Der geschriebene Wert haengt bewusst NICHT von der Rundennummer ab: jede
- * Runde schreibt denselben Wert erneut. Fuer die Invalidierung ist das
- * gleichwertig (jeder Store braucht die Line exklusiv, unabhaengig davon ob
- * sich der Inhalt aendert), macht die Verifikation aber unabhaengig davon,
- * wie viele Runden ein Block vor dem Deadline-Ausstieg geschafft hat.
+ * The value written deliberately does NOT depend on the round number: every
+ * round writes the same value again. For the invalidation that is equivalent
+ * (every store needs the line exclusively, regardless of whether the content
+ * changes), but it makes the verification independent of how many rounds a
+ * block managed before the deadline exit.
  * ---------------------------------------------------------------------- */
 
-#define SHARE_LANES          8      /* 8-Byte-Woerter je 64-Byte-Cache-Line      */
-#define SHARE_BLOCK_BYTES    (2UL * 1024 * 1024) /* Hot-Block je Ping-Pong-Phase */
-#define SHARE_ROUNDS         16     /* Storm-Runden je Block                     */
+#define SHARE_LANES          8      /* 8-byte words per 64-byte cache line       */
+#define SHARE_BLOCK_BYTES    (2UL * 1024 * 1024) /* hot block per ping-pong phase */
+#define SHARE_ROUNDS         16     /* storm rounds per block                    */
 
-/* Wert, den Thread `lane` in Line `line` schreibt. Reine Funktion von Lane und
- * Line-Index (siehe Kommentar oben: bewusst rundenunabhaengig). */
+/* The value thread `lane` writes in line `line`. A pure function of lane and
+ * line index (see the comment above: deliberately round-independent). */
 static inline uint64_t share_word(uint64_t seed, size_t line, size_t lane)
 {
     uint64_t x = seed ^ ((uint64_t)line * 0x9E3779B97F4A7C15ULL) ^ (lane << 3);
@@ -6280,17 +6322,17 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
 
     int nthreads = (g_nthreads > 0) ? g_nthreads : 1;
 
-    /* Topologie-Position dieses Threads bestimmen (siehe Kommentar oben:
-     * NICHT ueber die rohe CPU-Nummer). Faellt auf thread_id zurueck, wenn
-     * die Topologie nicht ermittelbar ist.
+    /* Determine the topology position of this thread (see the comment above:
+     * NOT via the raw CPU number). Falls back to thread_id if the topology
+     * cannot be determined.
      *
-     * Gezaehlt wird der RANG unter den tatsaechlich genutzten CPUs, nicht der
-     * rohe Index in cpu_order[]: cpu_order[] listet ALLE logischen CPUs, bei
-     * nthreads < ncpus laege der Index sonst ausserhalb von [0, nthreads) und
-     * ein Thread landete in einer Gruppe, in der er allein sitzt -- ohne
-     * Sharing-Partner und damit ohne die Wirkung, um die es dem Test geht.
-     * Aufeinanderfolgende Raenge liegen weiterhin auf verschiedenen
-     * physischen Kernen, da cpu_order[] genau danach sortiert ist. */
+     * What is counted is the RANK among the CPUs actually used, not the raw
+     * index in cpu_order[]: cpu_order[] lists ALL logical CPUs, so at
+     * nthreads < ncpus the index would otherwise lie outside [0, nthreads)
+     * and a thread would end up in a group where it sits alone -- without a
+     * sharing partner and therefore without the effect the test is about.
+     * Consecutive ranks still lie on different physical cores, since
+     * cpu_order[] is sorted exactly by that. */
     size_t pos = (size_t)ctx->thread_id;
     {
         int order[RAM_MAX_CPUS];
@@ -6307,9 +6349,9 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
     size_t ngroups = ((size_t)nthreads + SHARE_LANES - 1) / SHARE_LANES;
     if (ngroups == 0) ngroups = 1;
 
-    /* Arena: 2x L3, damit der Blockwechsel echte DRAM-Fills erzwingt (der
-     * L3 kann nicht beide Gruppen gleichzeitig halten). Auf den Hauptpuffer
-     * begrenzt, gleichmaessig auf die Gruppen aufgeteilt. */
+    /* Arena: 2x L3, so that the block change forces real DRAM fills (the L3
+     * cannot hold both groups at the same time). Limited to the main buffer,
+     * split evenly across the groups. */
     size_t l3    = ram_get_l3_cache_bytes();
     size_t arena = (l3 > 0) ? (2 * l3) : (64UL * 1024 * 1024);
     if (arena > g_bufsize) arena = g_bufsize;
@@ -6326,25 +6368,25 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
     do {
         uint64_t seed       = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL);
         uint64_t bytes_iter = 0;
-        size_t   lines_done = 0; /* nur vollstaendig gehaemmerte Lines werden
-                                   * verifiziert -- nach einem Deadline-
-                                   * Ausstieg enthaelt der Rest der Arena noch
-                                   * Daten des vorherigen Tests. */
+        size_t   lines_done = 0; /* only completely hammered lines are
+                                   * verified -- after a deadline exit the
+                                   * rest of the arena still holds data from
+                                   * the previous test. */
 
-        /* Storm-Phase: blockweise haemmern. Innerhalb eines Blocks entsteht
-         * die MESI-Ping-Pong-Kaskade zwischen den acht Lanes, der
-         * Blockwechsel erzwingt DRAM-/Fabric-Verkehr (siehe Kommentar oben). */
+        /* Storm phase: hammer block by block. Within a block the MESI
+         * ping-pong cascade arises between the eight lanes, the block change
+         * forces DRAM/fabric traffic (see the comment above). */
         for (size_t bstart = 0; bstart < total_lines && !g_stop;
              bstart += block_lines) {
             size_t bend = bstart + block_lines;
             if (bend > total_lines) bend = total_lines;
 
-            /* C-11: Mid-Loop-Deadline-Check. Anders als in der alten Version
-             * haengt die Schleifenlaenge jetzt sehr wohl von der Arena- und
-             * damit L3-Groesse ab -- der frueher hier dokumentierte Grund,
-             * auf den Check zu verzichten, gilt nicht mehr. Granularitaet
-             * Block (2 MiB Arbeit je Schritt), analog zu den Tests mit
-             * substanzieller Arbeit pro Schritt. */
+            /* C-11: mid-loop deadline check. Unlike in the old version, the
+             * loop length now really does depend on the arena and therefore
+             * the L3 size -- the reason documented here previously for
+             * omitting the check no longer applies. Granularity of a block
+             * (2 MiB of work per step), analogous to the tests with
+             * substantial work per step. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto sharingstorm_done;
@@ -6359,17 +6401,18 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
             }
             _mm_mfence();
             lines_done = bend;
-            /* Je Runde ein 8-Byte-Store je Line; die Invalidierung transportiert
-             * real die volle Line, hier bewusst konservativ nur der Store. */
+            /* One 8-byte store per line per round; the invalidation really
+             * transports the full line, deliberately counted conservatively
+             * as just the store here. */
             bytes_iter += (uint64_t)(bend - bstart) * SHARE_ROUNDS
                           * sizeof(uint64_t);
         }
 
-        /* Verifikation: jeder Thread prueft ausschliesslich SEINE Lane --
-         * jedes Byte gehoert genau einem Thread, daher deterministisch und
-         * ohne Synchronisation korrekt (siehe Kommentar oben). Der Flush
-         * erzwingt, dass die Verifikation aus dem DRAM statt aus dem Cache
-         * liest -- ohne ihn pruefte sie nur den Cache-Inhalt zurueck. */
+        /* Verification: every thread checks exclusively ITS lane -- every
+         * byte belongs to exactly one thread, so this is deterministic and
+         * correct without synchronization (see the comment above). The flush
+         * forces the verification to read from DRAM instead of from the cache
+         * -- without it, it would only check the cache contents again. */
         flush_buffer(base, lines_done * CACHE_LINE);
 
         for (size_t l = 0; l < lines_done && !g_stop; l++) {
@@ -6406,17 +6449,16 @@ sharingstorm_done:;
  * ========================================================================= */
 typedef uint64_t (*TestFn)(ThreadCtx *);
 
-/* v0.8.1: optionale Verfuegbarkeitspruefung je Test. Liefert NULL, wenn der
- * Test auf dieser Maschine laufen kann, sonst einen kurzen Grund fuer die
- * SKIP-Meldung.
+/* v0.8.1: optional availability check per test. Returns NULL if the test
+ * can run on this machine, otherwise a short reason for the SKIP message.
  *
- * Hintergrund: der Treiber in run_tests() wartet pro Test IMMER die vollen
- * test_secs ab (Fortschrittsschleife auf Wanduhr, nicht auf Thread-Ende).
- * Ein Test, der sich erst in seiner eigenen Funktion als undurchfuehrbar
- * erkennt und sofort zurueckkehrt, wuerde damit die komplette Testdauer als
- * Leerlauf verbrennen. Die Pruefung muss deshalb VOR dem Thread-Start
- * greifen. Bisher braucht das nur CCDCross (kein zweites CCD -> nichts zu
- * kreuzen); alle uebrigen Tests tragen hier NULL. */
+ * Background: the driver in run_tests() ALWAYS waits out the full test_secs
+ * per test (a progress loop on the wall clock, not on thread completion). A
+ * test that only recognizes itself as impossible inside its own function and
+ * returns immediately would therefore burn the complete test duration idling.
+ * The check must consequently take effect BEFORE the thread start. So far
+ * only CCDCross needs it (no second CCD -> nothing to cross); all other tests
+ * carry NULL here. */
 typedef const char *(*TestAvailFn)(void);
 
 static const struct {
@@ -6425,115 +6467,114 @@ static const struct {
     TestFn      fn;
     TestAvailFn avail;
 } TESTS[] = {
-    /* --- Reihenfolge seit v0.8.2 auf MESSUNG gegruendet statt auf
-     * Schaetzung. Grundlage: zwei volle Durchgaenge a 90 s je Test auf
-     * 9800X3D / 6000 MT/s, mit Row-Activate-Zaehlern aus dem
-     * Speichercontroller (amd_umc), Loaded Latency, MAB-Belegung,
-     * Store-Queue-Saettigung und Uncore-Leistung. Sortiert nach
-     * 0,6 * gemessener Haerte + 0,4 * Abdeckungs-Einzigartigkeit
-     * (1 / Anzahl Tests, die denselben Mechanismus angreifen).
+    /* --- The order has been based on MEASUREMENT instead of estimation
+     * since v0.8.2. Basis: two full passes of 90 s per test on a
+     * 9800X3D / 6000 MT/s, with row activate counters from the memory
+     * controller (amd_umc), loaded latency, MAB occupancy, store queue
+     * saturation and uncore power. Sorted by
+     * 0.6 * measured hardness + 0.4 * coverage uniqueness
+     * (1 / number of tests attacking the same mechanism).
      *
-     * Die Reihenfolge bis v0.8.1 korrelierte mit der gemessenen Last mit
-     * Spearman rho = -0,08, also praktisch gar nicht. Messwerte, Methode
-     * und Herleitung stehen in RAMpage_status.md.
+     * The order up to v0.8.1 correlated with the measured load at a
+     * Spearman rho of -0.08, so practically not at all. Measured values,
+     * method and derivation are in RAMpage_status.md.
      *
-     * Zwei Positionen stehen bewusst NICHT auf ihrem Messplatz:
-     * - DepChain/PtrChase auf 3/4 statt auf 17/12. Ihr Wert liegt in der
-     *   Fehlerfortpflanzung - ein gekipptes Bit aendert die naechste
-     *   Adresse und verstaerkt sich. Das ist eine Erkennungsqualitaet,
-     *   die keine Lastmetrik sehen kann (y-cruncher-Klasse).
-     * - ShareStorm (12) und ProdCons (14) sichern zwei FCLK-Tests in
-     *   Quick & Dirty, RefreshStr (13) einen tREFI-Test.
+     * Two positions deliberately do NOT sit at their measured place:
+     * - DepChain/PtrChase at 3/4 instead of 17/12. Their value lies in
+     *   error propagation - a flipped bit changes the next address and
+     *   amplifies itself. That is a detection quality no load metric can
+     *   see (y-cruncher class).
+     * - ShareStorm (12) and ProdCons (14) secure two FCLK tests in
+     *   Quick & Dirty, RefreshStr (13) one tREFI test.
      *
-     * Drei Tests sind messtechnisch untererfasst und stehen hoeher, als
-     * ihre Zahlen allein hergeben:
-     * - SSOStorm (7): der DQ-Schaltstrom wird in den Treibern des DIMM
-     *   verheizt, ausserhalb jeder auslesbaren Energiedomaene. SSOStorm
-     *   und WriteStorm sind bewusst zugriffsidentisch gebaut und liegen
-     *   gemessen auf JEDER Groesse innerhalb 1 %. Analytisch kippen die
-     *   sso_word()-Muster im Mittel 99,2 % aller 32 DQ je Beat, gegen
-     *   50 % bei Zufallsdaten - der doppelte Schaltstrom.
-     * - LoadStep (18): 1-20 kHz Lastwechsel liegen unter jeder praktisch
-     *   erreichbaren Abtastrate. Gemessen wird nur das Zeitmittel, und
-     *   das ist bauartbedingt niedrig.
-     * - CCDCross (15): skippt auf Ein-CCD-CPUs und ist daher weiterhin
-     *   ungemessen. Bleibt direkt HINTER der Quick-&-Dirty-Grenze, damit
-     *   dort auf Ein-CCD-CPUs kein SKIP steht. Sobald eine Messung von
-     *   einer Mehr-CCD-CPU vorliegt, kann er ohne weitere Diskussion
-     *   nach vorn wandern.
+     * Three tests are under-captured by the measurements and stand higher
+     * than their numbers alone would give:
+     * - SSOStorm (7): the DQ switching current is dissipated in the drivers
+     *   of the DIMM, outside any readable energy domain. SSOStorm and
+     *   WriteStorm are deliberately built access-identical and measure
+     *   within 1 % at EVERY size. Analytically the sso_word() patterns flip
+     *   99.2 % of all 32 DQ per beat on average, against 50 % with random
+     *   data - twice the switching current.
+     * - LoadStep (18): load changes of 1-20 kHz lie below any practically
+     *   achievable sampling rate. Only the time average is measured, and
+     *   that is low by construction.
+     * - CCDCross (15): skips on single-CCD CPUs and is therefore still
+     *   unmeasured. Stays directly BEHIND the Quick & Dirty boundary so
+     *   that no SKIP appears there on single-CCD CPUs. As soon as a
+     *   measurement from a multi-CCD CPU is available, it can move forward
+     *   without further discussion.
      *
-     * Bei kuenftigen Aenderungen: is_fclk_test(), die Q&D-Grenze in
-     * case 1 und die Index-Strings in den print_preset_line()-Aufrufen
-     * haengen an diesen Positionen und muessen mitwandern. --- */
-    /* --- Gemessene Spitze: hoechste Saettigung ihrer jeweiligen Achse.
-     * CacheEvict staut die Speicherpipeline am staerksten der ganzen
-     * Suite (Latenz 3,35x Leerlauf), MaskWr saettigt als einziger den
-     * Schreibpfad (0,97 Store-Queue), RdRdStr treibt die zweithoechste
-     * Aktivierungsrate. --- */
+     * On future changes: is_fclk_test(), the Q&D boundary in case 1 and the
+     * index strings in the print_preset_line() calls depend on these
+     * positions and have to move along. --- */
+    /* --- Measured peak: the highest saturation of their respective axis.
+     * CacheEvict backs up the memory pipeline the most of the whole suite
+     * (latency 3.35x idle), MaskWr is the only one to saturate the write
+     * path (0.97 store queue), RdRdStr drives the second highest activation
+     * rate. --- */
     { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict,   NULL },
     { "MaskWr",     "Partial-line writes — byte masking / on-die-ECC RMW path",   test_maskwrite,    NULL },
     { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress,   NULL },
-    /* --- Fehlerfortpflanzung, y-cruncher-Klasse (siehe Kopf) --- */
+    /* --- Error propagation, y-cruncher class (see the header) --- */
     { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain,     NULL },
     { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase,     NULL },
-    /* --- Starke Messwerte auf je eigenem Mechanismus --- */
+    /* --- Strong measured values, each on its own mechanism --- */
     { "TLBStress",  "TLB thrash + page-walk IMC load (4K page stride)",           test_tlbstress,    NULL },
     { "BitReversal","FFT bit-reversal pattern (addr-bit / interleave stress)",     test_bitreversal,  NULL },
     { "SSOStorm",   "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssostorm, NULL },
     { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm,     NULL },
     { "TwoLane",    "Dual-buffer interleave (DDR5 sub-channel IMC)",              test_twolane,      NULL },
-    /* --- Row- und Schreiblast: hohe Aktivierungsraten, aber ein
-     * Mechanismus, den sich mehrere Tests teilen --- */
+    /* --- Row and write load: high activation rates, but a mechanism
+     * several tests share --- */
     { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress,   NULL },
     { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm,     NULL },
-    /* --- Sichert die Vorgaben fuer Quick & Dirty ab: zwei FCLK-Tests
-     * und ein tREFI-Test innerhalb der Top 15 --- */
+    /* --- Secures the requirements for Quick & Dirty: two FCLK tests
+     * and one tREFI test within the top 15 --- */
     { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm, NULL },
     { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress, NULL },
     { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons,     NULL },
-    /* ===== Grenze Quick & Dirty (Index 0-14) ===== */
+    /* ===== Quick & Dirty boundary (index 0-14) ===== */
     { "CCDCross",   "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",   test_ccdcross,     ccdcross_avail },
-    /* --- Mittelfeld --- */
+    /* --- Midfield --- */
     { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict, NULL },
     { "Random",     "Pseudo-random data (new seed each iter)",                    test_random,       NULL },
     { "LoadStep",   "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)", test_loadstep, NULL },
     { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross,     NULL },
     { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm,   NULL },
     { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood,  NULL },
-    /* --- Schwach gemessen, aber einziger Zugang zu ihrem Mechanismus:
-     * Hammer erzeugt kaum Buslast (Latenz und Uncore-Leistung auf
-     * Leerlaufniveau), was fuer einen gezielten Row-Hammer auf wenige
-     * Zeilen richtig ist - seine Wirkung liegt in Aktivierungen pro
-     * Zeile, nicht in Buslast. --- */
+    /* --- Measured weak, but the only access to their mechanism:
+     * Hammer produces hardly any bus load (latency and uncore power at idle
+     * level), which is right for a targeted row hammer on a few rows - its
+     * effect lies in activations per row, not in bus load. --- */
     { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer,    NULL },
     { "SoakRetain", "Multi-second retention soak (tREFI margin, weak cells)",     test_soakretain,   NULL },
     { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm,  NULL },
-    /* --- Schwach UND redundant abgedeckt: Kandidaten, falls Standard
-     * und Overnight spaeter ausgeduennt werden. BusTurn ist auf jeder
-     * gemessenen Achse der schwaechste Test der Suite (Latenz 1,19x,
-     * Uncore-Leistung 0,8 W UNTER Leerlauf). --- */
+    /* --- Weak AND redundantly covered: candidates if Standard and
+     * Overnight are thinned out later. BusTurn is the weakest test of the
+     * suite on every measured axis (latency 1.19x, uncore power 0.8 W BELOW
+     * idle). --- */
     { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash,    NULL },
     { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround, NULL },
     { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm,     NULL },
     { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain,  NULL },
-    /* --- Neu, Position noch UNGEMESSEN.
-     * Bewusst ans Ende gehaengt statt einsortiert: die Reihenfolge steht
-     * seit v0.8.2 auf gemessener Haerte, und fuer diesen Test liegt noch
-     * keine Messung vor. Ein geschaetzter Platz mittendrin haette jeden
-     * nachfolgenden Index verschoben -- also genau das, was die
-     * Index-Verschiebungen der Vergangenheit teuer gemacht hat.
-     * Nach der ersten Messreihe gehoert er nach der Abdeckungs-Gewichtung
-     * weit nach vorn: er ist der einzige Test der Suite, der Row-Konflikte
-     * INNERHALB einer Bank erzeugt (tRP/tRAS/tRC), und teilt diesen
-     * Mechanismus mit keinem anderen. --- */
+    /* --- New, position still UNMEASURED.
+     * Deliberately appended at the end instead of sorted in: the order has
+     * been based on measured hardness since v0.8.2, and no measurement is
+     * available for this test yet. An estimated place in the middle would
+     * have shifted every subsequent index -- exactly what made the index
+     * shifts of the past expensive.
+     * After the first measurement series it belongs far forward by the
+     * coverage weighting: it is the only test of the suite that produces row
+     * conflicts INSIDE a bank (tRP/tRAS/tRC), and shares that mechanism with
+     * no other. --- */
     { "RowCycle",   "Same-bank row-conflict cycling (tRP/tRAS/tRC, measured banks)", test_rowcycle, NULL },
 };
 
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
 
-/* v5.4: Pro-Test-Zusammenfassung fuer die abschliessende Ergebnistabelle,
- * indiziert wie TESTS[] selbst. Global (statisch nullinitialisiert), da
- * ueber alle Passes hinweg aufsummiert wird. */
+/* v5.4: per-test summary for the final result table, indexed like TESTS[]
+ * itself. Global (statically zero-initialized), since it is accumulated
+ * across all passes. */
 static TestSummary g_summary[NUM_TESTS];
 
 /* =========================================================================
@@ -6561,34 +6602,34 @@ static void sig_handler(int sig)
 {
     (void)sig;
     g_stop        = 1;
-    g_interrupted = 1; /* im Gegensatz zu einem Testfehler: stoppt den GESAMTEN Lauf */
+    g_interrupted = 1; /* unlike a test error: stops the ENTIRE run */
     printf("\n" COL_YELLOW "[!] Interrupted – finalising…" COL_RESET "\n");
 }
 
 /* =========================================================================
- * Hilfe / main
+ * Help / main
  * ========================================================================= */
-/* CLI-Flags (-m/-t/-p/-d/-T/-l/-h) sind mit 4.5 entfallen -- alles laeuft
- * jetzt ueber das interaktive Menue (siehe run_interactive_menu()).
- * print_help() (ehemals Menuepunkt [8] Help) ist mit v0.6.2 komplett
- * entfallen -- Inhalt deckt sich mit README, Menuepunkt war redundant und
- * mit dem neuen [7] Edit RAM Frequency wurde ohnehin eine Nummer frei. */
+/* The CLI flags (-m/-t/-p/-d/-T/-l/-h) were dropped in 4.5 -- everything now
+ * runs through the interactive menu (see run_interactive_menu()).
+ * print_help() (formerly menu item [8] Help) was dropped completely in
+ * v0.6.2 -- its content matched the README, the menu item was redundant, and
+ * with the new [7] Edit RAM Frequency a number became free anyway. */
 
-/* v5.5: die beiden folgenden Helper zentrieren einen Titel-Text dynamisch
- * (per strlen()) statt mit von Hand ausgezaehlten Leerzeichen/"═"-Laeufen.
- * Hintergrund: die Titelzeilen tragen jetzt zusaetzlich die Versionsnummer
- * (RAMPAGE_VERSION) - waere die Polsterung weiterhin hart kodiert, muesste
- * sie bei jedem Versionsbump mit anderer Ziffernzahl (z.B. "5.5" -> "5.10")
- * erneut von Hand nachgezaehlt werden, genau das wiederkehrende Muster
- * hinter den Breiten-Fixes in v4.7/v4.9/v4.11. Beide Helper gehen von
- * reinem ASCII-Text aus (strlen == sichtbare Zeichenzahl); das Fuellzeichen
- * selbst darf mehrbytig sein (UTF-8 "═"), da es zeichenweise (nicht
- * byteweise) ausgegeben wird.
+/* v5.5: the two helpers below center a title text dynamically (via strlen())
+ * instead of with hand-counted spaces/"=" runs.
+ * Background: the title lines now additionally carry the version number
+ * (RAMPAGE_VERSION) - if the padding were still hard coded, it would have to
+ * be recounted by hand on every version bump with a different digit count
+ * (e.g. "5.5" -> "5.10"), exactly the recurring pattern behind the width
+ * fixes in v4.7/v4.9/v4.11. Both helpers assume pure ASCII text (strlen ==
+ * the number of visible characters); the fill character itself may be
+ * multibyte (UTF-8 box drawing), since it is emitted character-wise (not
+ * byte-wise).
  * ---------------------------------------------------------------------- */
 
-/* Zentriert `text` innerhalb einer Box mit fester Innenbreite `inner_w`
- * (Leerzeichen-Polsterung, ungerader Rest wandert nach rechts) und gibt
- * eine komplette "║ ... ║\n"-Zeile aus. */
+/* Centers `text` inside a box with the fixed inner width `inner_w` (space
+ * padding, an odd remainder goes to the right) and prints a complete
+ * "| ... |\n" line. */
 static void print_boxed_title(const char *text, int inner_w)
 {
     int len = (int)strlen(text);
@@ -6599,12 +6640,13 @@ static void print_boxed_title(const char *text, int inner_w)
     printf("║%*s%s%*s║\n", left, "", text, right, "");
 }
 
-/* Zentriert `text` zwischen zwei "═"-Laeufen auf Gesamtbreite `total_w`
- * (inkl. je einem Leerzeichen Abstand zum Text) und gibt die Zeile aus. */
+/* Centers `text` between two fill runs at a total width of `total_w`
+ * (including one space of distance to the text on each side) and prints the
+ * line. */
 static void print_centered_rule(const char *text, int total_w)
 {
     int len = (int)strlen(text);
-    int pad = total_w - len - 2; /* je 1 Leerzeichen links/rechts vom Text */
+    int pad = total_w - len - 2; /* 1 space each left/right of the text */
     if (pad < 0) pad = 0;
     int left  = pad / 2;
     int right = pad - left;
@@ -6614,17 +6656,17 @@ static void print_centered_rule(const char *text, int total_w)
     putchar('\n');
 }
 
-/* Einheitliches Zeilenformat für "Recommended Tests" -- immer in derselben
- * Reihenfolge (Name, geschätzte Gesamtzeit, betroffene Tests, Time/Test,
- * Iterationen), damit auf einen Blick vergleichbar ist, was jedes Preset
- * tatsächlich tut und wie lange es dauert.
+/* A uniform line format for "Recommended Tests" -- always in the same order
+ * (name, estimated total time, tests affected, time/test, iterations), so
+ * that what each preset actually does and how long it takes is comparable at
+ * a glance.
  *
- * v5.1: is_active markiert die Zeile des aktuell gewählten Presets farbig
- * (COL_PRESET_HL) - auf User-Wunsch, damit auf einen Blick klar ist, was
- * gerade aktiv ist, statt es nur textuell im "Preset:"-Feld weiter oben
- * abzulesen. Seit v5.2 kein Hintergrund-Balken mehr (siehe
- * COL_PRESET_HL-Kommentar) - daher auch kein Auffüllen auf 100 Zeichen
- * mehr nötig, nur der Text selbst wird eingefärbt. */
+ * v5.1: is_active marks the line of the currently selected preset in color
+ * (COL_PRESET_HL) - by user request, so that it is clear at a glance what is
+ * active instead of only reading it textually from the "Preset:" field
+ * further up. Since v5.2 there is no background bar any more (see the
+ * COL_PRESET_HL comment) - so there is also no need to pad to 100 characters
+ * any more, only the text itself is colored. */
 static void print_preset_line(const char *num, const char *name, int ntests,
                                const char *test_range, int secs, int passes,
                                int is_active)
@@ -6641,9 +6683,9 @@ static void print_preset_line(const char *num, const char *name, int ntests,
     printf("\n");
 }
 
-/* Baut aus der aktuellen Testauswahl entweder "all" (wenn alle 29 aktiv
- * sind) oder eine Komma-Liste der aktiven Indizes -- als Default-Anzeige
- * im "Edit Settings"-Dialog, damit man sieht, was man gerade überschreibt. */
+/* Builds from the current test selection either "all" (if all 29 are active)
+ * or a comma list of the active indices -- as the default display in the
+ * "Edit Settings" dialog, so that one can see what is being overwritten. */
 static void format_test_mask(const int *mask, char *buf, size_t buflen)
 {
     int all = 1;
@@ -6662,35 +6704,33 @@ static void format_test_mask(const int *mask, char *buf, size_t buflen)
     }
 }
 
-/* FCLK-Testindizes -- seit der Haerte-Umsortierung (FabChain/LLCThrash/
- * ShareStorm vorgezogen, FabricFld/ProdCons als schwaechere reine Flood-
- * Tests dahinter) nicht mehr zusammenhaengend, daher explizite Liste statt
- * Bereichspruefung. Muss mit den tatsaechlichen Positionen in TESTS[]
- * uebereinstimmen. */
+/* FCLK test indices -- since the hardness resort (FabChain/LLCThrash/
+ * ShareStorm moved forward, FabricFld/ProdCons as the weaker pure flood tests
+ * behind them) no longer contiguous, hence an explicit list instead of a
+ * range check. Has to match the actual positions in TESTS[]. */
 static int is_fclk_test(int idx)
 {
-    /* v0.8.2: durch die Umsortierung auf gemessener Grundlage von
-     * {11,12,13,15,16,17} auf {12,14,15,21,25,28}. Die sechs Tests selbst
-     * sind unveraendert, sie liegen nur nicht mehr beieinander -- die
-     * Fabric-Tests teilen sich einen Mechanismus und fallen dadurch in der
-     * Abdeckungs-Gewichtung weit auseinander. Weiterhin bewusst eine
-     * explizite Liste statt einer Bereichspruefung.
-     * In Quick & Dirty (0-14) liegen damit ShareStorm (12) und ProdCons
-     * (14) -- die frueher dokumentierte Regel "genau die 3 haertesten
-     * FCLK-Tests" ist entfallen, sie sagte nie, woran "haertest" gemessen
-     * wird. Neue Vorgabe: mindestens zwei. */
+    /* v0.8.2: through the resort on a measured basis, from {11,12,13,15,16,17}
+     * to {12,14,15,21,25,28}. The six tests themselves are unchanged, they
+     * are only no longer next to each other -- the fabric tests share one
+     * mechanism and therefore fall far apart in the coverage weighting. Still
+     * deliberately an explicit list instead of a range check.
+     * Quick & Dirty (0-14) therefore holds ShareStorm (12) and ProdCons (14)
+     * -- the previously documented rule "exactly the 3 hardest FCLK tests"
+     * has been dropped, it never said by what "hardest" is measured. New
+     * requirement: at least two. */
     static const int fclk[] = { 12, 14, 15, 21, 25, 28 };
     for (size_t i = 0; i < sizeof(fclk) / sizeof(fclk[0]); i++)
         if (fclk[i] == idx) return 1;
     return 0;
 }
 
-/* Strikte Ganzzahl-Prüfung für Menü-Eingaben. Anders als atoi() gibt diese
- * Funktion bei ungültiger Eingabe (Buchstaben, CLI-Flags wie "-T 1,2,3",
- * leere Zeile) NIE still eine 0 zurück -- das hätte sonst ungewollt
- * "Start Test" ausgelöst (realer Bug: User tippte "-T 1, 2, 3" ins Menü in
- * Erwartung von CLI-Syntax, atoi() interpretierte das klaglos als 0, und
- * der Testlauf startete ungefragt mit der zuvor aktiven Konfiguration). */
+/* Strict integer check for menu inputs. Unlike atoi(), this function NEVER
+ * silently returns 0 on invalid input (letters, CLI flags like "-T 1,2,3", an
+ * empty line) -- that would otherwise have triggered "Start Test"
+ * unintentionally (a real bug: a user typed "-T 1, 2, 3" into the menu
+ * expecting CLI syntax, atoi() interpreted that as 0 without complaint, and
+ * the test run started unasked with the previously active configuration). */
 static int parse_menu_choice(const char *line, int *out)
 {
     while (*line == ' ' || *line == '\t') line++;
@@ -6698,23 +6738,24 @@ static int parse_menu_choice(const char *line, int *out)
 
     char *end;
     long val = strtol(line, &end, 10);
-    if (end == line) return 0; /* kein einziges Ziffernzeichen erkannt */
+    if (end == line) return 0; /* not a single digit character recognized */
     while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
-    if (*end != '\0') return 0; /* Rest der Zeile ist kein reiner Whitespace */
+    if (*end != '\0') return 0; /* the rest of the line is not pure whitespace */
 
     *out = (int)val;
     return 1;
 }
 
-/* Presets entsprechen exakt den in README.md dokumentierten CLI-Aufrufen
- * ("Empfohlene Läufe") — nur bequemer auswählbar statt selbst eintippen.
- * Wird NUR gezeigt, wenn das Programm ohne jegliche CLI-Flags gestartet
- * wird (argc == 1, siehe main()). Automation/Skripte, die -m/-p/-d/-T
- * übergeben, sehen dieses Menü nie und verhalten sich exakt wie bisher.
+/* The presets correspond exactly to the CLI invocations documented in
+ * README.md ("recommended runs") - only more convenient to select instead of
+ * typing them yourself.
+ * Shown ONLY if the program is started without any CLI flags at all
+ * (argc == 1, see main()). Automation/scripts that pass -m/-p/-d/-T never see
+ * this menu and behave exactly as before.
  *
- * Presets [1]-[4] setzen nur die Einstellungen (mehrfach wechselbar, bevor
- * man startet) — [0] startet den Testlauf mit der zuletzt gewählten
- * Konfiguration, [9] beendet das Programm ohne zu testen. */
+ * Presets [1]-[4] only set the configuration (switchable several times before
+ * starting) - [0] starts the test run with the configuration selected last,
+ * [9] exits the program without testing. */
 static int run_interactive_menu(int *mem_pct, int *passes,
                                  int *test_secs, int *test_mask,
                                  int *ram_speed_mts_out, int *ram_trefi_out,
@@ -6727,24 +6768,22 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     size_t freeb  = ram_get_free_bytes();
     char   line[256];
 
-    /* v0.6.2: RAM-Geschwindigkeit fuer RefreshStr's tREFI-Sondierung (siehe
-     * compute_refresh_intervals()). v0.8.5: die frueher hier aufgerufene
-     * SMBIOS/DMI-Autoerkennung ist entfernt -- lieferte auf beiden
-     * Plattformen falsche Werte (Windows teils >1 Mio. MT/s, Linux
-     * durchgehend einen fixen Wert unabhaengig von der echten Einstellung).
-     * ram_speed_mts ist damit ausschliesslich ueber [7] Edit RAM Frequency
-     * gesetzt, 0 = nicht gesetzt -> Aufrufer faellt auf den 3-Speed-Hedge
-     * zurueck (siehe compute_refresh_intervals()). */
+    /* v0.6.2: RAM speed for RefreshStr's tREFI probing (see
+     * compute_refresh_intervals()). v0.8.5: the SMBIOS/DMI auto detection
+     * formerly called here has been removed -- it delivered wrong values on
+     * both platforms (Windows sometimes >1 million MT/s, Linux consistently a
+     * fixed value regardless of the real setting). ram_speed_mts is therefore
+     * set exclusively via [7] Edit RAM Frequency, 0 = not set -> the caller
+     * falls back to the 3-speed hedge (see compute_refresh_intervals()). */
     int ram_speed_mts = 0;
-    /* v0.7.3: echter, im BIOS programmierter tREFI-Wert (nCK), optional
-     * ueber [7] eingebbar. 0 = nicht eingegeben -> compute_refresh_
-     * intervals() faellt auf die bisherige 5-Punkte-Ladder zurueck (siehe
-     * dort). Es gibt bewusst keine Erkennung dafuer -- nur manuelle
-     * Eingabe. */
+    /* v0.7.3: the real tREFI value programmed in the BIOS (nCK), optionally
+     * enterable via [7]. 0 = not entered -> compute_refresh_intervals() falls
+     * back to the previous 5-point ladder (see there). There is deliberately
+     * no detection for it -- manual entry only. */
     int ram_trefi = 0;
 
-    /* Startkonfiguration = "Standard Test"-Preset (Default-Verhalten,
-     * identisch zum bisherigen Programmstart ohne Menü). */
+    /* Start configuration = the "Standard Test" preset (default behavior,
+     * identical to the previous program start without a menu). */
     *mem_pct   = DEFAULT_MEM_PERCENT;
     *passes    = DEFAULT_PASSES;
     *test_secs = DEFAULT_TEST_SECS;
@@ -6819,130 +6858,131 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         if (!fgets(line, sizeof(line), stdin)) return 0;
         int choice;
-        if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = ungueltig */
+        if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = invalid */
 
         switch (choice) {
-        case 1: /* Quick & Dirty: die 15 härtesten Tests, Index 0-14, 120s, 2 Passes.
-                 * 15 x 120 s x 2 Passes = exakt 60 Minuten -- die Grenze steht
-                 * seit v0.8.1 auf 14 und bleibt dort, v0.8.2 hat nur die
-                 * Belegung dieser 15 Plaetze auf Messung umgestellt.
-                 * Enthalten sind damit zwei FCLK-Tests (ShareStorm 12,
-                 * ProdCons 14) und ein tREFI-Test (RefreshStr 13).
-                 * CCDCross (Index 15) bleibt bewusst DRAUSSEN -- auf
-                 * Ein-CCD-CPUs stuende sonst in einem "Quick"-Preset ein Test,
-                 * der sich nur abmeldet.
+        case 1: /* Quick & Dirty: the 15 hardest tests, index 0-14, 120s, 2 passes.
+                 * 15 x 120 s x 2 passes = exactly 60 minutes -- the boundary
+                 * has been at 14 since v0.8.1 and stays there, v0.8.2 only
+                 * changed which tests occupy these 15 places.
+                 * Included are therefore two FCLK tests (ShareStorm 12,
+                 * ProdCons 14) and one tREFI test (RefreshStr 13).
+                 * CCDCross (index 15) deliberately stays OUT -- on single-CCD
+                 * CPUs a "quick" preset would otherwise carry a test that
+                 * only reports itself unavailable.
                  *
-                 * 2 Passes a 120 s und NICHT 1 Pass a 240 s -- beides ergibt
-                 * exakt 60 Minuten, entschieden wird es ueber die Abdeckung.
-                 * Gemessen (9800X3D, Puffer 19,3 und 7,3 GiB, daraus auf
-                 * 55 GiB hochgerechnet, siehe RAMpage_status.md):
-                 * - 13 der 15 Tests sind zwischen beiden Varianten
-                 *   gleichwertig. Voll-Sweep-Tests decken den Chunk je
-                 *   Iteration ohnehin komplett ab, ShareStorm/ProdCons
-                 *   arbeiten in einer festen Arena.
-                 * - Die Fenstertests (MaskWr, FAWStorm, RefreshStr) holen
-                 *   sich mit dem zweiten Pass eine zweite Fensterlage. Das
-                 *   wirkt allerdings erst, seit die Lage ueber mix64(seed)
-                 *   statt ueber seed % span bestimmt wird (siehe mix64()).
-                 * - Ein Test, der in Pass 1 kippt, bricht seine Restzeit ab
-                 *   und bekommt nur mit einem zweiten Pass einen weiteren,
-                 *   anders geseedeten Versuch. Fuer ein Screening-Preset der
-                 *   wichtigste Punkt.
-                 * - Nach 30 Minuten liegt ein Urteil ueber ALLE 15 Tests vor,
-                 *   bei 1 x 240 s nur ueber die ersten sieben. Q&D ist das
-                 *   Preset, das abgebrochen wird.
-                 * Dagegen steht nur, dass jeder Pass eine angebrochene,
-                 * unverifizierte Schlussiteration kostet. Das trifft bei
-                 * 2x32 GiB messbar nur BitReversal und WrWrStr und aendert
-                 * ueber den ganzen Lauf genau eine abgeschlossene Iteration. */
+                 * 2 passes of 120 s and NOT 1 pass of 240 s -- both give
+                 * exactly 60 minutes, so it is decided by coverage.
+                 * Measured (9800X3D, buffers of 19.3 and 7.3 GiB, extrapolated
+                 * from those to 55 GiB, see RAMpage_status.md):
+                 * - 13 of the 15 tests are equivalent between the two
+                 *   variants. Full sweep tests cover the chunk completely per
+                 *   iteration anyway, ShareStorm/ProdCons work in a fixed
+                 *   arena.
+                 * - The window tests (MaskWr, FAWStorm, RefreshStr) gain a
+                 *   second window placement with the second pass. That only
+                 *   takes effect, however, since the placement is determined
+                 *   via mix64(seed) instead of seed % span (see mix64()).
+                 * - A test that fails in pass 1 aborts its remaining time and
+                 *   only gets another, differently seeded attempt with a
+                 *   second pass. For a screening preset the most important
+                 *   point.
+                 * - After 30 minutes there is a verdict on ALL 15 tests, with
+                 *   1 x 240 s only on the first seven. Q&D is the preset that
+                 *   gets aborted.
+                 * The only thing against it is that every pass costs one
+                 * started, unverified final iteration. At 2x32 GiB that
+                 * measurably affects only BitReversal and WrWrStr and changes
+                 * exactly one completed iteration over the whole run. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 14);
             active_preset = "Quick & Dirty";
             continue;
-        case 2: /* Standard Test: alle 30 Tests, 3 Passes a 150 s = 3,75 h.
-                 * Vorher 2 x 300 s (4,8 h). Gleiche Testmenge, nur anders
-                 * verteilt: die Abdeckung der Fenstertests haengt an der
-                 * PASSZAHL (jeder Pass eine neue Fensterlage), die Dauer je
-                 * Aufruf nur an der Wiederholrate - und die ist mit
-                 * Tausenden Iterationen je Aufruf laengst gesaettigt.
-                 * Gemessen bei 2x32 GiB: Abdeckung 20,1 % -> 28,1 % bei
-                 * gleichzeitig 1,2 h kuerzerer Laufzeit. Untergrenze fuer
-                 * test_secs sind rund 122 s (dann faellt BitReversal mit
-                 * 24 s je Iteration unter ein Fuenftel des Fensters);
-                 * moeglich wurde das erst, seit WrWrStr gefenstert ist,
-                 * davor lag die Grenze bei 283 s.
-                 * DEFAULT_PASSES/DEFAULT_TEST_SECS tragen diese Werte, weil
-                 * die Startkonfiguration des Menues genau dieses Preset ist
-                 * (siehe dort). Die FCLK-/Non-FCLK-Presets (case 4/5) haben
-                 * ihre 2 x 300 s deshalb seit v0.8.4 hart stehen. */
+        case 2: /* Standard Test: all 30 tests, 3 passes of 150 s = 3.75 h.
+                 * Previously 2 x 300 s (4.8 h). The same set of tests, only
+                 * distributed differently: the coverage of the window tests
+                 * depends on the PASS COUNT (every pass a new window
+                 * placement), the duration per invocation only on the
+                 * repetition rate - and that is long since saturated at
+                 * thousands of iterations per invocation.
+                 * Measured at 2x32 GiB: coverage 20.1 % -> 28.1 % with a
+                 * runtime 1.2 h shorter at the same time. The lower bound for
+                 * test_secs is around 122 s (below that BitReversal, with 24 s
+                 * per iteration, falls under a fifth of the window); this
+                 * only became possible once WrWrStr was windowed, before that
+                 * the bound was 283 s.
+                 * DEFAULT_PASSES/DEFAULT_TEST_SECS carry these values because
+                 * the start configuration of the menu is exactly this preset
+                 * (see there). The FCLK/non-FCLK presets (case 4/5) therefore
+                 * carry their 2 x 300 s hard coded since v0.8.4. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = DEFAULT_PASSES;
             *test_secs = DEFAULT_TEST_SECS;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Standard Test";
             continue;
-        case 3: /* Overnight Burn-In: alle 30 Tests, 6 Passes a 180 s = 9,0 h.
-                 * Vorher 3 x 600 s (14,5 h) - dieselbe Ueberlegung wie bei
-                 * case 2, hier noch deutlicher: Abdeckung 28,1 % -> 47,7 %
-                 * bei 5,5 h weniger Laufzeit. */
+        case 3: /* Overnight Burn-In: all 30 tests, 6 passes of 180 s = 9.0 h.
+                 * Previously 3 x 600 s (14.5 h) - the same consideration as
+                 * in case 2, even more pronounced here: coverage 28.1 % ->
+                 * 47.7 % with 5.5 h less runtime. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 6;
             *test_secs = 180;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Overnight Burn-In";
             continue;
-        case 4: /* Die 6 FCLK-Tests (Index 12,14,15,21,25,28, siehe
-                 * is_fclk_test() -- seit der v0.8.2-Umsortierung nicht mehr
-                 * zusammenhaengend), 2 Passes.
-                 * v0.8.1: CCDCross ist als sechster dazugekommen und meldet
-                 * sich auf Ein-CCD-CPUs als SKIP ab. */
+        case 4: /* The 6 FCLK tests (index 12,14,15,21,25,28, see
+                 * is_fclk_test() -- no longer contiguous since the v0.8.2
+                 * resort), 2 passes.
+                 * v0.8.1: CCDCross was added as the sixth and reports SKIP on
+                 * single-CCD CPUs. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
-            /* v0.8.4 fix statt DEFAULT_TEST_SECS: das folgt jetzt dem
-             * Standard-Preset (150 s), dieses Preset bleibt bei 300 s. */
+            /* v0.8.4 fixed instead of DEFAULT_TEST_SECS: that now follows the
+             * Standard preset (150 s), this preset stays at 300 s. */
             *test_secs = 300;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = is_fclk_test(i);
             active_preset = "FCLK Tests";
             continue;
-        case 5: /* Alle Tests AUSSER den FCLK-Tests, seit v0.8.5 3 Passes a
-                 * 150 s statt 2 x 300 s -- dieselbe Ueberlegung wie bei
-                 * Standard/Overnight in v0.8.4: die Abdeckung der
-                 * Fenstertests haengt an der Passzahl, nicht an test_secs.
-                 * 24 x 150 x 3 = 10800 s (3,0 h) statt vorher 23 x 300 x 2
-                 * = 13800 s (3,8 h) -- kuerzer und mit einer dritten
-                 * Fensterlage zusaetzlich. [4] FCLK Tests bleibt bewusst
-                 * bei 2 x 300 s. */
+        case 5: /* All tests EXCEPT the FCLK tests, since v0.8.5 3 passes of
+                 * 150 s instead of 2 x 300 s -- the same consideration as
+                 * with Standard/Overnight in v0.8.4: the coverage of the
+                 * window tests depends on the pass count, not on test_secs.
+                 * 24 x 150 x 3 = 10800 s (3.0 h) instead of the previous
+                 * 23 x 300 x 2 = 13800 s (3.8 h) -- shorter and with a third
+                 * window placement on top. [4] FCLK Tests deliberately stays
+                 * at 2 x 300 s. */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 3;
             *test_secs = 150;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = !is_fclk_test(i);
             active_preset = "Non-FCLK Tests";
             continue;
-        case 42: /* nicht im Menue gelistet, persoenliches Preset */
+        case 42: /* not listed in the menu, personal preset */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 1;
             *test_secs = 180;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
             active_preset = "Preset 42 Setup";
             continue;
-        case 69: /* nicht im Menue gelistet, persoenliches Preset */
+        case 69: /* not listed in the menu, personal preset */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
             active_preset = "Preset69 Cfg";
             continue;
-        case 17: /* nicht im Menue gelistet, persoenliches Preset */
+        case 17: /* not listed in the menu, personal preset */
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 1;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
             active_preset = "Preset 17 Setup";
             continue;
-        case 1337: /* nicht im Menue gelistet: Expert Mode ein/aus, zeigt
-                    * Offset/Expected/Got wieder an (siehe log_error()) */
+        case 1337: /* not listed in the menu: expert mode on/off, shows
+                    * offset/expected/got again (see log_error()) */
             g_expert_mode = !g_expert_mode;
             printf(COL_BOLD "\nExpert Mode: %s\n\n" COL_RESET,
                    g_expert_mode ? "ON" : "OFF");
@@ -6955,16 +6995,15 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
             continue;
-        case 7: { /* v0.6.2: manuelle RAM-Frequenz-Eingabe/-Korrektur.
-                   * v0.8.5: einzige Quelle fuer ram_speed_mts (Autoerkennung
-                   * entfernt, siehe Kommentar bei der Deklaration oben).
-                   * Siehe compute_refresh_intervals() fuer die Verwendung.
-                   * v0.7.3: zusaetzlich der tatsaechliche, im BIOS
-                   * programmierte tREFI-Wert (nCK) -- optional, keine
-                   * Erkennung dafuer moeglich. Ist er zusammen mit der
-                   * Frequenz bekannt, sondiert RefreshStr nur noch diesen
-                   * einen tatsaechlich zutreffenden Punkt statt der
-                   * 5-Punkte-Ladder -- siehe ausfuehrliche Begruendung bei
+        case 7: { /* v0.6.2: manual RAM frequency entry/correction.
+                   * v0.8.5: the only source for ram_speed_mts (auto detection
+                   * removed, see the comment at the declaration above).
+                   * See compute_refresh_intervals() for its use.
+                   * v0.7.3: additionally the actual tREFI value programmed in
+                   * the BIOS (nCK) -- optional, no detection possible for it.
+                   * If it is known together with the frequency, RefreshStr
+                   * probes only this one actually applicable point instead of
+                   * the 5-point ladder -- see the detailed rationale at
                    * compute_refresh_intervals(). */
             printf("\n" COL_BOLD "Edit RAM Frequency + tREFI" COL_RESET
                    " (Enter = keep current value)\n\n");
@@ -6996,12 +7035,12 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             if (!fgets(line, sizeof(line), stdin)) return 0;
             continue;
         }
-        case 8: { /* Edit Settings: RAM%, Time/Test, Iterations, Tests --
-                   * Enter behaelt jeweils den aktuellen Wert. Ersetzt die
-                   * vorherige reine "Custom test selection", da bisher nur
-                   * die Testauswahl anpassbar war, RAM%/Time/Test/
-                   * Iterationen aber nur ueber die Presets fix vorgegeben
-                   * waren -- Luecke auf User-Wunsch geschlossen. */
+        case 8: { /* Edit Settings: RAM%, time/test, iterations, tests -- Enter
+                   * keeps the current value in each case. Replaces the
+                   * previous pure "custom test selection", since until then
+                   * only the test selection was adjustable while
+                   * RAM%/time/test/iterations were fixed by the presets --
+                   * a gap closed by user request. */
             char cur_tests[256];
             format_test_mask(test_mask, cur_tests, sizeof(cur_tests));
 
@@ -7039,7 +7078,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                     p[--len] = '\0';
 
                 if (len == 0) {
-                    /* nichts eingegeben -> Testauswahl bleibt unveraendert */
+                    /* nothing entered -> the test selection stays unchanged */
                 } else if (strcmp(p, "all") == 0) {
                     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
                 } else {
@@ -7096,31 +7135,31 @@ int main(int argc, char **argv)
     int nthreads      = DEFAULT_THREADS;
     int passes        = DEFAULT_PASSES;
     int test_secs     = DEFAULT_TEST_SECS;
-    int ram_speed_mts = 0; /* 0 = unbekannt, sonst manuell in
-                               run_interactive_menu() ([7]) editiert */
-    int ram_trefi     = 0; /* 0 = nicht eingegeben, sonst echter tREFI-Wert
-                               (nCK) aus run_interactive_menu() ([7]) */
+    int ram_speed_mts = 0; /* 0 = unknown, otherwise edited manually in
+                               run_interactive_menu() ([7]) */
+    int ram_trefi     = 0; /* 0 = not entered, otherwise the real tREFI value
+                               (nCK) from run_interactive_menu() ([7]) */
     int test_mask[NUM_TESTS];
-    const char *active_preset = "Standard Test"; /* v0.7.5: fuer den Log-Header,
-                                                      siehe Zuweisung unten */
+    const char *active_preset = "Standard Test"; /* v0.7.5: for the log header,
+                                                      see the assignment below */
 
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
 
-    /* CLI-Flags sind mit 4.5 entfallen -- die Konfiguration laeuft jetzt
-     * ausschliesslich ueber das interaktive Menue, auch bei Aufruf ohne
-     * Terminal-Interaktion (z.B. aus einer Verknuepfung/einem Doppelklick
-     * gestartet) landet man hier. */
+    /* The CLI flags were dropped in 4.5 -- the configuration now runs
+     * exclusively through the interactive menu, and even an invocation
+     * without terminal interaction (e.g. started from a shortcut/a double
+     * click) ends up here. */
     if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
                                &ram_speed_mts, &ram_trefi, &active_preset)) {
         return 0;
     }
 
-    /* v0.6.2: RefreshStr's tREFI-Sondierungspunkte einmalig berechnen, bevor
-     * die Testthreads starten -- ram_speed_mts kann 0 sein (weder erkannt
-     * noch editiert), compute_refresh_intervals() faellt dann auf den
-     * 3-Speed-Hedge zurueck (siehe dort). v0.7.3: ram_trefi zusaetzlich --
-     * ist zusammen mit ram_speed_mts bekannt, wird nur noch der eine
-     * tatsaechlich zutreffende Punkt sondiert statt der 5-Punkte-Ladder. */
+    /* v0.6.2: compute RefreshStr's tREFI probe points once before the test
+     * threads start -- ram_speed_mts may be 0 (neither detected nor edited),
+     * in which case compute_refresh_intervals() falls back to the 3-speed
+     * hedge (see there). v0.7.3: ram_trefi in addition -- if it is known
+     * together with ram_speed_mts, only the one actually applicable point is
+     * probed instead of the 5-point ladder. */
     compute_refresh_intervals(ram_speed_mts, ram_trefi);
 
     g_passes    = passes;
@@ -7129,18 +7168,19 @@ int main(int argc, char **argv)
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
 
-    /* v5.6: Dateiname mit Zeitstempel statt fixem "rampage_errors.log" -
-     * Format "errorlog_DDMMYY_HHMM.log" (Tag/Monat/Jahr, dann Stunde/Minute,
-     * jeweils 2-stellig). Faellt auf den in g_logpath vorbelegten Default
-     * zurueck, falls strftime() aus irgendeinem Grund 0 liefert (z.B. ein
-     * kaputtes Locale-Setup).
-     * v5.8: Datei liegt jetzt im ERRORLOG_DIR-Unterordner statt lose im
-     * Arbeitsverzeichnis (User-Wunsch). ram_ensure_dir() legt den Ordner
-     * an, falls er noch nicht existiert (EEXIST/ERROR_ALREADY_EXISTS ist
-     * dabei kein Fehler, siehe Kommentar dort). Schlaegt das Anlegen aus
-     * einem anderen Grund fehl (z.B. fehlende Schreibrechte), faellt das
-     * Programm bewusst auf das Arbeitsverzeichnis zurueck statt komplett
-     * ohne Log dazustehen - eine Warnung informiert in dem Fall darueber. */
+    /* v5.6: a file name with a timestamp instead of a fixed
+     * "rampage_errors.log" - format "errorlog_DDMMYY_HHMM.log" (day/month/
+     * year, then hour/minute, each 2 digits). Falls back to the default
+     * preset in g_logpath if strftime() returns 0 for any reason (e.g. a
+     * broken locale setup).
+     * v5.8: the file now lives in the ERRORLOG_DIR subfolder instead of
+     * loose in the working directory (user request). ram_ensure_dir()
+     * creates the folder if it does not exist yet (EEXIST/
+     * ERROR_ALREADY_EXISTS is not an error there, see the comment). If the
+     * creation fails for another reason (e.g. missing write permissions),
+     * the program deliberately falls back to the working directory instead
+     * of ending up with no log at all - a warning informs about it in that
+     * case. */
     int errorlog_dir_ok = ram_ensure_dir(ERRORLOG_DIR);
     if (!errorlog_dir_ok) {
         fprintf(stderr, COL_YELLOW
@@ -7164,72 +7204,12 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Ergebnis-CSV: eigene Datei neben dem .log (gleicher Zeitstempel/Ordner,
-     * siehe g_csvpath oben). CRLF-Zeilenenden, da Excel das auf allen
-     * Plattformen zuverlaessig erkennt (reines '\n' fuehrt unter Windows-
-     * Excel gelegentlich zu einer einzigen Zeile ohne Umbrueche). "wb" statt
-     * "w": im Text-Modus uebersetzt die Windows-CRT zusaetzlich jedes '\n'
-     * in der Ausgabe zu '\r\n' - aus dem hier explizit geschriebenen "\r\n"
-     * wuerde dadurch "\r\r\n" (doppeltes CR, verifiziert unter Wine). Im
-     * Binaermodus bleibt die Ausgabe auf beiden Plattformen identisch. */
-    g_csvfile = fopen(g_csvpath, "wb");
-    if (!g_csvfile) {
-        fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
-                g_csvpath, strerror(errno));
-    } else {
-        fprintf(g_csvfile, "Test;Errors;Speed (GB/s)\r\n");
-        fflush(g_csvfile);
-    }
-
-    g_logfile = fopen(g_logpath, "w");
-    if (!g_logfile) {
-        fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
-                g_logpath, strerror(errno));
-    } else {
-        time_t now = time(NULL);
-        /* v0.7.5: Preset/Modus (z.B. "Quick & Dirty") als erste Zeile -- ein
-         * spaeter betrachtetes Log ist sonst nicht ohne Zusatzwissen einem
-         * Testlauf zuzuordnen, wenn mehrere Logs mit unterschiedlichen
-         * Presets vorliegen. */
-        fprintf(g_logfile, "Mode: %s\n", active_preset);
-        fprintf(g_logfile, "RAMpage started: %s", ctime(&now));
-
-        /* v5.6: Systeminfo (CPU/RAM/Cache) an den Log-Anfang - dieselben
-         * Werte, die auch im interaktiven Menue unter "System" stehen,
-         * damit ein spaeter betrachtetes Log-File auch ohne Screenshot des
-         * Menues nachvollziehbar ist, auf welcher Hardware ein Fehler
-         * auftrat. Fehlende Werte (z.B. Cache auf exotischen Systemen ohne
-         * lesbare sysfs-Cache-Topologie) werden als "unknown" statt eines
-         * falschen/erratenen Werts ausgegeben. */
-        char log_cpu[256];
-        ram_get_cpu_model(log_cpu, sizeof(log_cpu));
-        size_t log_ram_bytes   = ram_get_total_bytes();
-        size_t log_l3_bytes    = ram_get_l3_cache_bytes();
-
-        fprintf(g_logfile, "CPU : %s\n", log_cpu);
-        if (log_ram_bytes > 0)
-            fprintf(g_logfile, "RAM : %.1f GiB\n",
-                    (double)log_ram_bytes / (1024.0 * 1024 * 1024));
-        else
-            fprintf(g_logfile, "RAM : unknown\n");
-        if (log_l3_bytes > 0)
-            fprintf(g_logfile, "Cache: %.1f MB L3\n",
-                    (double)log_l3_bytes / (1024.0 * 1024));
-        else
-            fprintf(g_logfile, "Cache: unknown\n");
-        fprintf(g_logfile, "\n");
-
-        fprintf(g_logfile, "%-6s  %-4s  %-12s  %-18s  %-18s  %-18s\n",
-                "STATUS", "T#", "Test", "Offset", "Expected", "Got");
-        fflush(g_logfile);
-    }
-
     if (nthreads <= 0) {
         nthreads = ram_get_ncpus();
         if (nthreads <= 0) nthreads = 1;
     }
-    g_nthreads = nthreads; /* v0.7.3: erst hier, nach der Aufloesung von
-                             * DEFAULT_THREADS -- siehe g_nthreads oben. */
+    g_nthreads = nthreads; /* v0.7.3: only here, after DEFAULT_THREADS has been
+                             * resolved -- see g_nthreads above. */
 
     size_t avail   = ram_get_free_bytes();
     if (avail == 0) {
@@ -7246,10 +7226,136 @@ int main(int argc, char **argv)
     int ntests = 0;
     for (int i = 0; i < NUM_TESTS; i++) ntests += test_mask[i];
     int total_mins = (test_secs * ntests * passes) / 60;
-    /* v0.8.5: Planzeit in Sekunden fuer die Run-ETA (Est. finish unten,
-     * Run remaining nach jedem Test) -- gleiche Formel wie total_mins,
-     * nur ohne die Rundung auf ganze Minuten. */
+    /* v0.8.5: planned time in seconds for the run ETA (Est. finish below,
+     * Run remaining after every test) -- the same formula as total_mins, only
+     * without the rounding to whole minutes. */
     double planned_total_secs = (double)test_secs * ntests * passes;
+
+    /* v0.8.14: log and CSV are only opened HERE, after the run configuration
+     * is fully resolved -- nthreads and bufsize do not exist earlier, and the
+     * header carries them now. Side effect, and a welcome one: a run that
+     * aborts above on missing RAM no longer leaves an empty log behind.
+     *
+     * Why the header grew: error logs from several machines and versions get
+     * pooled for the detection statistics, and without these lines a log
+     * cannot be attributed. The test order changed with v0.8.2, RowCross and
+     * BankConfl changed their verification with v0.8.8, and a detection rate
+     * per test only means something together with passes, seconds per test
+     * and buffer size -- the exposure is the denominator of every rate. */
+    {
+        time_t    now = time(NULL);
+        struct tm tm_started;
+        char      started_iso[32] = "unknown";
+        char      log_cpu[256], log_ram[32], log_l3[32];
+        char      log_tests[256], log_dram[64];
+        size_t    log_ram_bytes = ram_get_total_bytes();
+        size_t    log_l3_bytes  = ram_get_l3_cache_bytes();
+        double    buf_gib       = (double)bufsize / (1024.0 * 1024 * 1024);
+
+        ram_localtime(&now, &tm_started);
+        strftime(started_iso, sizeof(started_iso), "%Y-%m-%d %H:%M:%S",
+                 &tm_started);
+
+        /* v5.6: system info (CPU/RAM/cache) at the start of the log - the
+         * same values that are shown in the interactive menu under "System",
+         * so that a log file looked at later shows on which hardware an
+         * error occurred, even without a screenshot of the menu. Missing
+         * values (e.g. the cache on exotic systems without a readable sysfs
+         * cache topology) are printed as "unknown" instead of a
+         * wrong/guessed value. */
+        ram_get_cpu_model(log_cpu, sizeof(log_cpu));
+        if (log_ram_bytes > 0)
+            snprintf(log_ram, sizeof(log_ram), "%.1f GiB",
+                     (double)log_ram_bytes / (1024.0 * 1024 * 1024));
+        else
+            snprintf(log_ram, sizeof(log_ram), "unknown");
+        if (log_l3_bytes > 0)
+            snprintf(log_l3, sizeof(log_l3), "%.1f MB L3",
+                     (double)log_l3_bytes / (1024.0 * 1024));
+        else
+            snprintf(log_l3, sizeof(log_l3), "unknown");
+
+        format_test_mask(test_mask, log_tests, sizeof(log_tests));
+
+        /* The two values from menu [7]. They are user input, not measured -
+         * "not specified" therefore stays visible instead of a guessed
+         * default, so that a later evaluation does not read an assumption as
+         * a fact. */
+        if (ram_speed_mts > 0 && ram_trefi > 0)
+            snprintf(log_dram, sizeof(log_dram), "%d MT/s, tREFI %d",
+                     ram_speed_mts, ram_trefi);
+        else if (ram_speed_mts > 0)
+            snprintf(log_dram, sizeof(log_dram), "%d MT/s, tREFI not specified",
+                     ram_speed_mts);
+        else
+            snprintf(log_dram, sizeof(log_dram), "not specified");
+
+        /* Result CSV: its own file next to the .log (same timestamp/folder, see
+         * g_csvpath above). CRLF line endings, since Excel recognizes those
+         * reliably on all platforms (plain '\n' occasionally leads to a single
+         * line without breaks in Windows Excel). "wb" instead of "w": in text
+         * mode the Windows CRT additionally translates every '\n' in the output
+         * into '\r\n' - the "\r\n" written explicitly here would thereby become
+         * "\r\r\n" (a double CR, verified under Wine). In binary mode the output
+         * stays identical on both platforms.
+         *
+         * The metadata goes in as '#' comment rows ABOVE the actual header
+         * row, so that "Test;Errors;Speed (GB/s)" stays where every existing
+         * import expects it and a parser can drop the block by its prefix. */
+        g_csvfile = fopen(g_csvpath, "wb");
+        if (!g_csvfile) {
+            fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
+                    g_csvpath, strerror(errno));
+        } else {
+            fprintf(g_csvfile, "# RAMpage;v%s;%s\r\n",
+                    RAMPAGE_VERSION, RAMPAGE_PLATFORM);
+            fprintf(g_csvfile, "# Mode;%s\r\n", active_preset);
+            fprintf(g_csvfile, "# Started;%s\r\n", started_iso);
+            fprintf(g_csvfile, "# CPU;%s\r\n", log_cpu);
+            fprintf(g_csvfile, "# RAM;%s;%s\r\n", log_ram, log_l3);
+            fprintf(g_csvfile, "# DRAM;%s\r\n", log_dram);
+            fprintf(g_csvfile, "# Buffer;%.1f GiB;%d%% of free RAM\r\n",
+                    buf_gib, mem_pct);
+            fprintf(g_csvfile, "# Threads;%d\r\n", nthreads);
+            fprintf(g_csvfile, "# Passes;%d\r\n", passes);
+            fprintf(g_csvfile, "# Seconds per test;%d\r\n", test_secs);
+            fprintf(g_csvfile, "# Tests;%s;%d of %d\r\n",
+                    log_tests, ntests, NUM_TESTS);
+            fprintf(g_csvfile, "Test;Errors;Speed (GB/s)\r\n");
+            fflush(g_csvfile);
+        }
+
+        g_logfile = fopen(g_logpath, "w");
+        if (!g_logfile) {
+            fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
+                    g_logpath, strerror(errno));
+        } else {
+            fprintf(g_logfile, "RAMpage: v%s (%s)\n",
+                    RAMPAGE_VERSION, RAMPAGE_PLATFORM);
+            /* v0.7.5: the preset/mode (e.g. "Quick & Dirty") -- a log looked
+             * at later cannot otherwise be attributed to a test run without
+             * extra knowledge if several logs with different presets are
+             * present. */
+            fprintf(g_logfile, "Mode: %s\n", active_preset);
+            fprintf(g_logfile, "RAMpage started: %s", ctime(&now));
+            fprintf(g_logfile, "CPU : %s\n", log_cpu);
+            fprintf(g_logfile, "RAM : %s\n", log_ram);
+            fprintf(g_logfile, "Cache: %s\n", log_l3);
+            fprintf(g_logfile, "DRAM : %s\n", log_dram);
+            fprintf(g_logfile,
+                    "Config: %d threads, %.1f GiB buffer (%d%% of free RAM), "
+                    "%d pass%s, %d s/test\n",
+                    nthreads, buf_gib, mem_pct, passes,
+                    passes == 1 ? "" : "es", test_secs);
+            fprintf(g_logfile, "Tests : %s  (%d of %d)\n",
+                    log_tests, ntests, NUM_TESTS);
+            fprintf(g_logfile, "\n");
+
+            fprintf(g_logfile, "%-6s  %-4s  %-12s  %-18s  %-18s  %-18s\n",
+                    "STATUS", "T#", "Test", "Offset", "Expected", "Got");
+            fflush(g_logfile);
+        }
+    }
 
     char banner_title[64];
     snprintf(banner_title, sizeof(banner_title),
@@ -7277,7 +7383,7 @@ int main(int argc, char **argv)
 
     uint8_t *buf = ram_alloc_buffer(bufsize);
     if (!buf) { perror("alloc"); return 1; }
-    g_buf     = buf;   /* v0.7.3, siehe Kommentar bei g_buf */
+    g_buf     = buf;   /* v0.7.3, see the comment at g_buf */
     g_bufsize = bufsize;
 
     size_t    chunk  = bufsize / nthreads;
@@ -7299,15 +7405,15 @@ int main(int argc, char **argv)
     for (int pass = 1; pass <= passes && !g_interrupted; pass++) {
         printf(COL_BOLD "  Pass %d / %d\n" COL_RESET, pass, passes);
 
-        /* v0.8.6: Restzeit/ETA fuer den GESAMTEN Lauf, einmal je Pass statt
-         * (wie in v0.8.5) einmal je Test -- bei vielen Tests/Pass stand
-         * darunter eine Restzeit-Zeile pro Test, laut User-Feedback zu viel
-         * Output fuer wenig neue Information zwischen zwei Tests. Auf Basis
-         * der Wanduhr bei Pass-Start, daher fuer alle Tests dieses Passes
-         * identisch. Bekannte Naeherung: planned_total_secs geht von ALLEN
-         * ausgewaehlten Tests aus, auch wenn z.B. CCDCross auf
-         * Single-CCD-CPUs jede Pass als SKIP ueberspringt -- der Lauf wird
-         * dadurch etwas frueher fertig als hier angezeigt. */
+        /* v0.8.6: remaining time/ETA for the ENTIRE run, once per pass
+         * instead of (as in v0.8.5) once per test -- with many tests per pass
+         * there was a remaining-time line below every test, which was too
+         * much output for little new information between two tests per user
+         * feedback. Based on the wall clock at pass start, hence identical
+         * for all tests of this pass. A known approximation:
+         * planned_total_secs assumes ALL selected tests, even when e.g.
+         * CCDCross skips every pass on single-CCD CPUs -- the run therefore
+         * finishes somewhat earlier than displayed here. */
         {
             double planned_remaining =
                 planned_total_secs - (now_secs() - ts_start);
@@ -7321,21 +7427,21 @@ int main(int argc, char **argv)
         for (int ti = 0; ti < NUM_TESTS && !g_interrupted; ti++) {
             if (!test_mask[ti]) continue;
 
-            /* v5.4: g_stop vor JEDEM Test zuruecksetzen -- ein Fehler im
-             * vorherigen Test darf den naechsten nicht sofort wieder
-             * abbrechen (die Testfunktionen wuerden mit g_stop==1 gar
-             * nicht erst in ihre Schleife eintreten). Bei einem echten
-             * Nutzerabbruch (g_interrupted) wird diese Zeile ohnehin nicht
-             * mehr erreicht, da die Schleifenbedingung oben bereits greift. */
+            /* v5.4: reset g_stop before EVERY test -- an error in the previous
+             * test must not abort the next one immediately (the test
+             * functions would not even enter their loop with g_stop==1). On a
+             * genuine user abort (g_interrupted) this line is no longer
+             * reached anyway, since the loop condition above already takes
+             * effect. */
             g_stop = 0;
 
-            /* v0.8.1: Verfuegbarkeitspruefung VOR dem Thread-Start. Die
-             * Fortschrittsschleife weiter unten laeuft auf der Wanduhr bis
-             * test_secs ab, unabhaengig davon ob die Testthreads schon
-             * zurueck sind -- ein Test, der sich erst in seiner eigenen
-             * Funktion abmeldet, wuerde die volle Testdauer als Leerlauf
-             * verbrennen (auf einer 1-CCD-CPU also bei jedem einzelnen Lauf
-             * mehrere Minuten fuer CCDCross). Siehe TestAvailFn. */
+            /* v0.8.1: availability check BEFORE the thread start. The progress
+             * loop further below runs on the wall clock until test_secs has
+             * elapsed, regardless of whether the test threads have already
+             * returned -- a test that only reports itself unavailable inside
+             * its own function would burn the full test duration idling (so
+             * several minutes for CCDCross on a 1-CCD CPU on every single
+             * run). See TestAvailFn. */
             if (TESTS[ti].avail) {
                 const char *why = TESTS[ti].avail();
                 if (why) {
@@ -7361,7 +7467,7 @@ int main(int argc, char **argv)
                 ctxs[t].size         = (t == nthreads-1)
                                        ? (bufsize - t * chunk) : chunk;
                 ctxs[t].thread_id    = t;
-                ctxs[t].cpu_id       = t % ram_get_ncpus();
+                ctxs[t].cpu_id       = ram_cpu_id_at(t);
                 ctxs[t].seed         = 0x123456789ABCDEFULL
                                        ^ ((uint64_t)t  << 32)
                                        ^ ((uint64_t)pass << 16)
@@ -7381,9 +7487,9 @@ int main(int argc, char **argv)
             double   last_sample_t = t0;
             uint64_t last_bytes    = 0;
 
-            /* Gleitender Mittelwert der letzten GBPS_WINDOW Samples (alle
-             * ~500ms eins) — glättet die stark schwankende Momentanmessung
-             * fuer die Live-Anzeige. */
+            /* Moving average of the last GBPS_WINDOW samples (one every
+             * ~500ms) - smooths the strongly fluctuating instantaneous
+             * measurement for the live display. */
             #define GBPS_WINDOW 10
             double gbps_hist[GBPS_WINDOW] = {0};
             int    gbps_hist_n   = 0;
@@ -7423,55 +7529,53 @@ int main(int argc, char **argv)
             for (int t = 0; t < nthreads; t++)
                 pthread_join(tids[t], NULL);
 
-            /* Echter Durchschnitt ueber die GESAMTE Testlaufzeit (nicht nur
-             * die letzten 10 Samples) — praezise, da aus Gesamt-Bytes /
-             * Gesamt-Zeit berechnet, kein gleitender Mittelwert. */
+            /* True average over the ENTIRE test runtime (not just the last 10
+             * samples) - precise, since computed from total bytes / total
+             * time, not a moving average. */
             double now_final       = now_secs();
             uint64_t bytes_final   = __atomic_load_n(&g_bytes_done, __ATOMIC_RELAXED);
             double   total_elapsed_test = now_final - t0;
             double   avg_gbps      = (total_elapsed_test > 0)
                 ? (double)bytes_final / total_elapsed_test / 1e9 : 0.0;
 
-            /* v5.4: Ergebnis dieses Testlaufs in die Pro-Test-Summary
-             * aufsummieren (ueber alle Passes hinweg) -- Grundlage fuer die
-             * abschliessende Test/Errors/Speed-Tabelle am Programmende. */
+            /* v5.4: accumulate the result of this test run into the per-test
+             * summary (across all passes) -- the basis for the final
+             * test/errors/speed table at the end of the program. */
             g_summary[ti].total_duration += total_elapsed_test;
             g_summary[ti].total_bytes    += (double)bytes_final;
             g_summary[ti].errors         += (g_errors - errors_before_test);
             g_summary[ti].ran             = 1;
 
-            /* v5.5: g_stop ist an dieser Stelle NUR dann noch gesetzt, wenn
-             * log_error() waehrend dieses Tests tatsaechlich einen Fehler
-             * gemeldet hat (ein normal bis test_secs durchgelaufener Test
-             * setzt g_stop nie - siehe die Testfunktionen, deren
-             * do-while-Schleife bei erreichtem deadline_passed() einfach
-             * sauber endet). Damit laesst sich hier zuverlaessig erkennen,
-             * ob dieser Testlauf vorzeitig abgebrochen wurde. */
+            /* v5.5: at this point g_stop is ONLY still set if log_error()
+             * actually reported an error during this test (a test that ran
+             * normally until test_secs never sets g_stop - see the test
+             * functions, whose do-while loop simply ends cleanly once
+             * deadline_passed() is reached). This makes it reliably
+             * detectable here whether this test run was aborted early. */
             int stopped_early = g_stop;
 
             print_progress(pass, passes, TESTS[ti].name,
                            total_elapsed_test, (double)test_secs, avg_gbps,
                            stopped_early, g_errors - errors_before_test);
-            /* v5.1: die frühere Extra-Zeile "Ø X.X GB/s ueber Ys" wurde auf
-             * User-Wunsch entfernt (zweizeilige Optik pro Test, siehe
-             * Screenshot) - reines \n schliesst die \r-basierte
-             * Progress-Zeile sauber ab, ohne dass der naechste Test sie
-             * ueberschreibt. avg_gbps/total_elapsed_test landen weiterhin
-             * vollstaendig im Pro-Test-Log-Block direkt darunter.
-             * v5.5: im ABORTED-Fall bringt print_progress() das
-             * abschliessende \n bereits selbst mit (siehe dort) - hier
-             * daher nur noch im regulaeren Fall noetig, sonst gaebe es
-             * eine leere Zusatzzeile. */
+            /* v5.1: the former extra line "avg X.X GB/s over Ys" was removed
+             * by user request (a two-line look per test, see the
+             * screenshot) - a plain \n closes the \r-based progress line
+             * cleanly without the next test overwriting it.
+             * avg_gbps/total_elapsed_test still land in full in the per-test
+             * log block directly below.
+             * v5.5: in the ABORTED case print_progress() already brings the
+             * closing \n itself (see there) - hence only needed here in the
+             * regular case, otherwise there would be an extra empty line. */
             if (!stopped_early) printf("\n");
 
-            /* Pro-Test-Block ins Log, auf User-/Kollegen-Wunsch: bisher
-             * stand im Log NUR die STATUS-Tabelle (nur bei Fehlern befuellt)
-             * plus die abschliessende RESULT-Zeile -- die pro Test erreichten
-             * GB/s gingen nirgends in die Datei, weder unter Linux noch unter
-             * Windows (kein Windows-spezifischer Bug, das Logging war schon
-             * immer plattformneutral und kannte keine Bandbreite). Format an
-             * Kollegen-Vorschlag angelehnt, damit sich das Log direkt in
-             * Tabellenkalkulationen weiterverarbeiten laesst.*/
+            /* The per-test block into the log, by user/colleague request:
+             * previously the log held ONLY the STATUS table (filled only on
+             * errors) plus the closing RESULT line -- the GB/s reached per
+             * test went into the file nowhere, neither on Linux nor on
+             * Windows (not a Windows-specific bug, the logging was always
+             * platform-neutral and knew no bandwidth). The format follows a
+             * colleague's suggestion so that the log can be processed
+             * directly in spreadsheets.*/
             if (g_logfile) {
                 fprintf(g_logfile,
                         "==================================================\n"
@@ -7493,12 +7597,11 @@ int main(int argc, char **argv)
 
     double total_elapsed = now_secs() - ts_start;
 
-    /* v5.4: die RESULTS-Kurzuebersicht (Duration/Total errors/PASS-FAIL)
-     * steht jetzt als UEBERSCHRIFT ganz oben, gefolgt von der neuen
-     * Pro-Test-Tabelle (Test/Errors/Speed) und erst danach -- falls
-     * vorhanden -- dem detaillierten Fehlerlog. Vorher stand die
-     * RESULTS-Box am Ende, was bei vielen Tests/Fehlern erst nach viel
-     * Scrollen sichtbar war. */
+    /* v5.4: the RESULTS overview (duration/total errors/PASS-FAIL) now
+     * stands as a HEADING at the very top, followed by the new per-test
+     * table (test/errors/speed) and only after that -- if present -- the
+     * detailed error log. Previously the RESULTS box stood at the end, which
+     * with many tests/errors was only visible after a lot of scrolling. */
     printf("\n");
     printf(COL_BOLD "══════════════════════ RESULTS ════════════════════════\n"
            COL_RESET);
@@ -7512,10 +7615,10 @@ int main(int argc, char **argv)
     printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
            COL_RESET);
 
-    /* v0.8.6: dieselbe RESULTS-Box + Pro-Test-Tabelle zusaetzlich ans Ende
-     * der Log-Datei -- bisher stand dort nur die knappe RESULT: PASS/FAIL-
-     * Zeile, die vollstaendige Uebersicht gab es nur im Terminal. Ohne
-     * ANSI-Farbcodes, sonst textidentisch. */
+    /* v0.8.6: the same RESULTS box + per-test table additionally at the end
+     * of the log file -- previously only the terse RESULT: PASS/FAIL line
+     * stood there, the complete overview existed only in the terminal.
+     * Without ANSI color codes, otherwise textually identical. */
     if (g_logfile) {
         fprintf(g_logfile, "\n══════════════════════ RESULTS ════════════════════════\n");
         fprintf(g_logfile, "  Duration    : %.1f min  (%.0f s)\n",
@@ -7525,20 +7628,20 @@ int main(int argc, char **argv)
         fprintf(g_logfile, "═══════════════════════════════════════════════════════\n");
     }
 
-    /* Pro-Test-Zusammenfassung: nur Tests auflisten, die tatsaechlich
-     * gelaufen sind (test_mask kann einzelne Tests ausgeschlossen haben).
-     * Speed = Gesamt-Bytes / Gesamt-Zeit ueber alle Passes hinweg (echter
-     * Durchschnitt, keine Momentanmessung). */
+    /* Per-test summary: list only tests that actually ran (test_mask may
+     * have excluded individual tests). Speed = total bytes / total time
+     * across all passes (a true average, not an instantaneous
+     * measurement). */
     printf("\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
     if (g_logfile)
         fprintf(g_logfile, "\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
     for (int i = 0; i < NUM_TESTS; i++) {
-        /* v0.8.1: uebersprungene Tests mit ausgewiesenem Grund auflisten
-         * statt sie wegzulassen. Ein fehlender Eintrag waere von "nicht
-         * ausgewaehlt" nicht zu unterscheiden und wuerde vortaeuschen, der
-         * Testumfang sei vollstaendig gelaufen. In die CSV geht die Zeile
-         * bewusst mit -- eine Auswertung soll sehen, dass hier nichts
-         * geprueft wurde, statt eine Luecke interpretieren zu muessen. */
+        /* v0.8.1: list skipped tests with a stated reason instead of
+         * omitting them. A missing entry would be indistinguishable from
+         * "not selected" and would pretend the full test scope had run. The
+         * line deliberately goes into the CSV as well -- an evaluation
+         * should see that nothing was checked here instead of having to
+         * interpret a gap. */
         if (g_summary[i].skipped && !g_summary[i].ran) {
             printf("  %-12s  %s%8s%s  %14s\n",
                    TESTS[i].name, COL_YELLOW, "skip", COL_RESET,
@@ -7580,10 +7683,10 @@ int main(int argc, char **argv)
 
     if (g_errors > 0) {
         printf("\n  Error log (first %u):\n", g_errlog_idx);
-        /* v5.13: Offset/Expected/Got standardmaessig ausgeblendet (fuer
-         * Otto Normalverbraucher unnoetige Rohdaten) - via versteckten
-         * Menue-Code "1337" (Expert Mode, siehe g_expert_mode) wieder
-         * einblendbar. Log-Datei bleibt davon unberuehrt immer vollstaendig. */
+        /* v5.13: offset/expected/got are hidden by default (raw data
+         * unnecessary for the average user) - can be shown again via the
+         * hidden menu code "1337" (expert mode, see g_expert_mode). The log
+         * file always stays complete regardless. */
         if (g_expert_mode) {
             printf("  %-4s  %-12s  %-18s  %-18s  %-18s\n",
                    "T#", "Test", "Offset", "Expected", "Got");
@@ -7619,17 +7722,16 @@ int main(int argc, char **argv)
     free(ctxs); free(tids); free(works);
 
 #ifdef _WIN32
-    /* Bei Start per Doppelklick (kein bereits offenes cmd/PowerShell-
-     * Fenster) schliesst Windows die Konsole sofort beim Prozessende --
-     * die gerade gedruckten RESULTS (insbesondere die FAIL-Fehlertabelle)
-     * waeren dadurch nicht mehr lesbar. Linux-Terminals bleiben nach
-     * Prozessende ohnehin offen (Shell-Prompt kehrt zurueck), daher nur
-     * unter Windows noetig. v0.8.6: der sichtbare "Press Enter to exit..."-
-     * Hinweis ist weg (Enter war die einzige Taste, die tatsaechlich etwas
-     * bewirkte -- jede andere wurde von getchar() bis zum naechsten '\n'
-     * stillschweigend verschluckt, wirkte also wie "reagiert auf nichts").
-     * Das Warten selbst bleibt: ohne das wuerde das Fenster sofort
-     * verschwinden. */
+    /* When started by a double click (no cmd/PowerShell window already
+     * open), Windows closes the console immediately when the process ends --
+     * the RESULTS just printed (in particular the FAIL error table) would
+     * thereby no longer be readable. Linux terminals stay open after the
+     * process ends anyway (the shell prompt returns), so this is only needed
+     * on Windows. v0.8.6: the visible "Press Enter to exit..." hint is gone
+     * (Enter was the only key that actually did anything -- every other one
+     * was silently swallowed by getchar() until the next '\n', so it looked
+     * like "reacts to nothing"). The waiting itself stays: without it the
+     * window would disappear immediately. */
     fflush(stdout);
     int c; while ((c = getchar()) != '\n' && c != EOF) {}
 #endif
