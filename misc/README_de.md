@@ -73,6 +73,13 @@ direkt unter Windows funktionieren genauso über MSYS2/MinGW-w64.
 rampage_<version>_windows.exe   (Windows)
 ```
 
+Ein Binary je Plattform, nichts auszuwählen. Beide sind für **AVX2**
+(`x86-64-v3`) gebaut — jedes AMD Zen (Ryzen 1000 und neuer) und jedes Intel
+ab Haswell (2013). Das ist die einzige CPU-Voraussetzung; auf allem Älteren
+stirbt das Binary beim Start mit einer Illegal-Instruction-Ausnahme. Eine
+AVX-512-Variante gibt es bewusst nicht: über alle 30 Tests gemessen machte
+sie keinen Unterschied (siehe [Build](#build)).
+
 Kein root/Administrator nötig — RAMpage nutzt nur normale
 `mmap`/`VirtualAlloc`-Seiten. `sudo` auf Linux vermeiden: je nach
 Sudoers-Konfiguration hängt der Prozess dann an einem
