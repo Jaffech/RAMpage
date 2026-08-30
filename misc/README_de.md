@@ -12,41 +12,52 @@ und Windows (identische Test-Logik, gleiche Ergebnisse).
 
 ## Build
 
-**Linux (Makefile):**
+**Entwicklungsbuild (Linux):**
 ```bash
 make
 ```
-Baut `rampage` im aktuellen Ordner (`-march=native`). `make clean` räumt auf.
+Baut `rampage` im aktuellen Ordner mit `-march=native` — am schnellsten, aber
+an die Build-Maschine gebunden. `make clean` räumt auf.
+
+**Verteilbare Binaries** — voll statisch, gestrippt, eine einzige Datei ohne
+Laufzeitabhängigkeit. Vier Stück, je Plattform × Instruction-Set-Level:
 
 ```bash
-make static
+make static          # → rampage_<version>_linux_avx2
+make static-avx512   # → rampage_<version>_linux_avx512
+make windows         # → rampage_<version>_windows_avx2.exe + _avx512.exe
+make dist            # alle vier auf einmal
 ```
-Baut `rampage_<version>_linux` — ein voll statisches, gestripptes Einzeldatei-
-Binary ohne Laufzeitabhängigkeit, das Gegenstück zur ausgelieferten `.exe`.
-Gebaut mit `-march=x86-64-v3` (AVX2), läuft damit auf jedem Zen und auf Intel
-ab Haswell; ein `-march=native`-Binary von einem Zen-5-Rechner würde auf CPUs
-ohne AVX-512 mit `SIGILL` abstürzen.
+
+| ISA | `-march` | Läuft auf | 512-bit-Stores |
+|-----|----------|-----------|----------------|
+| **AVX2** | `x86-64-v3` | jedes Zen, Intel ab Haswell (2013) | nein |
+| **AVX-512** | `x86-64-v4` | Zen 4 / Zen 5, Intel mit AVX-512 | ja |
+
+Im Zweifel den **AVX2**-Build nehmen — das AVX-512-Binary stürzt auf allem
+ohne AVX-512 per `SIGILL` ab (Zen 1–3, der 5800X3D, die meisten Notebooks).
+AVX2 ist eine sichere Untergrenze: jede DDR5-Plattform und jedes DDR4-Ryzen
+hat es. Ein `-march=native`-Build von einem Zen-5-Rechner würde selbst
+anderswo per `SIGILL` sterben — deshalb nutzen die Distributionen es nie.
 
 ```bash
 make install      # → ~/.local  (kein root)
 make uninstall
 ```
-Installiert das statische Binary nach `~/.local/bin/rampage`, das Logo als
-Themen-Icon und einen `.desktop`-Starter (absoluter `Exec`-Pfad,
+Installiert das statische AVX2-Binary nach `~/.local/bin/rampage`, das Logo
+als Themen-Icon und einen `.desktop`-Starter (absoluter `Exec`-Pfad,
 `Terminal=true`) — danach taucht RAMpage im Anwendungsmenü auf und startet
 beim Doppelklick in einem Terminal. Rein user-lokal, kein root. Zielpfad über
 `PREFIX=…` überschreibbar. `make uninstall` entfernt exakt diese drei Dateien.
 
-**Windows (Cross-Compile unter Linux mit MinGW-w64):**
-```bash
-sudo apt install gcc-mingw-w64-x86-64
-make windows
-```
-Baut `rampage.exe` inklusive Icon-Ressource (`rampage.rc`/`rampage.ico`).
-Entspricht diesen manuellen Schritten, falls kein `make` zur Hand ist:
+**Windows-Cross-Compile** braucht MinGW-w64 (`sudo apt install
+gcc-mingw-w64-x86-64`); `make windows` baut zusätzlich die Icon-Ressource
+(`rampage.rc`/`rampage.ico`). Entspricht diesen manuellen Schritten, falls
+kein `make` zur Hand ist:
 ```bash
 x86_64-w64-mingw32-windres rampage.rc -O coff -o rampage_res.o
-x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -o rampage.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -s -march=x86-64-v3 -o rampage_windows_avx2.exe   rampage.c rampage_res.o -lpthread -lm -ladvapi32
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -s -march=x86-64-v4 -o rampage_windows_avx512.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
 ```
 `-ladvapi32` wird für das interaktive Startmenü benötigt (liest den
 CPU-Modellnamen aus der Registry). `-static` bindet `libwinpthread` fest
@@ -56,8 +67,8 @@ direkt unter Windows funktionieren genauso über MSYS2/MinGW-w64.
 ## Verwendung
 
 ```bash
-./rampage                (Linux)
-rampage.exe               (Windows)
+./rampage_<version>_linux_avx2       (Linux)
+rampage_<version>_windows_avx2.exe   (Windows)
 ```
 
 Kein root/Administrator nötig — RAMpage nutzt nur normale

@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.12  -  AVX2- und AVX-512-Builds fuer Linux und Windows
+--------------------------------------------------------------------------------
+  - Vier verteilbare Binaries statt bisher zwei, einheitlich benannt
+    rampage_<version>_<plattform>_<isa>: linux_avx2, linux_avx512,
+    windows_avx2.exe, windows_avx512.exe. "make dist" baut alle vier.
+  - AVX2 = -march=x86-64-v3 (jedes Zen, Intel ab Haswell), AVX-512 =
+    -march=x86-64-v4 (nur Zen 4/Zen 5 und Intel mit AVX-512, 512-bit-Stores;
+    SIGILL auf allem darunter). AVX2 ist die Standardwahl.
+  - Windows-Build vorher ohne -march (nur SSE2) und ungestrippt; jetzt zwei
+    ISA-Varianten, beide mit -static -s (.exe ~340 statt ~760 KB).
+  - "make static" heisst das Ergebnis jetzt rampage_<version>_linux_avx2
+    (vorher _linux). "make install" nutzt weiterhin das AVX2-Binary.
+
+--------------------------------------------------------------------------------
 v0.8.11  -  Statisches Linux-Binary + Desktop-Integration
 --------------------------------------------------------------------------------
   - "make static" baut rampage_<version>_linux: voll statisch, gestrippt,
