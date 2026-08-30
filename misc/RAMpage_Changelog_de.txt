@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.13  -  AVX-512-Build entfernt, global AVX2
+--------------------------------------------------------------------------------
+  - Der AVX-512-Build entfaellt wieder. Nachgemessen ueber alle 30 Tests
+    brachte er keine messbare Haerte: der DRAM-Verkehr laeuft komplett ueber
+    SSE2-Intrinsics, die auf jedem ISA-Level identisch compilieren, und
+    alles darueber endet an der 64-Byte-Cacheline-Granularitaet.
+  - Wieder zwei verteilbare Binaries statt vier, ohne ISA-Suffix:
+    rampage_<version>_linux und rampage_<version>_windows.exe. Beide mit
+    -march=x86-64-v3 (jedes Zen, Intel ab Haswell). "make static-avx512"
+    und die zugehoerigen Artefakte sind weg, "make dist" baut beide.
+  - Damit entfaellt auch das SIGILL-Risiko beim Griff zum falschen Download.
+
+--------------------------------------------------------------------------------
 v0.8.12  -  AVX2- und AVX-512-Builds fuer Linux und Windows
 --------------------------------------------------------------------------------
   - Vier verteilbare Binaries statt bisher zwei, einheitlich benannt
