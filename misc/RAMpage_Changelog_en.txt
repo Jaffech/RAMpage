@@ -3,6 +3,21 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.11  -  Static Linux binary + desktop integration
+--------------------------------------------------------------------------------
+  - "make static" builds rampage_<version>_linux: fully static, stripped, no
+    runtime dependency - the counterpart to the shipped .exe. ISA baseline
+    -march=x86-64-v3 (AVX2) instead of -march=native so a binary built on
+    Zen 5 does not SIGILL on CPUs without AVX-512.
+  - "make install" / "make uninstall": user-local desktop integration into
+    ~/.local (no root). Installs the static binary, the logo as a theme
+    icon and a .desktop starter (absolute Exec path, Terminal=true) -
+    RAMpage shows up in the application menu and launches in a terminal on
+    double-click. PREFIX overridable.
+  - New file assets/rampage.desktop. Build section of both READMEs extended
+    accordingly.
+
+--------------------------------------------------------------------------------
 v0.8.10  -  Apache-2.0 license
 --------------------------------------------------------------------------------
   - Project is now under the Apache License 2.0. New files LICENSE (full

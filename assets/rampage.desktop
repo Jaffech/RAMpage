@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=RAMpage
+GenericName=RAM Stability Tester
+GenericName[de]=RAM-Stabilitaetstest
+Comment=Aggressive userspace RAM/FCLK stability stress test
+Comment[de]=Aggressiver Userspace-RAM/FCLK-Stabilitaets-Stresstest
+Exec=rampage
+Icon=rampage
+Terminal=true
+Categories=System;
+Keywords=RAM;memory;stress;stability;test;overclocking;FCLK;

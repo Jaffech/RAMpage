@@ -16,8 +16,25 @@ logic, identical results).
 ```bash
 make
 ```
-Builds `rampage` in the current directory. `make clean` cleans up, `make install`
-copies it to `/usr/local/bin/`.
+Builds `rampage` in the current directory (`-march=native`). `make clean` cleans up.
+
+```bash
+make static
+```
+Builds `rampage_<version>_linux` — a fully static, stripped single-file binary
+with no runtime dependencies, the counterpart to the shipped `.exe`. Built with
+`-march=x86-64-v3` (AVX2) so it runs on every Zen and on Intel since Haswell;
+a `-march=native` binary from a Zen 5 box would `SIGILL` on CPUs without AVX-512.
+
+```bash
+make install      # → ~/.local  (no root)
+make uninstall
+```
+Installs the static binary to `~/.local/bin/rampage`, the logo as a theme icon,
+and a `.desktop` starter (absolute `Exec` path, `Terminal=true`) — RAMpage then
+shows up in the application menu and launches in a terminal on double-click.
+User-local only, no root. Override the location with `PREFIX=…`. `make uninstall`
+removes exactly those three files.
 
 **Windows (cross-compile on Linux with MinGW-w64):**
 ```bash

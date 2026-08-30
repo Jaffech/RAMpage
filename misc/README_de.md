@@ -16,8 +16,26 @@ und Windows (identische Test-Logik, gleiche Ergebnisse).
 ```bash
 make
 ```
-Baut `rampage` im aktuellen Ordner. `make clean` räumt auf, `make install`
-kopiert nach `/usr/local/bin/`.
+Baut `rampage` im aktuellen Ordner (`-march=native`). `make clean` räumt auf.
+
+```bash
+make static
+```
+Baut `rampage_<version>_linux` — ein voll statisches, gestripptes Einzeldatei-
+Binary ohne Laufzeitabhängigkeit, das Gegenstück zur ausgelieferten `.exe`.
+Gebaut mit `-march=x86-64-v3` (AVX2), läuft damit auf jedem Zen und auf Intel
+ab Haswell; ein `-march=native`-Binary von einem Zen-5-Rechner würde auf CPUs
+ohne AVX-512 mit `SIGILL` abstürzen.
+
+```bash
+make install      # → ~/.local  (kein root)
+make uninstall
+```
+Installiert das statische Binary nach `~/.local/bin/rampage`, das Logo als
+Themen-Icon und einen `.desktop`-Starter (absoluter `Exec`-Pfad,
+`Terminal=true`) — danach taucht RAMpage im Anwendungsmenü auf und startet
+beim Doppelklick in einem Terminal. Rein user-lokal, kein root. Zielpfad über
+`PREFIX=…` überschreibbar. `make uninstall` entfernt exakt diese drei Dateien.
 
 **Windows (Cross-Compile unter Linux mit MinGW-w64):**
 ```bash
