@@ -3,6 +3,40 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.16  -  SSOStorm-Muster gegen Write-DBI, ShareStorm-Lanes
+--------------------------------------------------------------------------------
+  - Drei der vier SSOStorm-Phasen waren elektrisch wirkungslos. DDR5
+    entscheidet Data Bus Inversion pro Byte-Lane (ein DMI-Pin je x8-Chip)
+    und invertiert ab mehr als 4 Nullen von 8. Damit wurde aus dem Paar
+    0x00000000/0xFFFFFFFF auf den DQ-Leitungen zweimal 0xFF - es schaltete
+    gar nichts, nur die DMI-Pins toggelten. Die Victim-Phase drehte sich
+    ebenso um: das Opferbit war die einzige Leitung, die kippte, waehrend
+    die 31 Aggressoren stillstanden.
+  - Neue Muster halten in JEDER Byte-Lane genau 4 Einsen, in beiden Beats.
+    Damit greift DBI nie, auch nicht im Komplement-Durchlauf. SSOSolid und
+    SSOSolidInv fahren 0x0F/0xF0 (alle 32 DQ schalten je Beat), SSOCheck
+    bleibt bei 0x55/0xAA - die einzige Phase, die vorher schon stimmte.
+  - SSOVictim haelt das Opferbit fest und laesst 6 der 7 Nachbarn seiner
+    Lane voll durchschalten. Sieben gehen nicht, ohne die 4-Einsen-Bilanz
+    zu brechen; dafuer deckt der Komplement-Durchlauf jetzt den Zustand
+    Opferbit=0 gleich mit ab.
+  - Belegt durch die Fehlerlogs: von SSOStorms 11 Fehlern war genau einer
+    ein Einzelbitkipper (9 %), beim zugriffsidentischen WriteStorm sind es
+    5 von 8 (62 %). SSOStorm sprach nur auf grob kaputte Profile an.
+  - LoadStep nutzt dieselben Muster und profitiert mit.
+  - ShareStorm verteilt seine Lanes wieder korrekt, wenn die
+    Affinitaetsmaske nicht bei CPU 0 beginnt. Die Rangbestimmung zaehlte
+    ueber die rohe CPU-Nummer ("order[i] < nthreads") und setzte damit
+    voraus, dass die benutzten CPUs 0..nthreads-1 sind. Unter
+    "taskset -c 4-7,12-15" fiel deshalb kein einziger der zweiten
+    SMT-Threads durch den Filter, alle vier landeten auf derselben Lane
+    und prueften dieselben Worte - reproduzierbar ein Fehler bei Offset
+    0x20 in fast jedem Voll-Lauf. Der Rang ist jetzt direkt der Index in
+    cpu_order[], das seit v0.8.14 ohnehin nur die erlaubten CPUs
+    enthaelt. Auf der ganzen Maschine aendert sich nichts - dort war der
+    Filter immer wahr, weshalb es nie auffiel.
+
+--------------------------------------------------------------------------------
 v0.8.15  -  ProdCons-Entduplizierung, DQ-Analyse in der Ergebnisbox
 --------------------------------------------------------------------------------
   - ProdCons zaehlt einen Fehler nur noch einmal. Jeder Consumer laeuft die

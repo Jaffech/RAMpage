@@ -44,7 +44,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.15"
+#define RAMPAGE_VERSION "0.8.16"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -4752,39 +4752,90 @@ writestorm_done:;
 
 #define SSO_PHASES 4
 
+/* WRITE DBI IS THE CONSTRAINT ON EVERY PATTERN HERE (v0.8.16).
+ *
+ * Up to v0.8.15 three of the four phases were electrically inert, and the
+ * error logs showed it: of SSOStorm's 11 recorded errors exactly one was a
+ * single-bit flip (9%), against 62% for the access-identical WriteStorm -
+ * i.e. SSOStorm only ever responded to grossly broken profiles.
+ *
+ * The reason is Data Bus Inversion. DDR5 decides DBI PER BYTE LANE (one DMI
+ * pin per x8 device, four per 32-bit sub-channel), and inverts when MORE
+ * THAN 4 of a lane's 8 bits are 0. Against the old patterns:
+ *   - 0x00000000 / 0xFFFFFFFF per beat: the 0x00 lane has 8 zeros and gets
+ *     inverted to 0xFF, the 0xFF lane stays. Both beats put 0xFF on the DQ
+ *     lines - nothing switches at all, only the four DMI pins toggle.
+ *   - The victim phase inverted its 0x00 beat the same way, so on the bus
+ *     the victim line was the only one that flipped while its 31 supposed
+ *     aggressors sat still. The exact inverse of the intent.
+ *   - Only 0xAAAAAAAA55555555 survived: 0x55 and 0xAA carry exactly 4
+ *     zeros per lane, and the rule bites at 5.
+ *
+ * The rule for every pattern below is therefore "at most 4 zeros in EVERY
+ * byte lane" - NOT "16 ones per 32-bit beat", which is not sufficient
+ * (0x0000FFFF has 16 ones but two of its lanes get inverted). Because
+ * test_ssostorm() additionally writes ~val in its inv pass, the complement
+ * has to satisfy the rule too, which pins it down to EXACTLY 4 ones per
+ * lane in both beats.
+ */
 static inline uint64_t sso_word(int phase, size_t line)
 {
+    uint32_t a, b;   /* beat n (temporally earlier) and beat n+1 */
+
     switch (phase) {
     case 0:
-        /* Solid: beat n = 0x00000000, beat n+1 = 0xFFFFFFFF. All 32 DQ flip
-         * on every beat -> maximum switching current (SSO/ground bounce),
-         * the electrical worst case par excellence. */
-        return 0xFFFFFFFF00000000ULL;
+        /* Solid: every lane goes 0x0F <-> 0xF0, so all 32 DQ flip on every
+         * beat -> maximum switching current (SSO/ground bounce). The nibble
+         * blocks make four adjacent lines switch together, which is the
+         * worst case for the shared return path. */
+        a = 0x0F0F0F0Fu; b = 0xF0F0F0F0u;
+        break;
     case 1:
-        /* Like 0, but offset by one beat: the switching edge thus sits at
-         * the other position relative to the burst start (preamble/
+        /* Like 0, but the two beats swapped in time: the switching edge sits
+         * at the other position relative to the burst start (preamble/
          * postamble see a different picture). */
-        return 0x00000000FFFFFFFFULL;
+        a = 0xF0F0F0F0u; b = 0x0F0F0F0Fu;
+        break;
     case 2: {
-        /* Crosstalk victim: ONE DQ line is held constantly at 0 while the
-         * 31 neighbors switch at full swing. Crosstalk from the neighboring
-         * lines is thus the only thing that can flip the victim bit. The
-         * victim line rotates over the line index so that all 32 positions
-         * get their turn - this is at the same time the only phase with an
-         * address-dependent expected value. */
+        /* Crosstalk victim: ONE DQ line is held constant while 6 of the 7
+         * neighbours in its own byte lane switch at full swing, so crosstalk
+         * is the only thing that can flip the victim bit. The victim rotates
+         * over the line index so all 32 positions get their turn - this is
+         * also the only phase with an address-dependent expected value.
+         *
+         * Six neighbours, not seven: with the victim bit pinned, a lane
+         * cannot hold exactly 4 ones in BOTH beats and still flip all seven
+         * others. Four ones is what keeps the complement DBI-proof as well,
+         * and that is worth more than the seventh aggressor - it makes the
+         * inv pass pin the victim to 0 and cover the opposite state for
+         * free. */
         uint32_t victim = (uint32_t)(line & 31);
-        uint32_t hi     = 0xFFFFFFFFu & ~(1u << victim);
-        return ((uint64_t)hi << 32);
+        uint32_t bit    = 1u << victim;
+        uint32_t lane   = victim & ~7u;          /* bit 0 of the victim lane */
+
+        a = 0x0F0F0F0Fu; b = 0xF0F0F0F0u;
+        if (victim & 4u) {
+            /* Victim sits in the lane's upper nibble: b already carries it,
+             * so add it to a and drop a's lowest bit in that lane. */
+            a = (a | bit) & ~(1u << lane);
+        } else {
+            /* Lower nibble: a already carries it, add it to b and drop b's
+             * top bit in that lane. */
+            b = (b | bit) & ~(0x80u << lane);
+        }
+        break;
     }
     default:
-        /* Anti-DBI/checkerboard: exactly 16 of the 32 bits are set per
-         * beat, yet all 32 flip between the beats. Write DBI therefore has
-         * no majority by which it could reduce the number of switching
-         * lines - the inversion logic runs exactly at its decision
-         * threshold. In the array it is at the same time the classic
-         * checkerboard pattern (cell-to-cell coupling). */
-        return 0xAAAAAAAA55555555ULL;
+        /* Anti-DBI/checkerboard: exactly 4 of every lane's 8 bits are set
+         * per beat, yet all 32 flip between the beats. The inversion logic
+         * therefore runs exactly at its decision threshold and finds no
+         * majority to act on. In the array it is at the same time the
+         * classic checkerboard pattern (cell-to-cell coupling). */
+        a = 0x55555555u; b = 0xAAAAAAAAu;
+        break;
     }
+
+    return ((uint64_t)b << 32) | (uint64_t)a;
 }
 
 static const char *sso_phase_name(int phase)
@@ -6670,23 +6721,37 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
      * NOT via the raw CPU number). Falls back to thread_id if the topology
      * cannot be determined.
      *
-     * What is counted is the RANK among the CPUs actually used, not the raw
-     * index in cpu_order[]: cpu_order[] lists ALL logical CPUs, so at
-     * nthreads < ncpus the index would otherwise lie outside [0, nthreads)
-     * and a thread would end up in a group where it sits alone -- without a
-     * sharing partner and therefore without the effect the test is about.
-     * Consecutive ranks still lie on different physical cores, since
-     * cpu_order[] is sorted exactly by that. */
+     * The rank IS the index in cpu_order[]: since v0.8.14 that array is
+     * built over the ALLOWED CPUs only (ram_cpu_id_at()), so index i already
+     * counts the CPUs actually in use, and consecutive indices still lie on
+     * different physical cores because cpu_order[] is sorted exactly by
+     * that.
+     *
+     * v0.8.16 -- this used to filter with "if (order[i] < nthreads) rank++",
+     * which counted by RAW CPU NUMBER and thereby assumed the used CPUs are
+     * 0..nthreads-1. That silently breaks under any offset or non-contiguous
+     * affinity mask: under "taskset -c 4-7,12-15" the CPUs 12..15 are none
+     * of them < 8, so all four stopped incrementing the rank and collapsed
+     * onto pos = 4 -- four threads sharing one lane, writing and verifying
+     * the same words, which reports as an error at offset 0x20 (lane 4) in
+     * roughly every full run. It is the same class of assumption that
+     * ram_build_cpu_order() exists to avoid. Nothing changes when the whole
+     * machine is used (allowed set == 0..ncpus-1, so rank == i either way),
+     * which is why it stayed unnoticed.
+     *
+     * The modulo keeps the original intent of the old filter: should the
+     * thread count ever be smaller than the allowed-CPU count, a rank beyond
+     * nthreads would put the thread in a group of its own -- without a
+     * sharing partner and therefore without the effect the test is about. */
     size_t pos = (size_t)ctx->thread_id;
     {
         int order[RAM_MAX_CPUS];
         int norder = ram_build_cpu_order(order, RAM_MAX_CPUS);
-        int rank   = 0;
         for (int i = 0; i < norder; i++) {
-            if (order[i] == ctx->cpu_id) { pos = (size_t)rank; break; }
-            if (order[i] < nthreads) rank++;
+            if (order[i] == ctx->cpu_id) { pos = (size_t)i; break; }
         }
     }
+    pos %= (size_t)nthreads;
     const size_t lane  = pos % SHARE_LANES;
     const size_t group = pos / SHARE_LANES;
 

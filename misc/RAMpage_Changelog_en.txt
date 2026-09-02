@@ -3,6 +3,39 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.16  -  SSOStorm patterns vs. write DBI, ShareStorm lanes
+--------------------------------------------------------------------------------
+  - Three of SSOStorm's four phases were electrically inert. DDR5 decides
+    data bus inversion per byte lane (one DMI pin per x8 device) and
+    inverts above more than 4 zeros out of 8. The 0x00000000/0xFFFFFFFF
+    pair therefore put 0xFF on the DQ lines in both beats - nothing
+    switched at all, only the DMI pins toggled. The victim phase inverted
+    likewise: the victim bit was the only line that flipped while its 31
+    aggressors sat still.
+  - The new patterns hold exactly 4 ones in EVERY byte lane, in both
+    beats, so DBI never engages - not even in the complement pass.
+    SSOSolid and SSOSolidInv run 0x0F/0xF0 (all 32 DQ switch per beat),
+    SSOCheck keeps 0x55/0xAA, the one phase that was already correct.
+  - SSOVictim pins the victim bit and lets 6 of the 7 neighbours in its
+    lane switch at full swing. Seven is not possible without breaking the
+    4-ones balance; in exchange the complement pass now covers the
+    victim=0 state as well.
+  - Backed by the error logs: exactly one of SSOStorm's 11 errors was a
+    single-bit flip (9%), against 5 of 8 (62%) for the access-identical
+    WriteStorm. SSOStorm only ever responded to grossly broken profiles.
+  - LoadStep uses the same patterns and benefits too.
+  - ShareStorm assigns its lanes correctly again when the affinity mask
+    does not start at CPU 0. The rank was counted by raw CPU number
+    ("order[i] < nthreads"), which assumed the CPUs in use are
+    0..nthreads-1. Under "taskset -c 4-7,12-15" not one of the second
+    SMT threads passed that filter, so all four collapsed onto the same
+    lane and verified the same words - reproducibly an error at offset
+    0x20 in nearly every full run. The rank is now simply the index into
+    cpu_order[], which since v0.8.14 already holds the allowed CPUs
+    only. Nothing changes on a whole machine, where the filter was
+    always true - which is why it went unnoticed.
+
+--------------------------------------------------------------------------------
 v0.8.15  -  ProdCons de-duplication, DQ analysis in the results box
 --------------------------------------------------------------------------------
   - ProdCons counts an error only once. Every consumer sweeps the whole
