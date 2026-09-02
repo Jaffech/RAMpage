@@ -3,6 +3,42 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.15  -  ProdCons de-duplication, DQ analysis in the results box
+--------------------------------------------------------------------------------
+  - ProdCons counts an error only once. Every consumer sweeps the whole
+    arena and a corrupted slot survives roughly one producer traversal, so
+    all consumers reported the same event (measured: eight byte-identical
+    ERROR lines, 21 of 83 error lines in one session were duplicates). A
+    direct-mapped table of (slot, value read) suppresses the repeats; the
+    same slot with a different wrong value stays a new event.
+  - ProdCons errors are logged as 'exp~=' instead of 'exp='. The expected
+    value is reconstructed from the word read there, so a flip in the low
+    32 bits avalanches the entire upper half - the printed difference says
+    nothing about which bits actually flipped.
+  - New DQ analysis in the results box, visible outside expert mode as
+    well: byte lanes, strongest DQ pins, single- versus multi-bit flips and
+    flip direction. On a DDR5 subchannel byte i and byte i+4 of a 64-bit
+    word share a DQ lane and bit b and b+32 share a pin - folding modulo 32
+    maps every flip back onto the pin that carried it. That separates a
+    defective pin or device from a genuine timing marginal, which a plain
+    error list cannot. ProdCons entries stay excluded.
+  - RMWStorm now rotates its RMW phase with the pass, no longer with 'iter'
+    alone. 'iter' restarts at 0 in every pass, so every pass ran the same
+    phase sequence - on a machine that completes fewer than four iterations
+    per call, ADD, AND/OR and double XOR were verified in no pass at all.
+    Measured on a 6-core with 31.5 GiB: about 1.2 iterations per 120 s call,
+    i.e. only the XOR phase. Deliberately a fixed rotation instead of a
+    seed-derived offset: the rotation visits all four phases in four passes,
+    a random offset manages that with probability 3/32.
+  - RMWStorm now also verifies an iteration cut short by the deadline. The
+    deadline checks used to jump past the verification via 'goto' - an
+    aborted iteration produced load and detected nothing. As soon as the
+    iteration time comes anywhere near test_secs that is the normal case.
+    The progress is now recorded and rmwstorm_expected() derives the
+    expectation per word from it, bounded by the part actually initialised.
+    The verification gets a 3 s budget past the deadline, otherwise it would
+    abort at the first check.
+--------------------------------------------------------------------------------
 v0.8.14  -  Code comments in English, richer log header, CPU detection
 --------------------------------------------------------------------------------
   - All code comments in rampage.c translated from German to English (506

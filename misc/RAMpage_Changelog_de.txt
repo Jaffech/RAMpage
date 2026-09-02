@@ -3,6 +3,45 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.8.15  -  ProdCons-Entduplizierung, DQ-Analyse in der Ergebnisbox
+--------------------------------------------------------------------------------
+  - ProdCons zaehlt einen Fehler nur noch einmal. Jeder Consumer laeuft die
+    komplette Arena ab, und ein korrupter Slot ueberlebt etwa eine
+    Producer-Runde - dadurch meldeten alle Consumer dasselbe Ereignis
+    (gemessen: acht byteidentische ERROR-Zeilen, 21 von 83 Fehlerzeilen
+    einer Sitzung waren Duplikate). Eine direkt abgebildete Tabelle aus
+    (Slot, gelesener Wert) unterdrueckt die Wiederholungen; derselbe Slot
+    mit einem anderen Falschwert bleibt ein neues Ereignis.
+  - ProdCons-Fehler stehen im Log jetzt als 'exp~=' statt 'exp='. Der
+    Erwartungswert wird dort aus dem gelesenen Wort rekonstruiert, ein Kipp
+    in den unteren 32 Bit avalanchet deshalb die komplette obere Haelfte -
+    die angezeigte Differenz sagt nichts darueber, welche Bits gekippt sind.
+  - Neue DQ-Analyse in der Ergebnisbox, sichtbar auch ohne Expert-Mode:
+    Byte-Lanes, staerkste DQ-Pins, Einzel- gegen Mehrbitkipper und
+    Kipprichtung. Auf einem DDR5-Subchannel liegen Byte i und i+4 eines
+    64-Bit-Worts auf derselben DQ-Lane, Bit b und b+32 auf demselben Pin -
+    die Faltung modulo 32 bildet jeden Kipper auf den Pin zurueck, der ihn
+    getragen hat. Das trennt einen defekten Pin bzw. ein defektes Device
+    von einem echten Timing-Marginal, was eine reine Fehlerliste nicht
+    kann. ProdCons-Eintraege bleiben ausgenommen.
+  - RMWStorm rotiert seine RMW-Phase jetzt mit dem Pass, nicht mehr nur mit
+    'iter'. 'iter' beginnt in jedem Pass wieder bei 0, deshalb lief jeder
+    Pass dieselbe Phasenfolge - auf einer Maschine, die weniger als vier
+    Iterationen je Aufruf schafft, wurden ADD, AND/OR und Doppel-XOR damit
+    in keinem einzigen Pass verifiziert. Gemessen auf einem 6-Kerner mit
+    31,5 GiB rund 1,2 Iterationen je 120-s-Aufruf, also nur die XOR-Phase.
+    Bewusst eine feste Rotation statt eines seed-abgeleiteten Versatzes:
+    die Rotation besucht in vier Passes alle vier Phasen, ein Zufallsversatz
+    schafft das mit Wahrscheinlichkeit 3/32.
+  - RMWStorm verifiziert jetzt auch eine von der Deadline abgeschnittene
+    Iteration. Die Deadline-Checks sprangen per 'goto' an der Verifikation
+    vorbei - eine abgebrochene Iteration erzeugte Last und erkannte nichts.
+    Sobald die Iterationsdauer in die Naehe von test_secs kommt, ist das der
+    Normalfall. Der Fortschritt wird jetzt mitgeschrieben und
+    rmwstorm_expected() liefert daraus den Erwartungswert je Wort, Grenze ist
+    der tatsaechlich initialisierte Teil. Die Verifikation bekommt 3 s Budget
+    ueber die Deadline hinaus, sonst braeche sie beim ersten Check ab.
+--------------------------------------------------------------------------------
 v0.8.14  -  Code-Kommentare auf Englisch, Log-Kopf, CPU-Erkennung
 --------------------------------------------------------------------------------
   - Saemtliche Code-Kommentare in rampage.c von Deutsch auf Englisch

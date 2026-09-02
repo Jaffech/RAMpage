@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <string.h>
+#include <stdarg.h>
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
@@ -43,7 +44,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.14"
+#define RAMPAGE_VERSION "0.8.15"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1224,6 +1225,14 @@ typedef struct {
     uint64_t    actual;
     const char *test_name;
     int         thread_id;
+    /* v0.8.15: 1 = `expected` was RECONSTRUCTED from the value read, not
+     * captured before the write. Only ProdCons does that (see pc_payload()):
+     * it decodes the sequence number out of the word it just read and
+     * recomputes the check field from it. A flip in the low 32 bits therefore
+     * avalanches the whole upper half, and expected^actual says nothing about
+     * which bits really flipped. The DQ analysis in the results box skips
+     * these entries, and the log marks them as `exp~=`. */
+    int         exp_reconstructed;
 } Error;
 
 typedef struct {
@@ -1233,6 +1242,12 @@ typedef struct {
     int       cpu_id;
     uint64_t  errors;
     uint64_t  seed;
+    /* v0.8.15: pass number of the current run (1-based). The seed carries it
+     * in bit 16 as well, but a test that wants the pass itself must not go
+     * fishing for it there -- the seed is meant to be consumed through
+     * mix64() (see the comment at mix64()), and that destroys the pass.
+     * Used by RMWStorm to rotate its RMW phase, see test_rmwstorm(). */
+    int       pass;
     struct timespec deadline;
     int       use_deadline;
 } ThreadCtx;
@@ -1853,26 +1868,32 @@ static void format_speed_de_csv(double gbps, char *out, size_t outsz)
         if (*p == '.') *p = ',';
 }
 
-static void log_error(int tid, const char *name, uint64_t off,
-                      uint64_t exp, uint64_t got)
+/* v0.8.15: `recon` marks an expected value that was reconstructed from the
+ * word read instead of being known before the write (ProdCons, see the
+ * comment on Error.exp_reconstructed). Everything else is unchanged --
+ * log_error() below keeps the old five-argument signature that all other
+ * ~40 call sites use. */
+static void log_error_ex(int tid, const char *name, uint64_t off,
+                         uint64_t exp, uint64_t got, int recon)
 {
     pthread_mutex_lock(&g_mutex);
     g_errors++;
 
     if (g_errlog_idx < MAX_ERRORS) {
-        g_errlog[g_errlog_idx].address_offset = off;
-        g_errlog[g_errlog_idx].expected       = exp;
-        g_errlog[g_errlog_idx].actual         = got;
-        g_errlog[g_errlog_idx].test_name      = name;
-        g_errlog[g_errlog_idx].thread_id      = tid;
+        g_errlog[g_errlog_idx].address_offset    = off;
+        g_errlog[g_errlog_idx].expected          = exp;
+        g_errlog[g_errlog_idx].actual            = got;
+        g_errlog[g_errlog_idx].test_name         = name;
+        g_errlog[g_errlog_idx].thread_id         = tid;
+        g_errlog[g_errlog_idx].exp_reconstructed = recon;
         g_errlog_idx++;
     }
 
     if (g_logfile) {
         fprintf(g_logfile,
                 "ERROR  T%-2d  %-12s  offset=0x%016" PRIx64
-                "  exp=0x%016" PRIx64 "  got=0x%016" PRIx64 "\n",
-                tid, name, off, exp, got);
+                "  exp%s=0x%016" PRIx64 "  got=0x%016" PRIx64 "\n",
+                tid, name, off, recon ? "~" : "", exp, got);
         fflush(g_logfile);
     }
 
@@ -1910,9 +1931,9 @@ static void log_error(int tid, const char *name, uint64_t off,
         if (g_expert_mode) {
             fprintf(stderr,
                     "       Offset  : 0x%016" PRIx64 "\n"
-                    "       Expect  : 0x%016" PRIx64 "\n"
+                    "       Expect  : 0x%016" PRIx64 "%s\n"
                     "       Got     : 0x%016" PRIx64 "\n",
-                    off, exp, got);
+                    off, exp, recon ? "  (reconstructed)" : "", got);
         }
         fprintf(stderr,
                 "       Cause   : %s\n"
@@ -1927,14 +1948,14 @@ static void log_error(int tid, const char *name, uint64_t off,
 
         if (g_logfile) {
             fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
-                    "  exp=0x%016" PRIx64 "  got=0x%016" PRIx64
+                    "  exp%s=0x%016" PRIx64 "  got=0x%016" PRIx64
                     "  time=%s\n"
                     "       Suspected cause: %s\n"
                     "       Possible fix:\n"
                     "         Timings   : %s\n"
                     "         Voltages  : %s\n"
                     "         Misc      : %s\n",
-                    tid, name, off, exp, got, ts, cause,
+                    tid, name, off, recon ? "~" : "", exp, got, ts, cause,
                     timings, voltages, misc);
             fflush(g_logfile);
         }
@@ -1942,6 +1963,174 @@ static void log_error(int tid, const char *name, uint64_t off,
     }
 
     pthread_mutex_unlock(&g_mutex);
+}
+
+static void log_error(int tid, const char *name, uint64_t off,
+                      uint64_t exp, uint64_t got)
+{
+    log_error_ex(tid, name, off, exp, got, 0);
+}
+
+/* -------------------------------------------------------------------------
+ * DQ analysis of the collected errors
+ * ---------------------------------------------------------------------- */
+/* v0.8.15. Where a bit flipped is more diagnostic than what it flipped to,
+ * and the information was already sitting unused in g_errlog[].
+ *
+ * On a DDR5 subchannel the data bus is 32 bits wide, so a 64-bit word is
+ * transferred in two beats: byte i and byte i+4 of the word ride the SAME DQ
+ * byte lane, bit b and bit b+32 the same DQ pin. Folding the difference
+ * expected^actual modulo 32 therefore maps every flip back onto the physical
+ * pin that carried it.
+ *
+ * That separates the two failure classes that look identical in a plain
+ * error list:
+ *   - everything in one byte lane, mostly on one bit -> one pin or one
+ *     device is marginal; timings will not fix it.
+ *   - spread over all four lanes -> a genuine timing/voltage marginal.
+ * Evaluated over 53 colleague logs: 96% of all errors (ProdCons excluded)
+ * stayed inside a single byte lane, and one machine put 37 of 37 errors on
+ * bit 28/60 -- i.e. on one pin, across four runs, three days and ten
+ * different tests.
+ *
+ * ProdCons entries are excluded: their expected value is reconstructed from
+ * the word read, so expected^actual is the avalanche of the check field and
+ * not the flip (see Error.exp_reconstructed). */
+
+/* Both destinations get byte-identical text -- no color codes here, for the
+ * same reason as in the RESULTS block above. */
+static void dq_print(const char *fmt, ...)
+{
+    char    line[256];
+    va_list ap;
+
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+
+    fputs(line, stdout);
+    if (g_logfile) fputs(line, g_logfile);
+}
+
+static void print_dq_analysis(void)
+{
+    uint64_t lane[4]    = { 0, 0, 0, 0 };   /* errors touching that lane   */
+    uint64_t bithist[32] = { 0 };           /* flips per DQ pin            */
+    unsigned used = 0, skipped = 0;
+    unsigned single_bit = 0, multi_bit = 0;
+    unsigned one_lane = 0, to_zero = 0, to_one = 0;
+
+    for (unsigned i = 0; i < g_errlog_idx; i++) {
+        uint64_t x = g_errlog[i].expected ^ g_errlog[i].actual;
+        unsigned lanes_hit = 0, nbits = 0, last_lane = 0;
+        int      seen_lane[4] = { 0, 0, 0, 0 };
+
+        if (g_errlog[i].exp_reconstructed) { skipped++; continue; }
+        if (x == 0)                        { skipped++; continue; }
+        used++;
+
+        for (unsigned b = 0; b < 8; b++) {
+            if (((x >> (8 * b)) & 0xFF) == 0) continue;
+            if (!seen_lane[b % 4]) { seen_lane[b % 4] = 1; lane[b % 4]++; }
+        }
+        for (unsigned b = 0; b < 4; b++)
+            if (seen_lane[b]) { lanes_hit++; last_lane = b; }
+        if (lanes_hit == 1) one_lane++;
+        (void)last_lane;
+
+        for (unsigned b = 0; b < 64; b++) {
+            if (!((x >> b) & 1ULL)) continue;
+            bithist[b % 32]++;
+            nbits++;
+        }
+        if (nbits == 1) {
+            unsigned b = 0;
+            while (!((x >> b) & 1ULL)) b++;
+            single_bit++;
+            /* A direction only means anything for a lone flip. */
+            if ((g_errlog[i].expected >> b) & 1ULL) to_zero++;
+            else                                    to_one++;
+        } else {
+            multi_bit++;
+        }
+    }
+
+    if (used == 0) return;
+
+    dq_print("\n  DQ analysis (%u error(s) usable, %u skipped):\n",
+             used, skipped);
+    dq_print("    Byte lanes  :  L0 %-6" PRIu64 " L1 %-6" PRIu64
+             " L2 %-6" PRIu64 " L3 %-6" PRIu64 "\n",
+             lane[0], lane[1], lane[2], lane[3]);
+
+    /* Three strongest DQ pins, descending. */
+    {
+        char     bits[128] = "";
+        size_t   pos = 0;
+        uint64_t total_flips = 0;
+        int      shown[3] = { -1, -1, -1 };
+
+        for (unsigned b = 0; b < 32; b++) total_flips += bithist[b];
+        for (unsigned k = 0; k < 3; k++) {
+            int best = -1;
+            for (unsigned b = 0; b < 32; b++) {
+                if (!bithist[b]) continue;
+                if (b == (unsigned)shown[0] || b == (unsigned)shown[1]) continue;
+                if (best < 0 || bithist[b] > bithist[best]) best = (int)b;
+            }
+            if (best < 0) break;
+            shown[k] = best;
+            pos += (size_t)snprintf(bits + pos, sizeof(bits) - pos,
+                                    "%sbit %d: %" PRIu64,
+                                    pos ? "   " : "", best, bithist[best]);
+        }
+        dq_print("    Top DQ pins :  %s\n", bits);
+
+        dq_print("    Flip width  :  %u x single-bit, %u x multi-bit"
+                 "   (1->0: %u, 0->1: %u)\n",
+                 single_bit, multi_bit, to_zero, to_one);
+        dq_print("    Confinement :  %u/%u error(s) inside a single byte lane\n",
+                 one_lane, used);
+
+        /* Verdict. Deliberately only from a sample size where a lane
+         * distribution can be told apart from chance -- with four lanes,
+         * eight errors landing in one is already p < 1e-4. */
+        {
+            unsigned lanes_used = 0;
+            int      only = -1;
+            for (unsigned b = 0; b < 4; b++)
+                if (lane[b]) { lanes_used++; only = (int)b; }
+
+            if (used < 8) {
+                dq_print("    => too few errors for a pattern verdict\n");
+            } else if (lanes_used == 1 && shown[0] >= 0 &&
+                       bithist[shown[0]] * 10 >= total_flips * 8) {
+                dq_print("    => all errors on byte lane %d, %.0f%% of them on "
+                         "bit %d: one DQ pin\n"
+                         "       (bit %d and bit %d are the same pin) - points "
+                         "at a defective\n"
+                         "       device or pin, not at a timing marginal\n",
+                         only,
+                         100.0 * (double)bithist[shown[0]] / (double)total_flips,
+                         shown[0], shown[0], shown[0] + 32);
+            } else if (lanes_used == 1) {
+                dq_print("    => all errors on byte lane %d (bits %d-%d and "
+                         "%d-%d): one byte lane,\n"
+                         "       i.e. one device rather than a global timing "
+                         "marginal\n",
+                         only, only * 8, only * 8 + 7,
+                         only * 8 + 32, only * 8 + 39);
+            } else if (lanes_used == 4) {
+                dq_print("    => spread over all four byte lanes: consistent "
+                         "with a timing or\n"
+                         "       voltage marginal, not with a single defective "
+                         "device\n");
+            } else {
+                dq_print("    => %u of 4 byte lanes affected - no clear "
+                         "single-device pattern\n", lanes_used);
+            }
+        }
+    }
 }
 
 static void flush_buffer(const uint8_t *buf, size_t size)
@@ -3448,120 +3637,207 @@ bitreversal_done:;
  * Uncovers errors that only arise under sustained RMW load on a cache line
  * (e.g. through interaction with the write-combining buffer).
  * ---------------------------------------------------------------------- */
+/* v0.8.15: expected value of a single word for a possibly INCOMPLETE RMW
+ * phase, so that an iteration cut short by the deadline can still be
+ * verified (see the rationale in test_rmwstorm()).
+ *
+ * `stage` counts the RMW sub-loops that were entered -- phases 2 and 3
+ * consist of two of them, phases 0 and 1 of one. `done` is how far the last
+ * entered sub-loop got. With (stage, done) = (1, n) resp. (2, n) this
+ * reproduces exactly the expectations of a completed iteration; a cut-short
+ * iteration simply passes smaller values.
+ *
+ * Same bookkeeping idea as MaskWr's done_round/done_lines: without it the
+ * verification cannot tell a word that was never reached from a corrupted
+ * one, and every unreached word of the tail becomes a false positive. */
+static inline uint64_t rmwstorm_expected(int phase, int stage, size_t done,
+                                         size_t i, uint64_t init, uint64_t key)
+{
+    uint64_t v = init;
+
+    if (stage >= 1 && (stage >= 2 || i < done)) {
+        switch (phase) {
+        case 0:  v ^= key;  break;   /* XOR storm                          */
+        case 1:  v += key;  break;   /* ADD storm                          */
+        case 2:  v &= ~key; break;   /* AND, first of the two sub-loops    */
+        case 3:  v ^= key;  break;   /* XOR, first of the two sub-loops    */
+        default: break;
+        }
+    }
+    if (stage >= 2 && i < done) {
+        switch (phase) {
+        case 2:  v |= key;  break;   /* OR,  second sub-loop               */
+        case 3:  v ^= key;  break;   /* XOR, second sub-loop               */
+        default: break;
+        }
+    }
+    return v;
+}
+
+/* v0.8.15: how far the recovery verification may overrun the test deadline.
+ * The verification is a plain sequential read sweep and runs at streaming
+ * speed, so on every machine measured so far it finishes far inside this
+ * budget -- the cap only exists so that a machine with an extreme T_iter
+ * cannot stretch the test measurably. */
+#define RMWSTORM_VERIFY_GRACE_SECS 3.0
+
 static uint64_t test_rmwstorm(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
+    int       aborted = 0;
 
     do {
         uint64_t seed  = ctx->seed ^ (iter * 0xDECAFBAD12345678ULL);
         uint64_t key   = seed ^ ((uint64_t)ctx->thread_id * 0x1111111111111111ULL);
-        int      phase = (int)(iter % 4);
+        /* v0.8.15: the phase rotates with the PASS as well, not with `iter`
+         * alone. `iter` restarts at 0 in every pass, so `iter % 4` gave every
+         * pass the identical phase sequence -- on a machine that completes
+         * fewer than four iterations per call, phases 1..3 (ADD, AND/OR,
+         * double XOR) were then never verified in ANY pass. That is not
+         * hypothetical: measured on a 6-core with 31.5 GiB (Ryzen 5 8400F,
+         * colleague logs), RMWStorm gets through about 1.2 iterations per
+         * 120 s call, so only the XOR phase ever ran. status.md lists this
+         * as criterion K2 (iterations >= cycle length of the iter-driven
+         * variants, RMWStorm 4); the machine misses it by a factor of 3.
+         *
+         * Deliberately a plain rotation by the pass instead of a seed-derived
+         * offset: a rotation visits all four phases in four passes, a random
+         * offset repeats phases and reaches all four in four passes with a
+         * probability of only 3/32. The raw seed is unusable here anyway --
+         * it carries the thread id in bit 32, so the threads would run
+         * DIFFERENT phases at the same time and the uniform storm that the
+         * test is built around would fall apart. */
+        int      phase = (int)((iter + (uint64_t)(ctx->pass - 1)) % 4);
         uint64_t bytes_iter = 0;
-        size_t i;
+        size_t   i;
+        /* v0.8.15: progress of the current iteration, for the verification
+         * of an iteration that the deadline cuts short (see below). */
+        size_t   init_done = 0;   /* words written by phase 1               */
+        int      rmw_stage = 0;   /* RMW sub-loops entered                  */
+        size_t   rmw_done  = 0;   /* progress in the last entered sub-loop  */
+
+        aborted = 0;
 
         /* Phase 1: initialise with known values */
         uint64_t s = seed;
         for (i = 0; i < n; i++) {
             /* C-11: mid-loop deadline check, masked (0xFFFF) - RMWStorm is
              * named explicitly in the plan (Verbesserung.md) as one of the
-             * two main examples for the overshoot risk. */
+             * two main examples for the overshoot risk.
+             * v0.8.15: `break` instead of the former `goto rmwstorm_done`,
+             * so that the work done so far still reaches the verification
+             * below. bytes_iter is booked once at the end of the loop body
+             * for every exit path -- no path bypasses it any more. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto rmwstorm_done;
+                aborted = 1;
+                break;
             }
             p[i] = xorshift64(&s);
             bytes_iter += sizeof(uint64_t);
         }
-        flush_buffer(ctx->buf, ctx->size);
+        init_done = i;
+        flush_buffer(ctx->buf, init_done * sizeof(uint64_t));
 
         /* Phase 2: apply RMW operation — vary by iteration */
-        switch (phase) {
-        case 0: /* XOR storm */
-            for (i = 0; i < n; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto rmwstorm_done;
-                }
-                __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
-                bytes_iter += 2 * sizeof(uint64_t); /* RMW = Read+Write */
-            }
-            break;
-        case 1: /* ADD storm */
-            for (i = 0; i < n; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto rmwstorm_done;
-                }
-                __atomic_fetch_add(p + i, key, __ATOMIC_RELAXED);
-                bytes_iter += 2 * sizeof(uint64_t);
-            }
-            break;
-        case 2: /* AND storm (clears bits) then OR (restores) */
-            for (i = 0; i < n; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto rmwstorm_done;
-                }
-                __atomic_fetch_and(p + i, ~key, __ATOMIC_RELAXED);
-                bytes_iter += 2 * sizeof(uint64_t);
-            }
-            for (i = 0; i < n; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto rmwstorm_done;
-                }
-                __atomic_fetch_or(p + i, key, __ATOMIC_RELAXED);
-                bytes_iter += 2 * sizeof(uint64_t);
-            }
-            break;
-        case 3: /* XOR twice = identity, verifiable */
-            for (i = 0; i < n; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto rmwstorm_done;
-                }
-                __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
-                bytes_iter += 2 * sizeof(uint64_t);
-            }
-            for (i = 0; i < n; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto rmwstorm_done;
-                }
-                __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
-                bytes_iter += 2 * sizeof(uint64_t);
-            }
-            break;
-        }
-        _mm_mfence();
-        flush_buffer(ctx->buf, ctx->size);
-
-        /* Phase 3: verify — only case 0 and 3 are directly verifiable */
-        s = seed;
-        for (i = 0; i < n && !g_stop; i++) {
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto rmwstorm_done;
-            }
-            uint64_t init = xorshift64(&s);
-            uint64_t exp;
+        if (!aborted) {
             switch (phase) {
-            case 0: exp = init ^ key;                    break;
-            case 1: exp = init + key;                    break;
-            case 2: exp = (init & ~key) | key;           break;
-            case 3: exp = init; /* double XOR = original */ break;
-            default: exp = init; break;
+            case 0: /* XOR storm */
+                rmw_stage = 1;
+                for (i = 0; i < n; i++) {
+                    if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                        deadline_passed(&ctx->deadline)) { aborted = 1; break; }
+                    __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
+                    bytes_iter += 2 * sizeof(uint64_t); /* RMW = Read+Write */
+                }
+                rmw_done = i;
+                break;
+            case 1: /* ADD storm */
+                rmw_stage = 1;
+                for (i = 0; i < n; i++) {
+                    if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                        deadline_passed(&ctx->deadline)) { aborted = 1; break; }
+                    __atomic_fetch_add(p + i, key, __ATOMIC_RELAXED);
+                    bytes_iter += 2 * sizeof(uint64_t);
+                }
+                rmw_done = i;
+                break;
+            case 2: /* AND storm (clears bits) then OR (restores) */
+                rmw_stage = 1;
+                for (i = 0; i < n; i++) {
+                    if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                        deadline_passed(&ctx->deadline)) { aborted = 1; break; }
+                    __atomic_fetch_and(p + i, ~key, __ATOMIC_RELAXED);
+                    bytes_iter += 2 * sizeof(uint64_t);
+                }
+                rmw_done = i;
+                if (!aborted) {
+                    rmw_stage = 2;
+                    for (i = 0; i < n; i++) {
+                        if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                            deadline_passed(&ctx->deadline)) { aborted = 1; break; }
+                        __atomic_fetch_or(p + i, key, __ATOMIC_RELAXED);
+                        bytes_iter += 2 * sizeof(uint64_t);
+                    }
+                    rmw_done = i;
+                }
+                break;
+            case 3: /* XOR twice = identity, verifiable */
+                rmw_stage = 1;
+                for (i = 0; i < n; i++) {
+                    if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                        deadline_passed(&ctx->deadline)) { aborted = 1; break; }
+                    __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
+                    bytes_iter += 2 * sizeof(uint64_t);
+                }
+                rmw_done = i;
+                if (!aborted) {
+                    rmw_stage = 2;
+                    for (i = 0; i < n; i++) {
+                        if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                            deadline_passed(&ctx->deadline)) { aborted = 1; break; }
+                        __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
+                        bytes_iter += 2 * sizeof(uint64_t);
+                    }
+                    rmw_done = i;
+                }
+                break;
             }
+            _mm_mfence();
+            flush_buffer(ctx->buf, ctx->size);
+        }
+
+        /* Phase 3: verify the part that was actually processed.
+         *
+         * v0.8.15: this used to be reached only by an iteration that ran to
+         * completion -- every deadline check above jumped straight past it.
+         * An iteration cut short therefore produced load and detected
+         * nothing at all. That is the normal case as soon as T_iter comes
+         * anywhere near test_secs: on the 8400F of the colleague logs
+         * RMWStorm manages about 1.2 iterations per 120 s call, so roughly
+         * every run ended in an unverified iteration, and the test found one
+         * single error in twelve runs.
+         *
+         * The bound is init_done, not n: words past it still carry the
+         * values of the PREVIOUS iteration and are not verifiable.
+         * rmwstorm_expected() supplies the right expectation per word for the
+         * RMW progress actually reached.
+         *
+         * The verification gets its own budget past the deadline
+         * (RMWSTORM_VERIFY_GRACE_SECS) instead of the plain deadline check --
+         * with the plain check an iteration that hits the deadline in phase 2
+         * would abort its verification at the very first check and nothing
+         * would be gained. */
+        s = seed;
+        for (i = 0; i < init_done && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_remaining(&ctx->deadline) < -RMWSTORM_VERIFY_GRACE_SECS)
+                break;
+            uint64_t init = xorshift64(&s);
+            uint64_t exp  = rmwstorm_expected(phase, rmw_stage, rmw_done,
+                                              i, init, key);
             if (p[i] != exp) {
                 log_error(ctx->thread_id, "RMWStorm",
                           (uint64_t)i * 8, exp, p[i]);
@@ -3570,12 +3846,16 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
             bytes_iter += sizeof(uint64_t);
         }
 
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        /* Only a complete iteration counts as one -- g_iter_done is the basis
+         * for the T_iter measurements in status.md. */
+        if (!aborted) {
+            iter++;
+            __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        }
         /* init write(n) + RMW ops(rmw_ops, read+write=2x each) + verify read(n) */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-rmwstorm_done:;
+    } while (!aborted && !g_stop && ctx->use_deadline &&
+             !deadline_passed(&ctx->deadline));
 
     ctx->errors += err;
     return err;
@@ -5469,6 +5749,63 @@ static inline uint64_t pc_payload(uint64_t seq, uint64_t idx, uint64_t key)
     return (pc_check32(s32, idx, key) << 32) | s32;
 }
 
+/* v0.8.15 -- CONSUMER FAN-OUT DE-DUPLICATION, do not revert.
+ *
+ * Every consumer sweeps the WHOLE arena, and a corrupted slot survives until
+ * the producer overwrites it again -- roughly one producer traversal. Within
+ * that window each of the N consumers passes the slot exactly once, so ONE
+ * physical event produced N identical log lines and was counted N times.
+ * Seen in the colleague logs (0.8.4, 16 threads): eight ERROR lines with a
+ * byte-identical (offset, exp, got) triple, 21 of 83 error lines in one
+ * session were such duplicates. The first reporter also sets g_stop, so the
+ * other seven arrived in the short window before their next loop check --
+ * the `!g_stop` check in the sweep alone therefore does NOT prevent this.
+ *
+ * A direct-mapped table of (slot, value) pairs suppresses the repeats. The
+ * key deliberately includes the value read: a slot that fails AGAIN with a
+ * different wrong value is a new event and is still reported; only the
+ * identical re-read of the same corruption is dropped. A hash collision can
+ * only ever cost a suppression (the full key is compared), never cause one.
+ *
+ * The table is reset per test_prodcons() call, i.e. per pass -- a defect that
+ * survives into the next pass is meant to be reported again. */
+#define PC_DEDUP_SLOTS 256
+typedef struct {
+    uint64_t idx;
+    uint64_t got;
+    int      used;
+} PCDedupEntry;
+static PCDedupEntry    g_pc_dedup[PC_DEDUP_SLOTS];
+static pthread_mutex_t g_pc_dedup_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void pc_dedup_reset(void)
+{
+    pthread_mutex_lock(&g_pc_dedup_mutex);
+    memset(g_pc_dedup, 0, sizeof(g_pc_dedup));
+    pthread_mutex_unlock(&g_pc_dedup_mutex);
+}
+
+/* Returns 1 if this exact (slot, value) pair has already been reported. */
+static int pc_dedup_seen(uint64_t idx, uint64_t got)
+{
+    /* mix64() because the slot index and the check field are both far from
+     * uniform in their low bits -- same reason as for the window starts. */
+    size_t h = (size_t)(mix64(idx ^ (got * 0x9E3779B97F4A7C15ULL))
+                        % PC_DEDUP_SLOTS);
+    int seen;
+
+    pthread_mutex_lock(&g_pc_dedup_mutex);
+    seen = g_pc_dedup[h].used && g_pc_dedup[h].idx == idx
+                              && g_pc_dedup[h].got == got;
+    if (!seen) {
+        g_pc_dedup[h].idx  = idx;
+        g_pc_dedup[h].got  = got;
+        g_pc_dedup[h].used = 1;
+    }
+    pthread_mutex_unlock(&g_pc_dedup_mutex);
+    return seen;
+}
+
 typedef struct {
     int      is_producer;
     int      thread_id;
@@ -5556,9 +5893,14 @@ static void *pc_worker(void *arg)
                 uint64_t got = *(volatile uint64_t *)&g_pc_slots[i].seq;
                 uint64_t s32 = got & 0xFFFFFFFFULL;
                 uint64_t exp = (pc_check32(s32, (uint64_t)i, key) << 32) | s32;
-                if (got != exp) {
-                    log_error(a->thread_id, "ProdCons",
-                              (uint64_t)i * sizeof(ProdConsSlot), exp, got);
+                if (got != exp && !pc_dedup_seen((uint64_t)i, got)) {
+                    /* exp is RECONSTRUCTED from the word read (see
+                     * pc_payload()) -- passed on as such so the log marks it
+                     * `exp~=` and the DQ analysis in the results box leaves
+                     * the entry out. */
+                    log_error_ex(a->thread_id, "ProdCons",
+                                 (uint64_t)i * sizeof(ProdConsSlot),
+                                 exp, got, 1);
                     err++;
                 }
                 i += g_pc_stride; if (i >= ns) i -= ns;
@@ -5610,6 +5952,8 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
      * wait for the first producer traversal or skip zero values (see
      * pc_worker()). */
     g_pc_key = ctx->seed ^ 0xCAFEBABE00000000ULL;
+    /* Fresh de-duplication table per pass (see pc_dedup_seen()). */
+    pc_dedup_reset();
     for (size_t i = 0; i < nslots; i++) {
         memset(&slots[i], 0, sizeof(ProdConsSlot));
         slots[i].seq = pc_payload(0, (uint64_t)i, g_pc_key);
@@ -7472,6 +7816,7 @@ int main(int argc, char **argv)
                                        ^ ((uint64_t)t  << 32)
                                        ^ ((uint64_t)pass << 16)
                                        ^ (uint64_t)ti;
+                ctxs[t].pass         = pass;
                 ctxs[t].deadline     = deadline;
                 ctxs[t].use_deadline = 1;
                 ctxs[t].errors       = 0;
@@ -7704,6 +8049,11 @@ int main(int argc, char **argv)
                        g_errlog[i].thread_id, g_errlog[i].test_name);
             }
         }
+
+        /* v0.8.15: aggregate only, no raw addresses or values - therefore
+         * shown outside expert mode as well, and this is the part of the
+         * error output an OC user can actually act on. */
+        print_dq_analysis();
     }
 
     if (g_logfile) {
