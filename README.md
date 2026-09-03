@@ -105,7 +105,7 @@ Actual Testsettings
   Tests selected : 30 / 30
   Est. total     : ~225 min
 
-[1] Quick & Dirty      Est. Time: 1.0h   Tests 0-14               Time/Test: 120s  Iterations: 2
+[1] Quick & Dirty      Est. Time: 1.0h   Tests 0-13,20,25         Time/Test: 120s  Iterations: 2
 [2] Standard Test      Est. Time: 3.8h   Tests 0-29               Time/Test: 150s  Iterations: 3
 [3] Overnight Burn-In  Est. Time: 9.0h   Tests 0-29               Time/Test: 180s  Iterations: 6
 [4] FCLK Tests         Est. Time: 1.0h   Tests 12,14-15,21,25,28  Time/Test: 300s  Iterations: 2
@@ -165,11 +165,21 @@ The 6 FCLK tests (12, 14, 15, 21, 25, 28 — ShareStorm, ProdCons, CCDCross,
 FabricFld, LLCThrash, FabChain) sit far apart in the order: they share a
 single stress mechanism, so the coverage-uniqueness half of the ranking
 spreads them out even though their measured load is comparable. Two of
-them (ShareStorm, ProdCons) plus the tREFI test RefreshStr (13) fall within
-the Quick & Dirty selection (tests 0-14). The requirement since v0.8.2 is
-at least two FCLK tests plus one tREFI test in the top 15 — the older rule
-("exactly the 3 hardest FCLK tests") is gone, since it never specified
-which axis "hardest" was measured on.
+them (ShareStorm, LLCThrash) plus the tREFI test RefreshStr (13) fall within
+the Quick & Dirty selection. The requirement since v0.8.2 is at least two
+FCLK tests plus one tREFI test there — the older rule ("exactly the 3
+hardest FCLK tests") is gone, since it never specified which axis "hardest"
+was measured on.
+
+Quick & Dirty is no longer the index range 0-14. Since v0.9.0 it is an
+explicit list of 15 tests — 0-13 plus WriteStorm (20) and LLCThrash (25) —
+and it runs them ordered by measured detection rate rather than by index,
+so the first FAIL surfaces early on the preset that tends to get aborted.
+Every other preset keeps the index order, which is the measured hardness
+sort. The swaps replaced the two tests that never found anything across
+the whole errorlog corpus: TLBStress (0 errors in 85 passes) and ProdCons
+(0 in 43 full-suite passes, and a median of 170 s to its find — longer
+than the 120 s window itself).
 
 CCDCross reports itself as SKIP on single-CCD CPUs, with the reason shown in
 the result table, the log and the CSV. It is not silently replaced by a

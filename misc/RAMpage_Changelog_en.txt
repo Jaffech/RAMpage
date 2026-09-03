@@ -3,6 +3,35 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.0  -  Quick & Dirty staffed and ordered by detection rate
+--------------------------------------------------------------------------------
+  - Quick & Dirty swaps two tests: TLBStress (5) out, WriteStorm (20) in;
+    ProdCons (14) out, LLCThrash (25) in. TLBStress reported not a single
+    error in 85 passes across every machine, mode and version, ProdCons
+    none in 43 full-suite passes - and needs a median of 170 s to its
+    find, more than the entire 120 s window. LLCThrash is the strongest
+    detector of the suite on equal exposure, WriteStorm the fastest.
+  - The preset is therefore no longer the index range 0-14 but an
+    explicit list (0-13 plus 20 and 25) - the same solution as
+    is_fclk_test(). Requirements still met: two FCLK tests (ShareStorm
+    12, LLCThrash 25) and one tREFI test (RefreshStr 13), CCDCross stays
+    out.
+  - Quick & Dirty now runs its tests by measured detection rate instead
+    of by index. That changes neither the set nor the runtime, but brings
+    the first FAIL forward - from a median of 17 minutes to 3. For the
+    preset users abort, that is the difference between a finding and a
+    clean sheet. Every other preset keeps the index order, which is the
+    measured hardness sort from v0.8.2.
+  - Deliberately still 15 tests and not the 10 best detectors, although
+    10 x 3 passes models better: the five machines of the corpus rank the
+    tests almost independently of each other (Spearman +0.01), and the
+    top-10 set loses 7 of the 18 error runs of the Q&D corpus. Breadth is
+    the hedge against that.
+  - Based on the evaluation of 62 runs on five machines (2039 test
+    passes). Modelled detection on a faulty machine rises from 84 % to
+    91 % at an unchanged 60 minutes.
+
+--------------------------------------------------------------------------------
 v0.8.16  -  SSOStorm patterns vs. write DBI, ShareStorm lanes
 --------------------------------------------------------------------------------
   - Three of SSOStorm's four phases were electrically inert. DDR5 decides

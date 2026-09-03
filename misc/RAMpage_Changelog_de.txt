@@ -3,6 +3,36 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.0  -  Quick & Dirty nach Erkennungsrate belegt und sortiert
+--------------------------------------------------------------------------------
+  - Quick & Dirty tauscht zwei Tests: TLBStress (5) raus, WriteStorm (20)
+    rein; ProdCons (14) raus, LLCThrash (25) rein. TLBStress hat in 85
+    Paessen ueber alle Maschinen, Modi und Versionen keinen einzigen
+    Fehler gemeldet, ProdCons keinen in 43 Voll-Suite-Paessen - und
+    braucht bis zu seinem Fund im Median 170 s, mehr als das ganze
+    120-s-Fenster. LLCThrash ist auf gleicher Exposition der beste
+    Detektor der Suite, WriteStorm der schnellste.
+  - Das Preset ist damit keine Indexspanne 0-14 mehr, sondern eine
+    explizite Liste (0-13 plus 20 und 25) - dieselbe Loesung wie bei
+    is_fclk_test(). Anforderungen unveraendert erfuellt: zwei FCLK-Tests
+    (ShareStorm 12, LLCThrash 25) und ein tREFI-Test (RefreshStr 13),
+    CCDCross bleibt draussen.
+  - Quick & Dirty laeuft seine Tests jetzt nach gemessener Erkennungsrate
+    statt nach Index. Das aendert weder die Menge noch die Laufzeit, holt
+    aber den ersten FAIL nach vorn - im Median von 17 auf 3 Minuten. Fuer
+    das Preset, das Anwender abbrechen, ist das der Unterschied zwischen
+    Befund und Fehlanzeige. Alle anderen Presets bleiben in Indexreihen-
+    folge, das ist die gemessene Haertesortierung aus v0.8.2.
+  - Bewusst weiter 15 Tests und nicht die 10 besten Detektoren, obwohl
+    10 x 3 Paesse rechnerisch besser abschneiden: die fuenf Maschinen des
+    Datensatzes ranken die Tests praktisch unabhaengig voneinander
+    (Spearman +0,01), und die Top-10-Menge verliert 7 der 18
+    Fehlerlaeufe des Q&D-Korpus. Breite ist die Absicherung dagegen.
+  - Grundlage ist die Auswertung von 62 Laeufen auf fuenf Maschinen
+    (2039 Test-Paesse). Modellierte Erkennung auf einer fehlerhaften
+    Maschine steigt bei unveraenderten 60 Minuten von 84 % auf 91 %.
+
+--------------------------------------------------------------------------------
 v0.8.16  -  SSOStorm-Muster gegen Write-DBI, ShareStorm-Lanes
 --------------------------------------------------------------------------------
   - Drei der vier SSOStorm-Phasen waren elektrisch wirkungslos. DDR5

@@ -107,7 +107,7 @@ Actual Testsettings
   Tests selected : 30 / 30
   Est. total     : ~225 min
 
-[1] Quick & Dirty      Est. Time: 1.0h   Tests 0-14               Time/Test: 120s  Iterations: 2
+[1] Quick & Dirty      Est. Time: 1.0h   Tests 0-13,20,25         Time/Test: 120s  Iterations: 2
 [2] Standard Test      Est. Time: 3.8h   Tests 0-29               Time/Test: 150s  Iterations: 3
 [3] Overnight Burn-In  Est. Time: 9.0h   Tests 0-29               Time/Test: 180s  Iterations: 6
 [4] FCLK Tests         Est. Time: 1.0h   Tests 12,14-15,21,25,28  Time/Test: 300s  Iterations: 2
@@ -167,11 +167,21 @@ Die 6 FCLK-Tests (12, 14, 15, 21, 25, 28 — ShareStorm, ProdCons, CCDCross,
 FabricFld, LLCThrash, FabChain) liegen in der Reihenfolge weit auseinander:
 sie teilen sich einen einzigen Belastungsmechanismus, daher zieht die
 Abdeckungs-Einzigartigkeit sie trotz vergleichbarer gemessener Last
-auseinander. Zwei davon (ShareStorm, ProdCons) plus der tREFI-Test
-RefreshStr (13) liegen innerhalb der Quick & Dirty-Auswahl (Tests 0-14).
-Vorgabe seit v0.8.2: mindestens zwei FCLK-Tests plus ein tREFI-Test in den
-Top 15 — die ältere Regel ("genau die 3 härtesten FCLK-Tests") ist entfallen,
-sie sagte nie, an welcher Achse "härtest" gemessen wird.
+auseinander. Zwei davon (ShareStorm, LLCThrash) plus der tREFI-Test
+RefreshStr (13) liegen innerhalb der Quick & Dirty-Auswahl. Vorgabe seit
+v0.8.2: mindestens zwei FCLK-Tests plus ein tREFI-Test darin — die ältere
+Regel ("genau die 3 härtesten FCLK-Tests") ist entfallen, sie sagte nie, an
+welcher Achse "härtest" gemessen wird.
+
+Quick & Dirty ist seit v0.9.0 keine Indexspanne 0-14 mehr, sondern eine
+explizite Liste von 15 Tests — 0-13 plus WriteStorm (20) und LLCThrash (25)
+— und läuft sie nach gemessener Erkennungsrate statt nach Index ab, damit
+der erste FAIL früh kommt: es ist das Preset, das am ehesten abgebrochen
+wird. Alle anderen Presets behalten die Indexreihenfolge, das ist die
+gemessene Härtesortierung. Getauscht wurden die beiden Tests, die im
+gesamten Errorlog-Bestand nie etwas gefunden haben: TLBStress (0 Fehler in
+85 Pässen) und ProdCons (0 in 43 Voll-Suite-Pässen, und im Median 170 s bis
+zum Fund — länger als das 120-s-Fenster selbst).
 
 Auf Single-CCD-CPUs meldet sich CCDCross als SKIP ab; der Grund steht in der
 Ergebnistabelle, im Log und in der CSV. Er wird nicht stillschweigend durch

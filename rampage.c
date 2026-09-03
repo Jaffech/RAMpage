@@ -44,7 +44,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.8.16"
+#define RAMPAGE_VERSION "0.9.0"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -6893,8 +6893,10 @@ static const struct {
      *   error propagation - a flipped bit changes the next address and
      *   amplifies itself. That is a detection quality no load metric can
      *   see (y-cruncher class).
-     * - ShareStorm (12) and ProdCons (14) secure two FCLK tests in
-     *   Quick & Dirty, RefreshStr (13) one tREFI test.
+     * - ShareStorm (12) secures one FCLK test in Quick & Dirty,
+     *   RefreshStr (13) the tREFI test. ProdCons (14) was the second FCLK
+     *   test there until v0.9.0; that role is now LLCThrash (25), which
+     *   Quick & Dirty pulls in explicitly.
      *
      * Three tests are under-captured by the measurements and stand higher
      * than their numbers alone would give:
@@ -6908,8 +6910,9 @@ static const struct {
      *   achievable sampling rate. Only the time average is measured, and
      *   that is low by construction.
      * - CCDCross (15): skips on single-CCD CPUs and is therefore still
-     *   unmeasured. Stays directly BEHIND the Quick & Dirty boundary so
-     *   that no SKIP appears there on single-CCD CPUs. As soon as a
+     *   unmeasured. Stays out of Quick & Dirty so that no SKIP appears
+     *   there on single-CCD CPUs (until v0.9.0 that was expressed by the
+     *   index boundary, now by the explicit list). As soon as a
      *   measurement from a multi-CCD CPU is available, it can move forward
      *   without further discussion.
      *
@@ -6938,11 +6941,13 @@ static const struct {
     { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress,   NULL },
     { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm,     NULL },
     /* --- Secures the requirements for Quick & Dirty: two FCLK tests
-     * and one tREFI test within the top 15 --- */
+     * (ShareStorm here, LLCThrash at 25) and one tREFI test --- */
     { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm, NULL },
     { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress, NULL },
     { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons,     NULL },
-    /* ===== Quick & Dirty boundary (index 0-14) ===== */
+    /* ===== End of the former Quick & Dirty range. Since v0.9.0 that preset
+     * is an explicit list (0-13 plus WriteStorm 20 and LLCThrash 25), not a
+     * range any more -- see case 1 in run_interactive_menu(). ===== */
     { "CCDCross",   "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",   test_ccdcross,     ccdcross_avail },
     /* --- Midfield --- */
     { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict, NULL },
@@ -6980,6 +6985,35 @@ static const struct {
 };
 
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
+
+/* v0.9.0: execution order of the selected tests. The default is the index
+ * order of TESTS[] -- that is the measured v0.8.2 hardness sort and stays
+ * the order for every preset. Quick & Dirty is the sole exception: it is the
+ * screening preset, the one that gets aborted, so it runs its tests sorted
+ * by measured detection rate instead. That only moves the first FAIL
+ * forward; which tests run and how often is unaffected, so the detection
+ * rate over a full run is identical either way.
+ * g_run_order_n == 0 means "index order"; anything else is an explicit
+ * sequence of test indices. Cleared before every menu action (see the
+ * switch in run_interactive_menu()), so only the preset that sets it uses
+ * it and any later edit falls back to the index order. */
+static int             g_run_order[NUM_TESTS];
+static int             g_run_order_n = 0;
+
+/* Copies an explicit execution order, or clears it with order==NULL. The
+ * caller has to guarantee that the order lists exactly the tests that are
+ * active in test_mask -- entries whose mask bit is 0 are skipped by the
+ * driver loop, missing ones would silently not run at all. */
+static void set_run_order(const int *order, int n)
+{
+    g_run_order_n = 0;
+    if (!order || n <= 0 || n > NUM_TESTS) return;
+    for (int i = 0; i < n; i++) {
+        if (order[i] < 0 || order[i] >= NUM_TESTS) return;   /* leaves it at 0 */
+        g_run_order[i] = order[i];
+    }
+    g_run_order_n = n;
+}
 
 /* v5.4: per-test summary for the final result table, indexed like TESTS[]
  * itself. Global (statically zero-initialized), since it is accumulated
@@ -7124,7 +7158,7 @@ static int is_fclk_test(int idx)
      * are only no longer next to each other -- the fabric tests share one
      * mechanism and therefore fall far apart in the coverage weighting. Still
      * deliberately an explicit list instead of a range check.
-     * Quick & Dirty (0-14) therefore holds ShareStorm (12) and ProdCons (14)
+     * Quick & Dirty holds ShareStorm (12) and, since v0.9.0, LLCThrash (25)
      * -- the previously documented rule "exactly the 3 hardest FCLK tests"
      * has been dropped, it never said by what "hardest" is measured. New
      * requirement: at least two. */
@@ -7197,6 +7231,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     *passes    = DEFAULT_PASSES;
     *test_secs = DEFAULT_TEST_SECS;
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+    set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
     const char *active_preset = "Standard Test";
 
     for (;;) {
@@ -7247,7 +7282,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
-        print_preset_line("1", "Quick & Dirty",     15, "0-14",     120,               2, strcmp(active_preset, "Quick & Dirty") == 0);
+        print_preset_line("1", "Quick & Dirty",     15, "0-13,20,25", 120,             2, strcmp(active_preset, "Quick & Dirty") == 0);
         print_preset_line("2", "Standard Test",     30, "0-29",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
         print_preset_line("3", "Overnight Burn-In", 30, "0-29",     180,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
         print_preset_line("4", "FCLK Tests",         6, "12,14-15,21,25,28", 300,               2, strcmp(active_preset, "FCLK Tests") == 0);
@@ -7270,32 +7305,69 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = invalid */
 
         switch (choice) {
-        case 1: /* Quick & Dirty: the 15 hardest tests, index 0-14, 120s, 2 passes.
-                 * 15 x 120 s x 2 passes = exactly 60 minutes -- the boundary
-                 * has been at 14 since v0.8.1 and stays there, v0.8.2 only
-                 * changed which tests occupy these 15 places.
-                 * Included are therefore two FCLK tests (ShareStorm 12,
-                 * ProdCons 14) and one tREFI test (RefreshStr 13).
-                 * CCDCross (index 15) deliberately stays OUT -- on single-CCD
-                 * CPUs a "quick" preset would otherwise carry a test that
-                 * only reports itself unavailable.
+        case 1: /* Quick & Dirty: 15 tests, 120 s, 2 passes = exactly 60 minutes.
+                 * The 15 places and the 2 x 120 s budget are unchanged since
+                 * v0.8.1; v0.9.0 changed which tests hold them and in what
+                 * order they run.
+                 *
+                 * NO LONGER the index range 0-14 (v0.8.2 to v0.8.16), hence
+                 * an explicit list -- same reason as is_fclk_test(). Two
+                 * swaps, both from the errorlog evaluation over 62 runs on
+                 * five machines (debug/Verbesserung.txt points 2 and 4):
+                 *   TLBStress (5)  -> WriteStorm (20)
+                 *   ProdCons  (14) -> LLCThrash  (25)
+                 * TLBStress produced 0 errors in 85 passes across every
+                 * machine, mode and version, ProdCons 0 in 43 full-suite
+                 * passes -- and ProdCons needs a median of 170 s to its find,
+                 * more than the entire 120 s window, so it cannot contribute
+                 * to a screening preset at all. LLCThrash is the strongest
+                 * detector of the suite on equal exposure, WriteStorm the
+                 * fastest. Modelled detection on a faulty machine rises from
+                 * 84 % to 91 % at an unchanged 60 minutes.
+                 *
+                 * The requirements still hold: two FCLK tests (ShareStorm 12,
+                 * LLCThrash 25) and one tREFI test (RefreshStr 13).
+                 * CCDCross (15) deliberately stays OUT -- on single-CCD CPUs
+                 * a "quick" preset would otherwise carry a test that only
+                 * reports itself unavailable.
+                 *
+                 * DELIBERATELY still 15 tests and not the 10 best detectors,
+                 * although 10 x 3 passes would model better (93 %): the
+                 * corpus holds five machines, and they rank the tests almost
+                 * independently of each other (Spearman +0.01). The set of
+                 * the 10 best pooled detectors loses 7 of 18 error runs of
+                 * the Quick & Dirty corpus, because those machines are found
+                 * by exactly the low-rate tests -- RdRdStr, ShareStorm,
+                 * BitReversal and MaskWr hold 6 sole finds there. Breadth is
+                 * the hedge against that; a narrower set would be fitted to
+                 * the two machines that happen to dominate the corpus.
+                 *
+                 * RUN ORDER by measured detection rate instead of by index
+                 * (see g_run_order). Rates pooled over the Quick & Dirty AND
+                 * the full-suite runs of every faulty machine, counting only
+                 * finds within 120 s -- pooling matters, the full-suite runs
+                 * alone would sort RdRdStr and MaskWr to the back although
+                 * they are the fastest first detectors of the Q&D corpus.
+                 * Costs nothing and does not change what runs: it only brings
+                 * the first FAIL forward, from a median of 17 min to 3 min.
+                 * That is what matters for the preset users abort.
                  *
                  * 2 passes of 120 s and NOT 1 pass of 240 s -- both give
                  * exactly 60 minutes, so it is decided by coverage.
                  * Measured (9800X3D, buffers of 19.3 and 7.3 GiB, extrapolated
                  * from those to 55 GiB, see RAMpage_status.md):
-                 * - 13 of the 15 tests are equivalent between the two
-                 *   variants. Full sweep tests cover the chunk completely per
-                 *   iteration anyway, ShareStorm/ProdCons work in a fixed
-                 *   arena.
-                 * - The window tests (MaskWr, FAWStorm, RefreshStr) gain a
-                 *   second window placement with the second pass. That only
-                 *   takes effect, however, since the placement is determined
-                 *   via mix64(seed) instead of seed % span (see mix64()).
+                 * - Full sweep tests cover the chunk completely per iteration
+                 *   anyway, ShareStorm works in a fixed arena.
+                 * - The window tests (MaskWr, FAWStorm, RefreshStr, WrWrStr)
+                 *   gain a second window placement with the second pass. That
+                 *   only takes effect, however, since the placement is
+                 *   determined via mix64(seed) instead of seed % span (see
+                 *   mix64()).
                  * - A test that fails in pass 1 aborts its remaining time and
                  *   only gets another, differently seeded attempt with a
-                 *   second pass. For a screening preset the most important
-                 *   point.
+                 *   second pass. Measured across the corpus, a test that can
+                 *   fire at all fires in only 42 % of its passes, so the
+                 *   second attempt is worth a lot.
                  * - After 30 minutes there is a verdict on ALL 15 tests, with
                  *   1 x 240 s only on the first seven. Q&D is the preset that
                  *   gets aborted.
@@ -7303,10 +7375,37 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * started, unverified final iteration. At 2x32 GiB that
                  * measurably affects only BitReversal and WrWrStr and changes
                  * exactly one completed iteration over the whole run. */
+        {
+            /* Sorted by measured detection rate per 120 s pass, highest
+             * first. The set is the same 15 tests as QD_ORDER lists; the
+             * mask below is built from this array so the two cannot drift
+             * apart. */
+            static const int QD_ORDER[] = {
+                25,  /* LLCThrash   49 % */
+                20,  /* WriteStorm  36 % */
+                 8,  /* RMWStorm    31 % */
+                10,  /* WrWrStr     30 % */
+                 9,  /* TwoLane     26 % */
+                11,  /* FAWStorm    26 % */
+                12,  /* ShareStorm  26 % */
+                 0,  /* CacheEvict  21 % */
+                 6,  /* BitReversal 19 % */
+                13,  /* RefreshStr  18 % */
+                 3,  /* DepChain    16 % */
+                 2,  /* RdRdStr     15 % */
+                 7,  /* SSOStorm    14 % */
+                 4,  /* PtrChase    12 % */
+                 1   /* MaskWr      10 % */
+            };
+            const int qd_n = (int)(sizeof(QD_ORDER) / sizeof(QD_ORDER[0]));
+
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 14);
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 0;
+            for (int i = 0; i < qd_n; i++)      test_mask[QD_ORDER[i]] = 1;
+            set_run_order(QD_ORDER, qd_n);
+        }
             active_preset = "Quick & Dirty";
             continue;
         case 2: /* Standard Test: all 30 tests, 3 passes of 150 s = 3.75 h.
@@ -7330,6 +7429,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = DEFAULT_PASSES;
             *test_secs = DEFAULT_TEST_SECS;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Standard Test";
             continue;
         case 3: /* Overnight Burn-In: all 30 tests, 6 passes of 180 s = 9.0 h.
@@ -7340,6 +7440,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = 6;
             *test_secs = 180;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Overnight Burn-In";
             continue;
         case 4: /* The 6 FCLK tests (index 12,14,15,21,25,28, see
@@ -7353,6 +7454,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
              * Standard preset (150 s), this preset stays at 300 s. */
             *test_secs = 300;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = is_fclk_test(i);
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "FCLK Tests";
             continue;
         case 5: /* All tests EXCEPT the FCLK tests, since v0.8.5 3 passes of
@@ -7367,6 +7469,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = 3;
             *test_secs = 150;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = !is_fclk_test(i);
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Non-FCLK Tests";
             continue;
         case 42: /* not listed in the menu, personal preset */
@@ -7374,6 +7477,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = 1;
             *test_secs = 180;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Preset 42 Setup";
             continue;
         case 69: /* not listed in the menu, personal preset */
@@ -7381,6 +7485,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = 2;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = (i <= 7);
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Preset69 Cfg";
             continue;
         case 17: /* not listed in the menu, personal preset */
@@ -7388,6 +7493,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *passes    = 1;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Preset 17 Setup";
             continue;
         case 1337: /* not listed in the menu: expert mode on/off, shows
@@ -7490,6 +7596,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                     /* nothing entered -> the test selection stays unchanged */
                 } else if (strcmp(p, "all") == 0) {
                     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+                    set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
                 } else {
                     int new_mask[NUM_TESTS];
                     for (int i = 0; i < NUM_TESTS; i++) new_mask[i] = 0;
@@ -7507,6 +7614,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                     }
                     if (any) {
                         for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = new_mask[i];
+                        set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
                     } else {
                         printf(COL_YELLOW "\n  No valid test indices recognized "
                                "-- selection unchanged.\n" COL_RESET);
@@ -7553,6 +7661,7 @@ int main(int argc, char **argv)
                                                       see the assignment below */
 
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+    set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
 
     /* The CLI flags were dropped in 4.5 -- the configuration now runs
      * exclusively through the interactive menu, and even an invocation
@@ -7786,8 +7895,12 @@ int main(int argc, char **argv)
         printf("  Est. finish: ~%s\n", eta_buf);
     }
     printf("  Tests      : ");
-    for (int i = 0; i < NUM_TESTS; i++)
+    /* v0.9.0: in run order, so the list reads the way the tests actually
+     * execute (relevant for Quick & Dirty, identical everywhere else). */
+    for (int oi = 0; oi < (g_run_order_n ? g_run_order_n : NUM_TESTS); oi++) {
+        const int i = g_run_order_n ? g_run_order[oi] : oi;
         if (test_mask[i]) printf("%s ", TESTS[i].name);
+    }
     printf("\n\n");
 
     uint8_t *buf = ram_alloc_buffer(bufsize);
@@ -7833,7 +7946,12 @@ int main(int argc, char **argv)
             printf("  Remaining        : %s  (ETA %s)\n", remain_buf, eta_buf);
         }
 
-        for (int ti = 0; ti < NUM_TESTS && !g_interrupted; ti++) {
+        /* v0.9.0: iterate over the run order instead of the raw index. With
+         * g_run_order_n == 0 (every preset but Quick & Dirty) the two are the
+         * same thing. */
+        const int order_n = g_run_order_n ? g_run_order_n : NUM_TESTS;
+        for (int oi = 0; oi < order_n && !g_interrupted; oi++) {
+            const int ti = g_run_order_n ? g_run_order[oi] : oi;
             if (!test_mask[ti]) continue;
 
             /* v5.4: reset g_stop before EVERY test -- an error in the previous
