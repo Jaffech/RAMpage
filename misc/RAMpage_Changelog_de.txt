@@ -3,6 +3,30 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.1  -  RowCycle: ganzer Chunk, gemessener Platz
+--------------------------------------------------------------------------------
+  - RowCycle arbeitet nicht mehr in einem 64-MiB-Fenster, sondern auf dem
+    ganzen Thread-Chunk. Die Begruendung fuer feste Fenster (Wiederholrate
+    auf denselben Zellen) trifft auf ihn als einzigen Fenstertest nicht zu:
+    seine Wiederholrate kommt aus 3072 Runden auf demselben gemessenen
+    Bank-Set. A/B gemessen: Bandbreite identisch (8,7 GB/s), Trennschaerfe
+    der Bank-Set-Suche identisch, aber 116.672 statt 16.384 Pages je Suche.
+  - RowCycle von Index 29 auf 11 einsortiert. Er stand nur deshalb hinten,
+    weil er in v0.8.8 ungemessen angehaengt wurde; gemessen sind 255 Mio.
+    Row-Aktivierungen/s und 62,8 ns je Zugriff und Thread - Platz 2 der
+    Suite auf der Aktivierungsachse, bei Abdeckungs-Einzigartigkeit 1,0 als
+    einziger Same-Bank-Test. Alles ab dem frueheren Index 11 rueckt um eins
+    nach hinten; Logs und CSVs fuehren den Testnamen und bleiben vergleichbar.
+  - FCLK-Liste, Quick-&-Dirty-Liste und die Indexanzeige der Presetzeilen
+    mitgezogen. Dabei korrigiert: die Q&D-Zeile zeigte seit v0.9.0
+    "0-13,20,25" und zaehlte damit TLBStress mit, der gar nicht mehr im
+    Preset ist.
+  - Kommentar zur tREFI-Sondierung korrigiert: RefreshStr wartet an 10-23 us
+    (32768/46707/65535 nCK, umgerechnet mit 5600-6400 MT/s), nicht an den
+    dort genannten 15-27 us - die stammten aus der Zeit, als noch 4800 MT/s
+    in der Fallback-Leiter stand.
+
+--------------------------------------------------------------------------------
 v0.9.0  -  Quick & Dirty nach Erkennungsrate belegt und sortiert
 --------------------------------------------------------------------------------
   - Quick & Dirty tauscht zwei Tests: TLBStress (5) raus, WriteStorm (20)

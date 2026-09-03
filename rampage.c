@@ -44,7 +44,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.0"
+#define RAMPAGE_VERSION "0.9.1"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -934,13 +934,15 @@ static int ram_build_l3_map(RamL3Map *m)
 #define STRESS_WINDOW_BYTES     (64UL * 1024 * 1024)
 
 /* RefreshStr needs a considerably smaller window than the others: the
- * targeted tREFI boundary waits (v0.6.2: about 15-27 us, see
- * compute_refresh_intervals()) are numerically meaningless with a multi-GB
- * sweep (memset/invert takes many hundreds of ms there) - the boundary
- * polling only becomes meaningful once the buffer operation itself is in a
- * similar magnitude as the wait. TM5's RefreshStable test has no explicit
- * block size (Test Block Size=0), so it does not run over an extra large
- * region either. */
+ * targeted tREFI boundary waits (v0.6.2: about 10-23 us, see
+ * compute_refresh_intervals() -- 32768/46707/65535 nCK converted with
+ * 5600/6400 MT/s; the earlier "15-27 us" here dated from the time when
+ * 4800 MT/s was still in REFRESH_FALLBACK_MTS) are numerically meaningless
+ * with a multi-GB sweep (memset/invert takes many hundreds of ms there) -
+ * the boundary polling only becomes meaningful once the buffer operation
+ * itself is in a similar magnitude as the wait. TM5's RefreshStable test
+ * has no explicit block size (Test Block Size=0), so it does not run over an
+ * extra large region either. */
 #define REFRESH_WINDOW_BYTES    (4UL * 1024 * 1024)
 
 /* WrWrStr needs a larger window than the row tests: the test lives on the
@@ -2700,7 +2702,7 @@ twolane_done:;
  * writes in parallel - that is the hardest IMC command queue stress.
  * Not a disturbance/bit flip test (see D-06): the aggressor and victim
  * zones live in the upper 25% and lower 75% of the buffer, physically too
- * far apart for row disturbance effects. Hammer (test 21) covers that with
+ * far apart for row disturbance effects. Hammer (test 23) covers that with
  * directly adjacent aggressor/victim rows.
  * ---------------------------------------------------------------------- */
 
@@ -4057,8 +4059,11 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
  * test time went into the calibration instead of into the row conflict
  * (measured in the first regression run). At 3072 rounds the storm is at
  * about 84 %, and the repetition rate per row is exactly what makes
- * marginal timings visible in the first place -- the same consideration as
- * with the fixed window (see STRESS_WINDOW_BYTES). */
+ * marginal timings visible in the first place.
+ *
+ * This is also the reason why RowCycle is the one test that needs no fixed
+ * window: the repetition rate comes from these rounds on the same bank set,
+ * not from returning into the same region (see test_rowcycle()). */
 #define ROWCYCLE_ROUNDS  3072
 
 static inline uint64_t rowcycle_pattern(int phase, int inv)
@@ -4075,9 +4080,16 @@ static inline uint64_t rowcycle_pattern(int phase, int inv)
 
 static uint64_t test_rowcycle(ThreadCtx *ctx)
 {
-    size_t win_off, win_size;
-    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
-    uint8_t  *wbuf = ctx->buf + win_off;
+    /* v0.9.1: the WHOLE chunk, deliberately NOT compute_stress_window().
+     * The reason for a fixed window elsewhere is the repetition rate on the
+     * same cells, and that reason does not apply here -- RowCycle gets its
+     * repetition rate from ROWCYCLE_ROUNDS on one bank set and never has to
+     * return into the same region. The window only cost row coverage:
+     * 16384 pages against ~300000 in the chunk, about a factor of 18 fewer
+     * different rows per bank. Bank coverage is unaffected either way, the
+     * 768 probe candidates hit all ~128 bank instances reliably. */
+    uint8_t  *wbuf     = ctx->buf;
+    size_t    win_size = ctx->size;
     uint64_t  err  = 0, iter = 0;
     uint8_t  *set[BANKSET_MAX];
 
@@ -6889,14 +6901,18 @@ static const struct {
      * method and derivation are in RAMpage_status.md.
      *
      * Two positions deliberately do NOT sit at their measured place:
-     * - DepChain/PtrChase at 3/4 instead of 17/12. Their value lies in
+     * - DepChain/PtrChase at 3/4 instead of 18/13. Their value lies in
      *   error propagation - a flipped bit changes the next address and
      *   amplifies itself. That is a detection quality no load metric can
      *   see (y-cruncher class).
-     * - ShareStorm (12) secures one FCLK test in Quick & Dirty,
-     *   RefreshStr (13) the tREFI test. ProdCons (14) was the second FCLK
-     *   test there until v0.9.0; that role is now LLCThrash (25), which
-     *   Quick & Dirty pulls in explicitly.
+     * - ShareStorm (13) and RefreshStr (14) stand higher than measured
+     *   because Quick & Dirty needs one FCLK and one tREFI test. Until
+     *   v0.9.0 that was tied to the first 15 indices, and ProdCons (15)
+     *   held the second FCLK place there. Since Quick & Dirty is an
+     *   explicit list, the requirement hangs on that list instead of on an
+     *   index range: it holds ShareStorm, RefreshStr and LLCThrash (26).
+     *   Their positions here are kept all the same - they were argued for
+     *   over three versions, and nothing measured speaks against them.
      *
      * Three tests are under-captured by the measurements and stand higher
      * than their numbers alone would give:
@@ -6906,19 +6922,22 @@ static const struct {
      *   within 1 % at EVERY size. Analytically the sso_word() patterns flip
      *   99.2 % of all 32 DQ per beat on average, against 50 % with random
      *   data - twice the switching current.
-     * - LoadStep (18): load changes of 1-20 kHz lie below any practically
+     * - LoadStep (19): load changes of 1-20 kHz lie below any practically
      *   achievable sampling rate. Only the time average is measured, and
      *   that is low by construction.
-     * - CCDCross (15): skips on single-CCD CPUs and is therefore still
+     * - CCDCross (16): skips on single-CCD CPUs and is therefore still
      *   unmeasured. Stays out of Quick & Dirty so that no SKIP appears
      *   there on single-CCD CPUs (until v0.9.0 that was expressed by the
      *   index boundary, now by the explicit list). As soon as a
      *   measurement from a multi-CCD CPU is available, it can move forward
      *   without further discussion.
      *
-     * On future changes: is_fclk_test(), the Q&D boundary in case 1 and the
-     * index strings in the print_preset_line() calls depend on these
-     * positions and have to move along. --- */
+     * v0.9.1 sorted RowCycle in at 11 (measured, see there); everything
+     * from the former index 11 on moved up by one.
+     *
+     * On future changes: is_fclk_test(), QD_ORDER[] in case 1 and the index
+     * strings in the print_preset_line() calls depend on these positions and
+     * have to move along. --- */
     /* --- Measured peak: the highest saturation of their respective axis.
      * CacheEvict backs up the memory pipeline the most of the whole suite
      * (latency 3.35x idle), MaskWr is the only one to saturate the write
@@ -6939,15 +6958,25 @@ static const struct {
     /* --- Row and write load: high activation rates, but a mechanism
      * several tests share --- */
     { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress,   NULL },
+    /* --- Measured in only after the fact (v0.8.8 appended it at 29 because
+     * no measurement existed yet, v0.9.1 sorted it in): 255 million row
+     * activations/s and 62.8 ns per access and thread on the 9800X3D at
+     * 6000 MT/s -- a full tRC cycle, the accesses really do serialize at the
+     * bank. Second on the activation axis behind FAWStorm, which drives more
+     * of them (589 million/s) but bank-PARALLEL. Coverage uniqueness 1.0:
+     * the only test of the suite producing row conflicts INSIDE one bank
+     * (tRP/tRAS/tRC), which is what lifts it past FAWStorm here. --- */
+    { "RowCycle",   "Same-bank row-conflict cycling (tRP/tRAS/tRC, measured banks)", test_rowcycle, NULL },
     { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm,     NULL },
     /* --- Secures the requirements for Quick & Dirty: two FCLK tests
-     * (ShareStorm here, LLCThrash at 25) and one tREFI test --- */
+     * (ShareStorm here, LLCThrash at 26) and one tREFI test --- */
     { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm, NULL },
     { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress, NULL },
     { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons,     NULL },
-    /* ===== End of the former Quick & Dirty range. Since v0.9.0 that preset
-     * is an explicit list (0-13 plus WriteStorm 20 and LLCThrash 25), not a
-     * range any more -- see case 1 in run_interactive_menu(). ===== */
+    /* ===== ProdCons is where the Quick & Dirty range used to end (0-14).
+     * Since v0.9.0 that preset is an explicit list -- 0-4, 6-10, 12-14 plus
+     * WriteStorm (21) and LLCThrash (26), see QD_ORDER[] in case 1 of
+     * run_interactive_menu(). Neither ProdCons nor RowCycle is part of it. ===== */
     { "CCDCross",   "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",   test_ccdcross,     ccdcross_avail },
     /* --- Midfield --- */
     { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict, NULL },
@@ -6971,17 +7000,6 @@ static const struct {
     { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround, NULL },
     { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm,     NULL },
     { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain,  NULL },
-    /* --- New, position still UNMEASURED.
-     * Deliberately appended at the end instead of sorted in: the order has
-     * been based on measured hardness since v0.8.2, and no measurement is
-     * available for this test yet. An estimated place in the middle would
-     * have shifted every subsequent index -- exactly what made the index
-     * shifts of the past expensive.
-     * After the first measurement series it belongs far forward by the
-     * coverage weighting: it is the only test of the suite that produces row
-     * conflicts INSIDE a bank (tRP/tRAS/tRC), and shares that mechanism with
-     * no other. --- */
-    { "RowCycle",   "Same-bank row-conflict cycling (tRP/tRAS/tRC, measured banks)", test_rowcycle, NULL },
 };
 
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
@@ -7120,7 +7138,7 @@ static void print_preset_line(const char *num, const char *name, int ntests,
     else                snprintf(est, sizeof(est), "%.1fh", total_min / 60.0);
 
     if (is_active) printf(COL_PRESET_HL);
-    printf("  [%s] %-18s Est. Time: %-6s Tests %-17s  Time/Test: %3ds  Iterations: %d",
+    printf("  [%s] %-18s Est. Time: %-6s Tests %-21s  Time/Test: %3ds  Iterations: %d",
            num, name, est, test_range, secs, passes);
     if (is_active) printf(COL_RESET);
     printf("\n");
@@ -7154,15 +7172,16 @@ static void format_test_mask(const int *mask, char *buf, size_t buflen)
 static int is_fclk_test(int idx)
 {
     /* v0.8.2: through the resort on a measured basis, from {11,12,13,15,16,17}
-     * to {12,14,15,21,25,28}. The six tests themselves are unchanged, they
-     * are only no longer next to each other -- the fabric tests share one
+     * to {12,14,15,21,25,28}, and with the RowCycle insert of v0.9.1 to
+     * {13,15,16,22,26,29}. The six tests themselves are unchanged, they are
+     * only no longer next to each other -- the fabric tests share one
      * mechanism and therefore fall far apart in the coverage weighting. Still
      * deliberately an explicit list instead of a range check.
-     * Quick & Dirty holds ShareStorm (12) and, since v0.9.0, LLCThrash (25)
+     * Quick & Dirty holds ShareStorm (13) and, since v0.9.0, LLCThrash (26)
      * -- the previously documented rule "exactly the 3 hardest FCLK tests"
      * has been dropped, it never said by what "hardest" is measured. New
      * requirement: at least two. */
-    static const int fclk[] = { 12, 14, 15, 21, 25, 28 };
+    static const int fclk[] = { 13, 15, 16, 22, 26, 29 };
     for (size_t i = 0; i < sizeof(fclk) / sizeof(fclk[0]); i++)
         if (fclk[i] == idx) return 1;
     return 0;
@@ -7282,10 +7301,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
         printf(COL_BOLD "Recommended Tests\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
-        print_preset_line("1", "Quick & Dirty",     15, "0-13,20,25", 120,             2, strcmp(active_preset, "Quick & Dirty") == 0);
+        print_preset_line("1", "Quick & Dirty",     15, "0-4,6-10,12-14,21,26", 120,   2, strcmp(active_preset, "Quick & Dirty") == 0);
         print_preset_line("2", "Standard Test",     30, "0-29",     DEFAULT_TEST_SECS, DEFAULT_PASSES, strcmp(active_preset, "Standard Test") == 0);
         print_preset_line("3", "Overnight Burn-In", 30, "0-29",     180,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
-        print_preset_line("4", "FCLK Tests",         6, "12,14-15,21,25,28", 300,               2, strcmp(active_preset, "FCLK Tests") == 0);
+        print_preset_line("4", "FCLK Tests",         6, "13,15-16,22,26,29", 300,               2, strcmp(active_preset, "FCLK Tests") == 0);
         print_preset_line("5", "Non-FCLK Tests",    24, "all except FCLK",150,               3, strcmp(active_preset, "Non-FCLK Tests") == 0);
         printf("\n");
 
@@ -7311,11 +7330,15 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * order they run.
                  *
                  * NO LONGER the index range 0-14 (v0.8.2 to v0.8.16), hence
-                 * an explicit list -- same reason as is_fclk_test(). Two
+                 * an explicit list -- same reason as is_fclk_test(). The
+                 * indices below are the ones of v0.9.1, which sorted RowCycle
+                 * in at 11 and moved everything from the former 11 on up by
+                 * one; RowCycle itself is NOT part of the preset (one hit in
+                 * 33 full-suite passes is too thin). Two
                  * swaps, both from the errorlog evaluation over 62 runs on
                  * five machines (debug/Verbesserung.txt points 2 and 4):
-                 *   TLBStress (5)  -> WriteStorm (20)
-                 *   ProdCons  (14) -> LLCThrash  (25)
+                 *   TLBStress (5)  -> WriteStorm (21)
+                 *   ProdCons  (15) -> LLCThrash  (26)
                  * TLBStress produced 0 errors in 85 passes across every
                  * machine, mode and version, ProdCons 0 in 43 full-suite
                  * passes -- and ProdCons needs a median of 170 s to its find,
@@ -7325,9 +7348,9 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * fastest. Modelled detection on a faulty machine rises from
                  * 84 % to 91 % at an unchanged 60 minutes.
                  *
-                 * The requirements still hold: two FCLK tests (ShareStorm 12,
-                 * LLCThrash 25) and one tREFI test (RefreshStr 13).
-                 * CCDCross (15) deliberately stays OUT -- on single-CCD CPUs
+                 * The requirements still hold: two FCLK tests (ShareStorm 13,
+                 * LLCThrash 26) and one tREFI test (RefreshStr 14).
+                 * CCDCross (16) deliberately stays OUT -- on single-CCD CPUs
                  * a "quick" preset would otherwise carry a test that only
                  * reports itself unavailable.
                  *
@@ -7381,16 +7404,16 @@ static int run_interactive_menu(int *mem_pct, int *passes,
              * mask below is built from this array so the two cannot drift
              * apart. */
             static const int QD_ORDER[] = {
-                25,  /* LLCThrash   49 % */
-                20,  /* WriteStorm  36 % */
+                26,  /* LLCThrash   49 % */
+                21,  /* WriteStorm  36 % */
                  8,  /* RMWStorm    31 % */
                 10,  /* WrWrStr     30 % */
                  9,  /* TwoLane     26 % */
-                11,  /* FAWStorm    26 % */
-                12,  /* ShareStorm  26 % */
+                12,  /* FAWStorm    26 % */
+                13,  /* ShareStorm  26 % */
                  0,  /* CacheEvict  21 % */
                  6,  /* BitReversal 19 % */
-                13,  /* RefreshStr  18 % */
+                14,  /* RefreshStr  18 % */
                  3,  /* DepChain    16 % */
                  2,  /* RdRdStr     15 % */
                  7,  /* SSOStorm    14 % */
@@ -7443,7 +7466,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Overnight Burn-In";
             continue;
-        case 4: /* The 6 FCLK tests (index 12,14,15,21,25,28, see
+        case 4: /* The 6 FCLK tests (index 13,15,16,22,26,29, see
                  * is_fclk_test() -- no longer contiguous since the v0.8.2
                  * resort), 2 passes.
                  * v0.8.1: CCDCross was added as the sixth and reports SKIP on

@@ -3,6 +3,29 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.1  -  RowCycle: whole chunk, measured position
+--------------------------------------------------------------------------------
+  - RowCycle no longer works in a 64 MiB window but on the whole thread
+    chunk. The reason for fixed windows (repetition rate on the same cells)
+    does not apply to it, the one window test that gets its repetition rate
+    from 3072 rounds on the same measured bank set instead. Measured A/B:
+    identical bandwidth (8.7 GB/s), identical separation in the bank set
+    search, but 116672 instead of 16384 pages per search.
+  - RowCycle sorted in from index 29 to 11. It only sat at the end because
+    v0.8.8 appended it unmeasured; measured are 255 million row activations
+    per second and 62.8 ns per access and thread - second in the suite on
+    the activation axis, at a coverage uniqueness of 1.0 as the only
+    same-bank test. Everything from the former index 11 on moves up by one;
+    logs and CSVs carry the test name and stay comparable.
+  - FCLK list, Quick & Dirty list and the index display of the preset lines
+    moved along. Fixed on the way: the Q&D line had shown "0-13,20,25" since
+    v0.9.0 and thereby counted TLBStress, which is not in the preset at all.
+  - Comment on the tREFI probing corrected: RefreshStr waits at 10-23 us
+    (32768/46707/65535 nCK converted with 5600-6400 MT/s), not at the 15-27
+    us stated there - those dated from the time when 4800 MT/s was still in
+    the fallback ladder.
+
+--------------------------------------------------------------------------------
 v0.9.0  -  Quick & Dirty staffed and ordered by detection rate
 --------------------------------------------------------------------------------
   - Quick & Dirty swaps two tests: TLBStress (5) out, WriteStorm (20) in;
