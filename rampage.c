@@ -2022,10 +2022,12 @@ static void print_dq_analysis(void)
     unsigned used = 0, skipped = 0;
     unsigned single_bit = 0, multi_bit = 0;
     unsigned one_lane = 0, to_zero = 0, to_one = 0;
+    unsigned dbi_inv = 0;                   /* whole byte lanes inverted   */
 
     for (unsigned i = 0; i < g_errlog_idx; i++) {
         uint64_t x = g_errlog[i].expected ^ g_errlog[i].actual;
         unsigned lanes_hit = 0, nbits = 0, last_lane = 0;
+        unsigned inv_bytes = 0;
         int      seen_lane[4] = { 0, 0, 0, 0 };
 
         if (g_errlog[i].exp_reconstructed) { skipped++; continue; }
@@ -2034,8 +2036,10 @@ static void print_dq_analysis(void)
 
         for (unsigned b = 0; b < 8; b++) {
             if (((x >> (8 * b)) & 0xFF) == 0) continue;
+            if (((x >> (8 * b)) & 0xFF) == 0xFF) inv_bytes++;
             if (!seen_lane[b % 4]) { seen_lane[b % 4] = 1; lane[b % 4]++; }
         }
+        if (inv_bytes) dbi_inv++;
         for (unsigned b = 0; b < 4; b++)
             if (seen_lane[b]) { lanes_hit++; last_lane = b; }
         if (lanes_hit == 1) one_lane++;
@@ -2094,6 +2098,19 @@ static void print_dq_analysis(void)
                  single_bit, multi_bit, to_zero, to_one);
         dq_print("    Confinement :  %u/%u error(s) inside a single byte lane\n",
                  one_lane, used);
+        /* v0.9.2: an XOR of exactly 0xFF on one byte is the write-DBI
+         * signature. DBI transmits a byte inverted whenever more than four of
+         * its eight bits are 0 and marks that in a flag bit; if the flag is
+         * misread, the receiver inverts a byte that was meant to stay as it
+         * is -- eight flips at once, all in one lane, and not a crosstalk or
+         * timing shape. Measured on the 8700F of colleague 3 on 07.09.2026:
+         * one of eight errors, and it appeared under SSOStorm, whose patterns
+         * sit on exactly that decision threshold (four 1s per byte) since
+         * v0.8.16. Only reported when it occurs; a random byte hits 0xFF with
+         * probability 1/256, so a single occurrence is a hint, not proof. */
+        if (dbi_inv)
+            dq_print("    DBI inverts :  %u/%u error(s) invert a complete byte"
+                     " (write-DBI decode)\n", dbi_inv, used);
 
         /* Verdict. Deliberately only from a sample size where a lane
          * distribution can be told apart from chance -- with four lanes,
@@ -7734,7 +7751,15 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             /* Sorted by measured detection rate per 120 s pass, highest
              * first. The set is the same 15 tests as QD_ORDER lists; the
              * mask below is built from this array so the two cannot drift
-             * apart. */
+             * apart.
+             *
+             * SSOStorm's 14 % is a LOWER BOUND, measured before v0.8.16 when
+             * DBI neutralised its patterns. Counter-measurement of 07.09.2026
+             * (8700F of colleague 3, 3 x 150 s against WriteStorm): an error
+             * in 3 of 3 passes, on a profile where SSOStorm stood at 0/9 with
+             * the old patterns. Three passes on one machine are not a rate,
+             * so the position stays until the corpus carries it -- but do not
+             * read the 14 % as current. */
             static const int QD_ORDER[] = {
                 26,  /* LLCThrash   49 % */
                 21,  /* WriteStorm  36 % */
