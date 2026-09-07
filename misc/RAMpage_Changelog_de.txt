@@ -3,8 +3,29 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.9.2  -  HammerStorm auf gemessene Bank-Sets
+v0.9.2  -  Gemessene Bank-Sets: HammerStorm und ActStorm (frueher Hammer)
 --------------------------------------------------------------------------------
+  - Hammer (23) heisst jetzt ActStorm und ist umgebaut. Der alte Test war
+    wirkungslos: gemessen lagen ~95 % seines Victim-Bereichs in einer
+    ANDEREN Bank als die Aggressoren, die restlichen 3,3-4,4 % entsprachen
+    exakt der Grundrate beliebiger Offsets - keine Anreicherung, kein
+    Disturbance-Mechanismus. Passend dazu 0 Fehler in 42 Voll-Suite-Paessen
+    auf fuenf Maschinen.
+  - Ein echter Double-Sided-Hammer ist nicht baubar: der Latenzkanal trennt
+    "andere Bank" von "gleiche Bank, andere Row", sagt aber nichts ueber die
+    REIHENFOLGE der Rows; die Rekonstruktion ueber Huge-Page-Adressen ergab
+    inkonsistente Ergebnisse. Dazu haben DDR5-Module On-Die-ECC und TRR.
+    ActStorm laesst den Disturbance-Anspruch daher fallen und macht das,
+    was messbar ist: zwei Lines eines GEMESSENEN Bank-Sets haemmern, also
+    jeder Puls ein Precharge + Activate derselben Bank, und die uebrigen
+    Set-Lines verifizieren - Zellen, die garantiert in der gehaemmerten
+    Bank liegen. Gemessen 95-100 % der Victim-Lines in der Aggressor-Bank
+    gegen 0 von 32 bei der alten Geometrie.
+  - Niedrige Bandbreite (1,8 statt 5,2 GB/s) ist gewollt: die
+    Verifikationsflaeche ist klein und gezielt statt gross und wirkungslos.
+    Wie bei FAWStorm, RowCycle und RefreshStr zaehlt die Aktivierungsrate,
+    nicht GB/s. Index 23 bleibt - die Haertesortierung von v0.8.2 ist fuer
+    den umgebauten Test ungemessen.
   - HammerStorms Aggressorpaar wird jetzt gemessen (bankset_discover()) statt
     aus dem geratenen Abstand r/r+2 genommen. Die DRAM_ROW-Annahme ist am
     03.09. widerlegt worden: ~95 % der so erreichten Adressen liegen in einer

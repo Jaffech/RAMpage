@@ -3,8 +3,28 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.9.2  -  HammerStorm on measured bank sets
+v0.9.2  -  Measured bank sets: HammerStorm and ActStorm (formerly Hammer)
 --------------------------------------------------------------------------------
+  - Hammer (23) is now called ActStorm and has been rebuilt. The old test was
+    ineffective: measured, ~95 % of its victim area sat in a DIFFERENT bank
+    than the aggressors, and the remaining 3.3-4.4 % matched the base rate of
+    arbitrary offsets exactly - no enrichment, no disturbance mechanism. The
+    corpus agrees: 0 errors in 42 full-suite passes across five machines.
+  - A real double-sided hammer cannot be built: the latency channel separates
+    "other bank" from "same bank, other row" but says nothing about the ORDER
+    of rows, and reconstructing that from huge page addresses gave
+    inconsistent results. On top of that DDR5 modules have on-die ECC and
+    TRR. ActStorm therefore drops the disturbance claim and does what is
+    measurable: hammer two lines of a MEASURED bank set, so every pulse forces
+    precharge + activate on the same bank, and verify the remaining set lines
+    - cells guaranteed to sit in the bank being pounded. Measured 95-100 % of
+    the victim lines in the aggressors' bank against 0 of 32 with the old
+    geometry.
+  - The low bandwidth (1.8 instead of 5.2 GB/s) is intended: the verification
+    area is small and targeted instead of large and ineffective. As with
+    FAWStorm, RowCycle and RefreshStr the figure of merit is the activation
+    rate, not GB/s. Index 23 stays - the v0.8.2 hardness ordering has not been
+    measured for the rebuilt test.
   - HammerStorm's aggressor pair is now measured (bankset_discover()) instead
     of taken from the guessed distance r/r+2. The DRAM_ROW assumption was
     disproved on 03.09.: ~95 % of the addresses reached that way sit in a

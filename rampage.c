@@ -1681,7 +1681,8 @@ static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
 /* Likely cause + possible fix per test - a mirror of the README table "What
  * the test name reveals about an error", so that it no longer has to be
  * looked up manually. Exact string comparison (no prefix heuristic), since
- * e.g. "Hammer" would otherwise wrongly match "HammerStorm". Sub-variants
+ * e.g. "SSO" would otherwise wrongly match all four SSOStorm phases.
+ * Sub-variants
  * (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) are therefore listed explicitly
  * instead of derived via a prefix.
  *
@@ -1823,9 +1824,9 @@ static const DiagEntry DIAGNOSIS[] = {
     { "TwoLaneSwLo",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "Align sub-channel timings",
                        "Slightly raise VDDQ/VDDIO_MEM", "" },
-    { "Hammer",       "Refresh marginal (retention) under isolated hammering",
-                       "tREFI -5000",
-                       "", "Lower RAM temperature (airflow)" },
+    { "ActStorm",     "Row cycle marginal in one bank - sense amp/charge restore under maximum activate rate",
+                       "tRP +2, tRAS +2, tRC +2",
+                       "Slightly raise VPP/VDD", "" },
     { "Random",       "General data corruption, broad timing spectrum",
                        "Loosen primary timings and retest individual tests",
                        "Slightly raise VDD/VDDQ", "" },
@@ -2522,81 +2523,187 @@ random_done:;
     return err;
 }
 
-/* --- 6. Row Hammer -------------------------------------------------------- */
-static uint64_t test_rowhammer(ThreadCtx *ctx)
+/* --- 6. ActStorm (up to v0.9.2: "Hammer") ---------------------------------
+ * Maximum activate/precharge load on ONE measured bank, plus verification of
+ * the cells sitting in exactly that bank.
+ *
+ * Why the test was rebuilt: until v0.9.2 this was a row hammer -- aggressors
+ * at r and r+2, victim at r+1, all derived from DRAM_ROW. That geometry was
+ * measured on 03.09.2026 (debug/row_span_probe.c) and does not hold: ~95 % of
+ * the victim area sits in a DIFFERENT bank than the aggressors, and the
+ * remaining 3.3-4.4 % match the base rate of arbitrary offsets exactly -- no
+ * enrichment at all. The aggressors could not physically act on the victim
+ * cells, and the corpus agrees: 0 errors in 42 full-suite passes across five
+ * machines, while even marginal tests found something there.
+ *
+ * A real double-sided hammer would need the victim in the row BETWEEN the two
+ * aggressors. The latency channel cannot deliver that -- it separates "other
+ * bank" from "same bank, other row", but says nothing about the ORDER of
+ * rows. Measured on 07.09.2026 (debug/row_neighbor_probe.c): reconstructing
+ * row adjacency from addresses inside a huge page gives inconsistent results
+ * (one base shows the expected distance profile, others show none at all).
+ * On top of that, DDR5 has on-die ECC and TRR/RFM, so even a perfect hammer
+ * would rarely produce a visible flip -- and RAM overclocking fails through
+ * timing marginality, not through disturbance. The whole corpus agrees:
+ * practically every error hangs on a DQ line or a timing.
+ *
+ * So the test drops the disturbance claim and keeps what is real and
+ * measurable: it hammers two lines of a MEASURED bank set, so every pulse
+ * forces precharge + activate on the same bank, and it verifies the other
+ * lines of that set -- cells that are guaranteed to sit in the bank being
+ * pounded. Stresses tRC/tRP/tRAS at the highest repetition rate the suite
+ * reaches on one bank.
+ *
+ * Distinction from RowCycle (11), which uses the same search: RowCycle
+ * rotates through its whole set and verifies on every round -- timing focus,
+ * many rows, few pulses each. ActStorm stays on ONE row pair and drives the
+ * activation rate there to the maximum, then checks the neighbours in the
+ * bank. Sense-amp and charge-restore focus, one row pair, many pulses.
+ *
+ * Measured on the 9800X3D (07.09.2026, median of 256 against a bulk level
+ * from the same run): 95-100 % of the victim lines sit in the aggressors'
+ * bank, in four of four runs. The old r+1 geometry measured 0 of 32 in the
+ * same runs. That is the exact reversal of the 03.09. finding and the point
+ * of the whole rebuild.
+ *
+ * Bandwidth is low by construction (1.8 GB/s against 5.2 GB/s of the old
+ * Hammer): the verification area is deliberately small and targeted instead
+ * of large and ineffective. As with FAWStorm, RowCycle and RefreshStr the
+ * figure of merit is the activation rate, not GB/s.
+ * ---------------------------------------------------------------------- */
+
+/* Aggressor pairs worked through per search. The search costs about 30000
+ * DRAM accesses, one pulse round HAMMER_REPS/10 * 2 = 100000 -- so a single
+ * pair per search would already keep the measurement below a tenth of the
+ * time. Several pairs push it further down and, more importantly, give every
+ * line of the set its turn as an aggressor and as a victim. */
+#define ACTSTORM_PAIRS   6
+
+static uint64_t test_actstorm(ThreadCtx *ctx)
 {
-    /* v5.0: fixed STRESS_WINDOW_BYTES window instead of a sweep through
-     * ctx->size (see the comment at the constant) - considerably higher
-     * repetition rate per row within test_secs. */
+    /* Window kept from the old Hammer (v5.0): the search runs inside it, and
+     * a smaller window means the bank sets of successive iterations lie
+     * closer together -- repetition on the same cells is what makes marginal
+     * timings visible. Coverage across the whole buffer comes from new
+     * windows per pass, as everywhere else. */
     size_t win_off, win_size;
     compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint8_t *wbuf = ctx->buf + win_off;
-    size_t   rows = win_size / DRAM_ROW;
     uint64_t err  = 0, iter = 0;
+    uint8_t *set[BANKSET_MAX];
 
-    if (rows < 3) { ctx->errors += err; return err; }
+    /* Align to a cache line: a line spread over two cache lines would hit two
+     * banks instead of one, and the whole point here is that it does not. */
+    {
+        size_t adj = (size_t)(-(uintptr_t)wbuf) & (CACHE_LINE - 1);
+        if (adj >= win_size) { ctx->errors += err; return err; }
+        wbuf     += adj;
+        win_size -= adj;
+    }
+
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+    size_t pages = win_size / PAGE_BYTES;
+    if (pages < 8) { ctx->errors += err; return err; }
 
     do {
-        size_t start = (iter * 3) % (rows - 2);
+        uint64_t seed = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
+                                  ^ ((uint64_t)ctx->thread_id << 40);
         uint64_t bytes_iter = 0;
-        for (size_t r = start; r + 2 < rows && !g_stop; r++) {
-            /* Check deadline between rows - avoids overshooting by minutes.
-             * Bugfix: bytes_iter already counts the bytes really read/
-             * written in this (incomplete) sweep - add it to g_bytes_done
-             * before the early exit, otherwise the work performed is lost
-             * without a trace. With short test times (time/test not enough
-             * for a complete sweep through the stress window) g_bytes_done
-             * stayed at exactly 0 because of this -> Hammer showed 0.0 GB/s
-             * instead of the bandwidth actually achieved. */
-            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto hammer_done;
+        /* Solid patterns and their inverse: all cells of a row are restored
+         * in the same direction at the same time, which maximizes the ACT
+         * current drawn from VPP. Alternating per iteration, so every address
+         * sees both polarities. */
+        uint64_t vict_pat = (iter & 1) ? 0x0000000000000000ULL
+                                       : 0xFFFFFFFFFFFFFFFFULL;
+        uint64_t agg_pat  = ~vict_pat;
+
+        size_t   base_page = (size_t)(mix64(seed) % (uint64_t)pages);
+        size_t   page_off  = (size_t)(mix64(seed ^ 0x5A5AULL)
+                                      % (uint64_t)(PAGE_BYTES / CACHE_LINE))
+                             * CACHE_LINE;
+        uint8_t *base = wbuf + base_page * PAGE_BYTES + page_off;
+
+        int nset = bankset_discover(wbuf, win_size, base, set, BANKSET_MAX,
+                                    seed, ctx, &bytes_iter);
+        /* Two aggressors plus at least one victim. Below that the iteration
+         * has nothing to do -- do not spin, leave. */
+        if (nset < 3) {
+            __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+            goto actstorm_done;
+        }
+
+        for (int pair = 0; pair < ACTSTORM_PAIRS && !g_stop; pair++) {
+            int a1 = (int)((iter * ACTSTORM_PAIRS + (uint64_t)pair) % (uint64_t)nset);
+            int a2 = (a1 + 1) % nset;
+            volatile uint64_t *agg1 = (volatile uint64_t *)set[a1];
+            volatile uint64_t *agg2 = (volatile uint64_t *)set[a2];
+
+            /* Victims: every line of the set that is not an aggressor. They
+             * share the aggressors' bank by measurement -- that is the whole
+             * difference to the old geometry, where ~95 % of the victim area
+             * sat in some other bank. */
+            for (int k = 0; k < nset; k++) {
+                if (k == a1 || k == a2) continue;
+                uint64_t *line = (uint64_t *)set[k];
+                for (size_t w = 0; w < CL_WORDS; w++) line[w] = vict_pat;
+                bytes_iter += CACHE_LINE;
             }
-
-            volatile uint64_t *agg1 = (uint64_t *)(wbuf + r       * DRAM_ROW);
-            volatile uint64_t *vict = (uint64_t *)(wbuf + (r+1)   * DRAM_ROW);
-            volatile uint64_t *agg2 = (uint64_t *)(wbuf + (r+2)   * DRAM_ROW);
-            size_t words = DRAM_ROW / sizeof(uint64_t);
-
-            for (size_t i = 0; i < words; i++) vict[i] = 0xFFFFFFFFFFFFFFFFULL;
+            for (int k = 0; k < nset; k++) {
+                if (k == a1 || k == a2) continue;
+                _mm_clflush(set[k]);
+            }
+            /* Aggressors get the inverse pattern: the bitlines then have to
+             * swing the other way on every activate. */
+            for (size_t w = 0; w < CL_WORDS; w++) {
+                agg1[w] = agg_pat;
+                agg2[w] = agg_pat;
+            }
+            bytes_iter += 2 * CACHE_LINE;
             _mm_mfence();
-            /* Evict the victim row from the cache before hammering. Without
-             * this flush the 4 KiB stay in L1/L2 as dirty lines (the
-             * hammering only touches 2 lines and does not evict them), and
-             * the verification further below reads back the cache copy
-             * instead of the DRAM cell. A bit flip in the cell would thus be
-             * invisible. Measured: unflushed 2.65 ns/line after 50000 hammer
-             * reps, DRAM reference 7.37 ns/line. */
-            flush_buffer((const uint8_t *)vict, DRAM_ROW);
+
             for (int h = 0; h < HAMMER_REPS / 10; h++) {
-                _mm_clflush((void*)agg1);
-                _mm_clflush((void*)agg2);
+                /* Mid-loop deadline check, masked: a single pulse is far too
+                 * short for a clock_gettime() call of its own. 0x3FF = every
+                 * 1024 pulses. The bytes counted so far are booked before
+                 * every exit -- see the Hammer bandwidth bug (v0.5.15). */
+                if ((h & 0x3FF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    bytes_iter += 2ULL * CACHE_LINE * (uint64_t)h;
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter,
+                                       __ATOMIC_RELAXED);
+                    goto actstorm_done;
+                }
+                _mm_clflush((void *)agg1);
+                _mm_clflush((void *)agg2);
                 _mm_mfence();
                 (void)*agg1; (void)*agg2;
                 _mm_mfence();
             }
-            for (size_t i = 0; i < words && !g_stop; i++) {
-                if (vict[i] != 0xFFFFFFFFFFFFFFFFULL) {
-                    log_error(ctx->thread_id, "Hammer",
-                              (uint64_t)((uint8_t*)vict - ctx->buf) + i*8,
-                              0xFFFFFFFFFFFFFFFFULL, vict[i]);
-                    err++;
+            /* D-19: every pulse fetches a full 64-byte line from DRAM, not
+             * just the 8 bytes read. */
+            bytes_iter += 2ULL * CACHE_LINE * (HAMMER_REPS / 10);
+
+            for (int k = 0; k < nset && !g_stop; k++) {
+                if (k == a1 || k == a2) continue;
+                volatile uint64_t *line = (volatile uint64_t *)set[k];
+                for (size_t w = 0; w < CL_WORDS; w++) {
+                    uint64_t got = line[w];
+                    if (got != vict_pat) {
+                        log_error(ctx->thread_id, "ActStorm",
+                                  (uint64_t)(set[k] - ctx->buf) + w * 8,
+                                  vict_pat, got);
+                        err++;
+                    }
                 }
+                bytes_iter += CACHE_LINE;
             }
-            /* Victim write + victim verify read (full row scan) plus the actual
-             * hammer pulses. D-19: every pulse (clflush + read on agg1/agg2)
-             * fetches a full 64-byte cache line from DRAM, not just the 8
-             * bytes read - previously accounted as 8 bytes/pulse, a factor
-             * of 8 too low. Purely cosmetic (display/CSV), no change to test
-             * logic or error detection. */
-            bytes_iter += 2ULL * DRAM_ROW
-                        + 2ULL * CACHE_LINE * (HAMMER_REPS / 10);
         }
+
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-hammer_done:;
+actstorm_done:;
 
     ctx->errors += err;
     return err;
@@ -7214,7 +7321,7 @@ static const struct {
      * Hammer produces hardly any bus load (latency and uncore power at idle
      * level), which is right for a targeted row hammer on a few rows - its
      * effect lies in activations per row, not in bus load. --- */
-    { "Hammer",     "Row-Hammer aggressor stress",                                test_rowhammer,    NULL },
+    { "ActStorm",   "Maximum activate rate on a measured bank + verify",          test_actstorm,     NULL },
     { "SoakRetain", "Multi-second retention soak (tREFI margin, weak cells)",     test_soakretain,   NULL },
     { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm,  NULL },
     /* --- Weak AND redundantly covered: candidates if Standard and

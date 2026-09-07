@@ -127,7 +127,7 @@ einer Loaded-Latency-Sonde, Miss-Queue-Belegung, Store-Queue-Sättigung und
 Uncore-Leistung. Sortiert wird nach gemessener Last, gewichtet damit, wie
 einzigartig ein Test seinen Fehlermechanismus abdeckt — ein Test, der als
 einziger an einen Mechanismus herankommt, steht vor dem vierten Test derselben
-Sorte. Drei Tests (SSOStorm, LoadStep, Hammer) stehen höher, als ihre Zahlen
+Sorte. Drei Tests (SSOStorm, LoadStep, ActStorm) stehen höher, als ihre Zahlen
 allein hergeben, weil ihre Belastung für keinen verfügbaren Zähler sichtbar ist.
 
 | #  | Name        | Was wird getestet |
@@ -155,7 +155,7 @@ allein hergeben, weil ihre Belastung für keinen verfügbaren Zähler sichtbar i
 | 20 | RowCross    | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
 | 21 | WriteStorm  | NT-Store Write-Queue-Flood — tWR unter maximalem Schreibdruck |
 | 22 | FabricFld   | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK) |
-| 23 | Hammer      | Isolierter Row-Hammer-Aggressor-Stress — Refresh-Marginals ohne anderen Traffic |
+| 23 | ActStorm    | Maximale Activate-/Precharge-Rate auf einer GEMESSENEN Bank, plus Verifikation der Zellen dieser Bank |
 | 24 | SoakRetain  | Retention-Soak über Sekunden — schwache Zellen, die erst weit nach einem tREFI-Fenster kippen |
 | 25 | HammerStorm | Row-Konflikte auf gemessenem Bank-Set + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
 | 26 | LLCThrash   | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
@@ -279,7 +279,7 @@ Test bisher kein Vorschlag in dieser Kategorie.
 | 20 | RowCross    | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_S/tRRD_L +2, ggf. tFAW +8 | - | - |
 | 21 | WriteStorm  | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6 | - | - |
 | 22 | FabricFld   | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
-| 23 | Hammer      | Refresh-Marginal (Retention) unter isoliertem Hammering | tREFI -5000 | - | RAM-Temperatur senken (Airflow) |
+| 23 | ActStorm    | Row-Cycle-Marginal in einer Bank — Sense-Amp/Charge-Restore bei maximaler Activate-Rate | tRP +2, tRAS +2, tRC +2 | VPP/VDD leicht anheben | - |
 | 24 | SoakRetain  | Retention über Sekunden — tREFI zu weit gedehnt für die schwächsten Zellen | tREFI -10000 (oder zurück auf 32768) | VDD +0.02V | RAM-Temperatur senken (Airflow) |
 | 25 | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +2 und tFAW +8 | - | - |
 | 26 | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz |
@@ -315,10 +315,10 @@ Test bisher kein Vorschlag in dieser Kategorie.
 - **Windows:** das Programm fordert automatisch per UAC-Prompt
   Administratorrechte an (größerer nutzbarer Puffer). Ohne
   Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-Annahme
-  (`DRAM_ROW`), auf die Hammer/BankConfl/RowCross setzen,
+  (`DRAM_ROW`), auf die BankConfl/RowCross setzen,
   nicht so zuverlässig wie unter Linux — Testtiefe ist ansonsten
-  identisch. RowCycle (11) und HammerStorm (25) sind davon nicht
-  betroffen: sie nehmen kein Adress-Mapping an, sondern messen, welche
+  identisch. RowCycle (11), ActStorm (23) und HammerStorm (25) sind davon
+  nicht betroffen: sie nehmen kein Adress-Mapping an, sondern messen, welche
   Adressen tatsächlich dieselbe Bank treffen (Row-Conflict-Latenzkanal),
   und arbeiten auf beiden Plattformen gleich.
 
