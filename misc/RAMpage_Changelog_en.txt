@@ -23,6 +23,14 @@ v0.9.2  -  HammerStorm on measured bank sets
     13 hammered pairs are real row conflicts against 0 of 32 with the old
     geometry, pulse rate 33.3-34.3 M against 40.1-40.7 M (-17 %, every pulse
     now costs the precharge). With 8 threads -6.2 % in 3 of 3 runs.
+  - HammerStorm's bank set searches are serialised, and no aggressor starts
+    before every thread has measured. With 16 threads the search previously
+    verified in only 5-7 of 16 threads: all of them measure at the same time,
+    and whoever finishes first is already hammering while the rest still
+    measure. Measured 13/11/10 of 16 instead of 15/7/5, pulse rate -5.1 %
+    against the old geometry instead of -1.4 %. Costs 53-58 ms per test
+    invocation. Deliberately a mutex plus a counter with a timeout, not a
+    pthread_barrier - that one blocks on a wrong participant count.
   - Affects RowCycle as well: it uses the same search and therefore also gets
     verified bank sets now. Hammer, BankConfl and RowCross keep guessing their
     address distances.

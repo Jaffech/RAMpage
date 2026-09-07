@@ -2265,6 +2265,31 @@ static void print_progress(int pass, int total_passes, const char *test,
  * are 4096 is a coincidence. */
 #define PAGE_BYTES              4096
 
+/* v0.9.2: the searches of the framework threads are serialised. Measured
+ * with 16 threads, the verification succeeded in only 5-7 of 16 threads in
+ * two of three runs -- all threads measure at the same time, and whoever
+ * finishes first is already hammering while the rest still measure, which
+ * pushes the bulk from 423 to 517 ticks and buries the signal. The search
+ * runs once per test invocation, so serialising it costs 16 * ~10 ms against
+ * 150 s of test time.
+ * Deliberately a mutex, not a barrier: a barrier waits for a participant
+ * count, and exactly that has already gone wrong once (see the comment at
+ * test_sharingstorm()). A mutex cannot deadlock on a miscounted thread. */
+static pthread_mutex_t g_bankset_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Second half of the same problem: serialising alone was not enough
+ * (measured 13/10/9 of 16 threads verified, against 15/7/5 without). Whoever
+ * finishes first starts hammering immediately and spoils the measurement for
+ * everyone behind. This counter therefore holds the aggressors back until
+ * the last thread has measured. Reset once per test invocation in the driver,
+ * right next to g_bytes_done.
+ * The wait has a timeout and is NOT a pthread_barrier: a barrier blocks
+ * forever on a wrong participant count, and that has already happened once
+ * (see the comment at test_sharingstorm()). Here a miscount costs at most
+ * BANKSET_GATE_MS, after which everyone simply carries on. */
+static volatile int g_bankset_gate = 0;
+#define BANKSET_GATE_MS  2000
+
 #define BANKSET_PROBE_PAGES     768   /* candidates per search run           */
 #define BANKSET_COARSE          9     /* samples per candidate, stage 1      */
 #define BANKSET_FINE            65    /* samples per shortlist entry, stage 2 */
@@ -3095,7 +3120,12 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
      * and therefore a different bank set. */
     {
         size_t agg_pages = hctx.size / PAGE_BYTES;
-        if (agg_pages >= 8) {
+        /* Do not queue up on the lock if the test is over anyway -- the
+         * search would only abort inside itself, and the wait would eat the
+         * time of the threads behind us. */
+        if (agg_pages >= 8 &&
+            !(ctx->use_deadline && deadline_passed(&ctx->deadline))) {
+            pthread_mutex_lock(&g_bankset_lock);
             uint64_t bs_seed = mix64(ctx->seed ^ 0x9F3B17C5E20A4D61ULL);
             size_t   bp = (size_t)(mix64(bs_seed) % (uint64_t)agg_pages);
             size_t   po = (size_t)(mix64(bs_seed ^ 0x5A5AULL)
@@ -3112,6 +3142,24 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
             hctx.set[0] = base;
             hctx.nset   = n + 1;
             __atomic_fetch_add(&g_bytes_done, bs_bytes, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&g_bankset_lock);
+        }
+    }
+
+    /* Wait until every thread has measured -- see g_bankset_gate. Counted up
+     * on EVERY path, including the ones that skipped the search, otherwise
+     * the others would sit here until the timeout. */
+    {
+        __atomic_fetch_add(&g_bankset_gate, 1, __ATOMIC_RELAXED);
+        int    target = (g_nthreads > 0) ? g_nthreads : 1;
+        double t_gate = now_secs();
+        while (__atomic_load_n(&g_bankset_gate, __ATOMIC_RELAXED) < target) {
+            if (g_stop || (ctx->use_deadline && deadline_passed(&ctx->deadline)))
+                break;
+            if ((now_secs() - t_gate) * 1000.0 >= BANKSET_GATE_MS)
+                break;
+            usleep(1000);   /* sleep, do not spin: the measuring threads
+                             * need the CPU more than we do */
         }
     }
 
@@ -8209,6 +8257,8 @@ int main(int argc, char **argv)
 
             __atomic_store_n(&g_iter_done, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bytes_done, 0, __ATOMIC_RELAXED);
+            /* HammerStorm's measurement gate, see g_bankset_gate */
+            __atomic_store_n(&g_bankset_gate, 0, __ATOMIC_RELAXED);
             uint64_t errors_before_test = g_errors;
 
             double   t0            = now_secs();

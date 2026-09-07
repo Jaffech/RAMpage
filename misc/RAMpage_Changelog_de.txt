@@ -24,6 +24,14 @@ v0.9.2  -  HammerStorm auf gemessene Bank-Sets
     alten Geometrie, Pulsrate 33,3-34,3 Mio. gegen 40,1-40,7 Mio. (-17 %,
     jeder Puls kostet jetzt das Precharge). Mit 8 Threads -6,2 % in 3 von 3
     Laeufen.
+  - HammerStorms Bank-Set-Suchen laufen serialisiert und kein Aggressor
+    startet, bevor alle Threads gemessen haben. Mit 16 Threads verifizierte
+    die Suche vorher nur in 5-7 von 16 Threads: alle messen gleichzeitig,
+    und wer zuerst fertig ist, haemmert bereits waehrend die anderen noch
+    messen. Gemessen 13/11/10 von 16 statt 15/7/5, Pulsrate -5,1 % gegen die
+    alte Geometrie statt -1,4 %. Kosten 53-58 ms je Testaufruf. Bewusst
+    Mutex plus Zaehler mit Timeout, keine pthread_barrier - die blockiert
+    bei falscher Teilnehmerzahl.
   - Betrifft RowCycle mit: er nutzt dieselbe Suche und bekommt damit
     ebenfalls gepruefte Bank-Sets. Hammer, BankConfl und RowCross raten ihre
     Adressabstaende weiter.
