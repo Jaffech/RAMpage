@@ -44,7 +44,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.1"
+#define RAMPAGE_VERSION "0.9.2"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -2199,6 +2199,248 @@ static void print_progress(int pass, int total_passes, const char *test,
     pthread_mutex_unlock(&g_mutex);
 }
 
+/* --- Bank set detection via a latency side channel -------------------------
+ * All previous row/bank tests guess which addresses hit the same bank: they
+ * assume a fixed multiple of DRAM_ROW as the distance. That assumption does
+ * not hold on a real AM5 system, for three independent reasons:
+ *   - Without huge pages (on Windows they do not exist at all without
+ *     SeLockMemoryPrivilege, see ram_alloc_buffer()) physical adjacency is
+ *     only guaranteed within a 4 KiB page. Every distance >= 4 KiB lands in
+ *     an arbitrary physical frame.
+ *   - Zen 4/5 XOR-hashes the CS/bank bits across many address bits. A fixed
+ *     power-of-two distance therefore does not reliably hit the same bank
+ *     even WITH huge pages -- that is exactly what the hashing is for.
+ *   - DRAM_ROW (4096) is the row size of ONE subchannel. With two
+ *     interleaved subchannels a row spans 8 KiB of physical address space,
+ *     with four (two populated channels) 16 KiB.
+ * Consequence: the accesses spread practically uniformly over all bank
+ * instances. At 1x32 GiB dual rank (2 subchannels x 2 ranks x 32 banks =
+ * 128 instances) two consecutive accesses hit the same bank with a chance of
+ * ~1/128. But tRP, tRAS and tRC are without exception same-bank timings --
+ * they are never stressed this way.
+ *
+ * These functions instead determine at runtime WHICH addresses actually hit
+ * the same bank, via the row conflict latency channel (the standard method
+ * from the rowhammer literature, among others Drammer/TRRespass): two cache
+ * lines are evicted and read immediately one after the other. If they lie in
+ * different banks, both activates overlap and the total latency is roughly
+ * that of a single access. If they lie in the SAME bank at different rows,
+ * the controller has to serialize: ACT/RD/PRE/ACT/RD. The difference is
+ * measurable via rdtsc, without any knowledge of the address mapping and
+ * without huge pages.
+ *
+ * Three deliberate decisions against measurement noise (all threads measure
+ * at the same time, and the contention on the same channel is considerable):
+ *   - Per candidate the MEDIAN over several samples counts, not the mean and
+ *     (v0.9.2) no longer the minimum. Up to v0.9.1 the minimum was used, with
+ *     the argument that foreign load only ever lengthens a measurement. It
+ *     does -- but the minimum is precisely the case in which the controller
+ *     reordered the conflict away, so it hides the very signal being looked
+ *     for. Measured for debug/row_span_probe.c: minimum 329 against 329
+ *     ticks (no separation at all), median 376 against 564.
+ *   - Two stages: a cheap median over few samples ranks all candidates, and
+ *     only the shortlist is measured again with many samples. That keeps the
+ *     cost in the order of the old search while the ranking rests on the
+ *     discriminating statistic.
+ *   - The surviving candidates must clear a level that is MEASURED in the
+ *     same run (median of all candidates = the bulk, i.e. "different bank"),
+ *     not an absolute tick count -- that depends on clock, speed grade and
+ *     foreign load, the relative distance does not. Rank alone is not enough:
+ *     taking the 32 slowest out of 768 noisy measurements yields
+ *     above-average values even without any real signal (selection bias).
+ *     Measured on the 9800X3D before this change: of the 32 lines chosen by
+ *     rank, about a third were real bank partners and two thirds noise.
+ *   - If fewer than two candidates clear the level, the old rank-based
+ *     selection is returned unchanged. Never worse than before, and callers
+ *     that need at least two entries (RowCycle) keep running.
+ * If the measurement finds nothing usable (emulation, VM, extreme foreign
+ * load), the selection at worst yields a random set of addresses -- which is
+ * exactly what the guessed stride already yielded before. A regression is
+ * therefore impossible, and so is a false positive: error detection depends
+ * solely on the data comparison, never on the latency. */
+
+/* OS page granularity. Deliberately NOT DRAM_ROW: that is the (assumed)
+ * DRAM row size, whereas this is the only size within which physical
+ * contiguity is guaranteed at all without huge pages. That both currently
+ * are 4096 is a coincidence. */
+#define PAGE_BYTES              4096
+
+#define BANKSET_PROBE_PAGES     768   /* candidates per search run           */
+#define BANKSET_COARSE          9     /* samples per candidate, stage 1      */
+#define BANKSET_FINE            65    /* samples per shortlist entry, stage 2 */
+#define BANKSET_MAX             32    /* addresses per bank set              */
+#define BANKSET_SHORTLIST       128   /* candidates that reach stage 2       */
+
+/* Measures the latency of an evicted access pair a/b. Returns TSC ticks, the
+ * median over `samples` samples (at most BANKSET_FINE). */
+static uint64_t bankset_probe(const volatile uint64_t *a,
+                              const volatile uint64_t *b, int samples)
+{
+    uint64_t v[BANKSET_FINE];
+    if (samples > BANKSET_FINE) samples = BANKSET_FINE;
+    for (int i = 0; i < samples; i++) {
+        _mm_clflush((const void *)a);
+        _mm_clflush((const void *)b);
+        _mm_mfence();
+        /* lfence before and after rdtsc: rdtsc is not serializing on x86,
+         * without the fences it drifts out of the measurement window. */
+        _mm_lfence();
+        uint64_t t0 = __rdtsc();
+        _mm_lfence();
+        /* volatile: neither load may be optimized away or reordered. They
+         * are deliberately NOT separated by a fence -- in different banks
+         * the two activates should be allowed to overlap, which is exactly
+         * the measurement signal. */
+        (void)*a;
+        (void)*b;
+        _mm_lfence();
+        uint64_t t1 = __rdtsc();
+        _mm_lfence();
+        v[i] = t1 - t0;
+    }
+    /* Insertion sort: at most 65 elements, and the loop below runs a few
+     * hundred times per search -- not worth a qsort() call. */
+    for (int i = 1; i < samples; i++) {
+        uint64_t x = v[i];
+        int j = i - 1;
+        while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+        v[j + 1] = x;
+    }
+    return v[samples / 2];
+}
+
+/* Searches for up to out_max cache lines that hit the same bank as base and
+ * a different row. Candidates always lie at the SAME position within a
+ * different 4 KiB page: the page-internal offset determines part of the bank
+ * bits, and we hold that fixed so that only the frame number (arbitrary on
+ * Windows) varies.
+ * Returns: the number of pointers stored in out[]. */
+static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
+                            uint8_t **out, int out_max, uint64_t seed,
+                            ThreadCtx *ctx, uint64_t *bytes_iter)
+{
+    size_t pages = win_size / PAGE_BYTES;
+    if (pages < 8 || out_max < 1) return 0;
+
+    size_t   page_off = (size_t)(base - win) % PAGE_BYTES;
+    size_t   base_page = (size_t)(base - win) / PAGE_BYTES;
+    int      ncand = BANKSET_PROBE_PAGES;
+    if ((size_t)ncand > pages - 1) ncand = (int)(pages - 1);
+
+    /* Fixed size instead of a VLA: `static const int` is not an integer
+     * constant in C, so an array derived from it would be a VLA. */
+    uint64_t lat[BANKSET_PROBE_PAGES];
+    uint32_t pg [BANKSET_PROBE_PAGES];
+    int      n = 0;
+
+    /* Choose candidate pages scattered over the window (not the first ncand),
+     * but GUARANTEED FREE OF DUPLICATES, via the same Feistel bijection as
+     * DepChain/PtrChase.
+     *
+     * A simple scattering via mix64() % pages was a real bug here and not a
+     * blemish: with 768 draws from a few thousand pages, duplicates are
+     * practically certain by the birthday problem. If two of them land in
+     * the same set, the setup loop writes THE SAME address once with the
+     * pattern and once with its inverse -- the second write wins, and the
+     * verification reports the first one as an error. Seen exactly like
+     * that: exp=0xFF..FF, got=0x00..00 on 65 addresses in the first
+     * regression run, without exception exact inverses. A bijection rules
+     * that out structurally. */
+    int      half_bits = feistel_half_bits_for((uint64_t)pages);
+    uint64_t permkey   = mix64(seed ^ 0xB4E5E7C0DEULL);
+    for (int i = 0; i < ncand; i++) {
+        if ((i & 0x3F) == 0 && ctx->use_deadline &&
+            deadline_passed(&ctx->deadline))
+            break;
+        size_t p = (size_t)feistel_permute((uint64_t)i, permkey, half_bits,
+                                           (uint64_t)pages);
+        if (p == base_page) continue;
+        uint8_t *cand = win + p * PAGE_BYTES + page_off;
+        lat[n] = bankset_probe((const volatile uint64_t *)base,
+                               (const volatile uint64_t *)cand,
+                               BANKSET_COARSE);
+        pg [n] = (uint32_t)p;
+        n++;
+        /* 2 cache lines per sample */
+        *bytes_iter += (uint64_t)BANKSET_COARSE * 2 * CACHE_LINE;
+    }
+    if (n < 2) return 0;
+
+    /* The bulk level: the median over all candidates is by construction
+     * "different bank" -- at 128 bank instances only about one candidate in
+     * a hundred can be a real partner. Free of charge, the numbers are
+     * already there. */
+    uint64_t bulk, tail;
+    {
+        uint64_t tmp[BANKSET_PROBE_PAGES];
+        memcpy(tmp, lat, (size_t)n * sizeof(tmp[0]));
+        for (int i = 1; i < n; i++) {
+            uint64_t x = tmp[i];
+            int j = i - 1;
+            while (j >= 0 && tmp[j] > x) { tmp[j + 1] = tmp[j]; j--; }
+            tmp[j + 1] = x;
+        }
+        bulk = tmp[n / 2];
+        /* p99: with about one real partner in a hundred candidates this is
+         * the level of a row conflict, if there is one at all. */
+        tail = tmp[(n * 99) / 100];
+    }
+    /* The threshold is halfway between bulk and tail, but at least +12.5 %.
+     *   - The floor: the measured distribution is discrete, in steps of
+     *     about 47 ticks on the 9800X3D (bulk 423-470, conflict tail 517-564
+     *     -- the same level debug/row_span_probe.c measures for a verified
+     *     row conflict). One step is about 10 % of the bulk, so +12.5 % means
+     *     "at least two steps above the bulk" and separates the tail from the
+     *     bulk's own jitter. Deliberately not +25 %: measured, that cuts away
+     *     exactly the real hits (564 against a threshold of 587).
+     *   - The adaptive part covers the case where foreign load pushes the
+     *     whole distribution upwards. Then the bulk moves too, and a fixed
+     *     percentage would let noise through; halfway to the actually
+     *     observed tail moves with it. */
+    uint64_t thr = bulk + bulk / 8;
+    if (tail > bulk && bulk + (tail - bulk) / 2 > thr)
+        thr = bulk + (tail - bulk) / 2;
+
+    /* Partial selection sort: the slowest candidates to the front. A full
+     * sort would be unnecessary, the shortlist is small compared to n. */
+    int shortn = (n < BANKSET_SHORTLIST) ? n : BANKSET_SHORTLIST;
+    for (int i = 0; i < shortn; i++) {
+        int bestj = i;
+        for (int j = i + 1; j < n; j++)
+            if (lat[j] > lat[bestj]) bestj = j;
+        uint64_t tl = lat[i]; lat[i] = lat[bestj]; lat[bestj] = tl;
+        uint32_t tp = pg [i]; pg [i] = pg [bestj]; pg [bestj] = tp;
+    }
+
+    /* Stage 2: measure the shortlist again with many samples and keep only
+     * what really lies above the bulk. */
+    int keep = 0;
+    for (int i = 0; i < shortn && keep < out_max; i++) {
+        if ((i & 0x0F) == 0 && ctx->use_deadline &&
+            deadline_passed(&ctx->deadline))
+            break;
+        uint8_t *cand = win + (size_t)pg[i] * PAGE_BYTES + page_off;
+        uint64_t m = bankset_probe((const volatile uint64_t *)base,
+                                   (const volatile uint64_t *)cand,
+                                   BANKSET_FINE);
+        *bytes_iter += (uint64_t)BANKSET_FINE * 2 * CACHE_LINE;
+        if (m > thr) out[keep++] = cand;
+    }
+    if (keep >= 2) return keep;
+
+    /* Nothing verified (emulation, VM, extreme foreign load): the rank-based
+     * selection as before v0.9.2. At worst a random set of addresses, which
+     * is exactly what the guessed stride yielded before -- a regression is
+     * impossible, and so is a false positive: error detection depends solely
+     * on the data comparison, never on the latency. */
+    int take = (shortn < out_max) ? shortn : out_max;
+    for (int i = 0; i < take; i++)
+        out[i] = win + (size_t)pg[i] * PAGE_BYTES + page_off;
+    return take;
+}
+
+
+
 /* =========================================================================
  * TEST FUNCTIONS
  * ========================================================================= */
@@ -2704,11 +2946,41 @@ twolane_done:;
  * zones live in the upper 25% and lower 75% of the buffer, physically too
  * far apart for row disturbance effects. Hammer (test 23) covers that with
  * directly adjacent aggressor/victim rows.
+ *
+ * v0.9.2: the aggressor pair is MEASURED (bankset_discover()) instead of
+ * taken from the guessed distance r / r+2. Reason: on 03.09.2026 the
+ * DRAM_ROW assumption was measured through the row conflict latency channel
+ * (debug/row_span_probe.c, numbers in RAMpage_status.md). Result: a distance
+ * of one or two DRAM_ROW carries no information at all about bank
+ * neighbourhood -- about 95 % of the addresses reached that way sit in a
+ * DIFFERENT bank, which is exactly the base rate of arbitrary offsets.
+ * The old aggressor pair therefore produced two independent bank accesses
+ * that the controller could overlap, i.e. it did NOT deliver the stream of
+ * precharge/activate commands this test exists for.
+ * The two lines are now drawn from one measured set: same bank, different
+ * rows, so every single pulse forces PRE + ACT. Nothing about the victim
+ * side changes -- the aggressor never verifies anything, it only produces
+ * the command traffic the IMC has to schedule against the victim zone.
+ * Fallback: if the measurement is unusable (too few candidates, or the
+ * deadline hits during the search) the old geometry runs, which is no worse
+ * than before.
+ *
+ * Measured on the 9800X3D at 6000 MT/s (v0.9.2, 15 s per run):
+ *   - single thread: 13 of 13 hammered pairs are verified row conflicts
+ *     (median 508-564 ticks against a bulk of 423), the old geometry 0 of 32
+ *     (about 400 ticks, i.e. exactly the bulk). Pulse rate 33.3-34.3 M
+ *     against 40.1-40.7 M, so -17 %: every pulse now costs the precharge it
+ *     is supposed to cost.
+ *   - 8 threads: -6.2 % pulse rate in 3 of 3 runs. Smaller, because with
+ *     eight aggressors the queue hides part of the precharge -- but
+ *     consistent and in the same direction.
  * ---------------------------------------------------------------------- */
 
 typedef struct {
     uint8_t  *buf;
     size_t    size;
+    uint8_t  *set[BANKSET_MAX];  /* measured lines: same bank, other rows  */
+    int       nset;              /* < 2 -> fall back to the buf/size rows  */
     int       stop;          /* local stop flag for subthread              */
 } HammerSubCtx;
 
@@ -2734,12 +3006,24 @@ static void *hammerstorm_aggressor(void *arg)
      * a different collision. */
     ram_clear_thread_affinity();
 
-    if (rows < 3) return NULL;
+    if (h->nset < 2 && rows < 3) return NULL;
 
     while (!h->stop && !g_stop) {
-        size_t r = (iter * 7) % (rows - 2);
-        volatile uint64_t *agg1 = (uint64_t *)(h->buf + r       * DRAM_ROW);
-        volatile uint64_t *agg2 = (uint64_t *)(h->buf + (r+2)   * DRAM_ROW);
+        volatile uint64_t *agg1, *agg2;
+
+        if (h->nset >= 2) {
+            /* Neighbouring entries of the measured set. They all hit the
+             * same bank in different rows, so every pair is a real row
+             * conflict; rotating gives every set member its turn instead of
+             * hammering the same two lines for the whole test. */
+            int i = (int)(iter % (uint64_t)h->nset);
+            agg1 = (volatile uint64_t *)h->set[i];
+            agg2 = (volatile uint64_t *)h->set[(i + 1) % h->nset];
+        } else {
+            size_t r = (iter * 7) % (rows - 2);
+            agg1 = (volatile uint64_t *)(h->buf + r     * DRAM_ROW);
+            agg2 = (volatile uint64_t *)(h->buf + (r+2) * DRAM_ROW);
+        }
 
         /* Hammer without caring about victim — pure bus stress */
         for (int rep = 0; rep < HAMMER_REPS / 10 && !h->stop && !g_stop; rep++) {
@@ -2776,15 +3060,61 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
     size_t agg_win       = STRESS_WINDOW_BYTES;
     if (agg_win > agg_zone_size) agg_win = agg_zone_size;
     size_t agg_max_start = agg_zone_size - agg_win;
+    /* v0.9.2: window position through mix64() instead of ctx->seed directly.
+     * ctx->seed carries the pass number in bit 16 and the test index in the
+     * lowest bits (see main()); a plain modulus passes that closeness on
+     * unchanged, so the windows of two passes ended up next to each other
+     * instead of covering different memory. Same fix as in
+     * compute_stress_window(). */
     size_t agg_win_off   = (agg_max_start > 0)
-        ? (size_t)(ctx->seed % agg_max_start) : 0;
+        ? (size_t)(mix64(ctx->seed ^ 0x48414D53544F524DULL) % agg_max_start)
+        : 0;
     agg_win_off -= agg_win_off % DRAM_ROW;
 
     HammerSubCtx hctx = {
         .buf  = ctx->buf + agg_offset + agg_win_off,
         .size = agg_win,
+        .nset = 0,
         .stop = 0,
     };
+
+    /* Align the aggressor window to a cache line: ctx->size / 4 * 3 is not
+     * necessarily 64-byte aligned, and a "line" spread over two cache lines
+     * would hit two banks instead of one -- which is exactly what the
+     * measurement below is supposed to rule out. */
+    {
+        size_t adj = (size_t)(-(uintptr_t)hctx.buf) & (CACHE_LINE - 1);
+        if (adj < hctx.size) { hctx.buf += adj; hctx.size -= adj; }
+    }
+
+    /* Measure the aggressor pair (see the header comment). Once per test
+     * invocation in the PARENT, not in the subthread: the search needs the
+     * deadline and the byte accounting from ctx, and its cost (about 37000
+     * DRAM accesses) only pays off against 50000 hammer pulses per round if
+     * it does not run per round. A new seed per pass means a new base line
+     * and therefore a different bank set. */
+    {
+        size_t agg_pages = hctx.size / PAGE_BYTES;
+        if (agg_pages >= 8) {
+            uint64_t bs_seed = mix64(ctx->seed ^ 0x9F3B17C5E20A4D61ULL);
+            size_t   bp = (size_t)(mix64(bs_seed) % (uint64_t)agg_pages);
+            size_t   po = (size_t)(mix64(bs_seed ^ 0x5A5AULL)
+                                   % (uint64_t)(PAGE_BYTES / CACHE_LINE))
+                          * CACHE_LINE;
+            uint8_t *base = hctx.buf + bp * PAGE_BYTES + po;
+            uint64_t bs_bytes = 0;
+            int n = bankset_discover(hctx.buf, hctx.size, base,
+                                     &hctx.set[1], BANKSET_MAX - 1, bs_seed,
+                                     ctx, &bs_bytes);
+            /* base belongs to the set by construction (everything was
+             * measured against it), so it goes in front as entry 0. That way
+             * a single verified partner already forms a usable pair. */
+            hctx.set[0] = base;
+            hctx.nset   = n + 1;
+            __atomic_fetch_add(&g_bytes_done, bs_bytes, __ATOMIC_RELAXED);
+        }
+    }
+
     pthread_t agg_tid;
     pthread_create(&agg_tid, NULL, hammerstorm_aggressor, &hctx);
 
@@ -3863,161 +4193,6 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
     return err;
 }
 
-
-
-/* --- Bank set detection via a latency side channel -------------------------
- * All previous row/bank tests guess which addresses hit the same bank: they
- * assume a fixed multiple of DRAM_ROW as the distance. That assumption does
- * not hold on a real AM5 system, for three independent reasons:
- *   - Without huge pages (on Windows they do not exist at all without
- *     SeLockMemoryPrivilege, see ram_alloc_buffer()) physical adjacency is
- *     only guaranteed within a 4 KiB page. Every distance >= 4 KiB lands in
- *     an arbitrary physical frame.
- *   - Zen 4/5 XOR-hashes the CS/bank bits across many address bits. A fixed
- *     power-of-two distance therefore does not reliably hit the same bank
- *     even WITH huge pages -- that is exactly what the hashing is for.
- *   - DRAM_ROW (4096) is the row size of ONE subchannel. With two
- *     interleaved subchannels a row spans 8 KiB of physical address space,
- *     with four (two populated channels) 16 KiB.
- * Consequence: the accesses spread practically uniformly over all bank
- * instances. At 1x32 GiB dual rank (2 subchannels x 2 ranks x 32 banks =
- * 128 instances) two consecutive accesses hit the same bank with a chance of
- * ~1/128. But tRP, tRAS and tRC are without exception same-bank timings --
- * they are never stressed this way.
- *
- * These functions instead determine at runtime WHICH addresses actually hit
- * the same bank, via the row conflict latency channel (the standard method
- * from the rowhammer literature, among others Drammer/TRRespass): two cache
- * lines are evicted and read immediately one after the other. If they lie in
- * different banks, both activates overlap and the total latency is roughly
- * that of a single access. If they lie in the SAME bank at different rows,
- * the controller has to serialize: ACT/RD/PRE/ACT/RD. The difference is
- * measurable via rdtsc, without any knowledge of the address mapping and
- * without huge pages.
- *
- * Two deliberate decisions against measurement noise (all threads measure at
- * the same time, and the contention on the same channel is considerable):
- *   - Per candidate the MINIMUM over several rounds counts, not the mean.
- *     Foreign load lengthens a measurement, it never shortens it.
- *   - Selection is by RANK (the slowest candidates), not via an absolute
- *     threshold. An absolute value depends on clock, speed grade and foreign
- *     load; the rank survives a uniform shift of all measured values.
- * If the measurement finds nothing usable (emulation, VM, extreme foreign
- * load), the selection at worst yields a random set of addresses -- which is
- * exactly what the guessed stride already yielded before. A regression is
- * therefore impossible, and so is a false positive: error detection depends
- * solely on the data comparison, never on the latency. */
-
-/* OS page granularity. Deliberately NOT DRAM_ROW: that is the (assumed)
- * DRAM row size, whereas this is the only size within which physical
- * contiguity is guaranteed at all without huge pages. That both currently
- * are 4096 is a coincidence. */
-#define PAGE_BYTES              4096
-
-#define BANKSET_PROBE_PAGES     768   /* candidates per search run           */
-#define BANKSET_ROUNDS          24    /* measurement rounds per candidate (min counts) */
-#define BANKSET_MAX             32    /* addresses per bank set              */
-
-/* Measures the latency of an evicted access pair a/b. Returns TSC ticks,
- * the minimum over BANKSET_ROUNDS rounds. */
-static uint64_t bankset_probe(const volatile uint64_t *a,
-                              const volatile uint64_t *b)
-{
-    uint64_t best = UINT64_MAX;
-    for (int i = 0; i < BANKSET_ROUNDS; i++) {
-        _mm_clflush((const void *)a);
-        _mm_clflush((const void *)b);
-        _mm_mfence();
-        /* lfence before and after rdtsc: rdtsc is not serializing on x86,
-         * without the fences it drifts out of the measurement window. */
-        _mm_lfence();
-        uint64_t t0 = __rdtsc();
-        _mm_lfence();
-        /* volatile: neither load may be optimized away or reordered. They
-         * are deliberately NOT separated by a fence -- in different banks
-         * the two activates should be allowed to overlap, which is exactly
-         * the measurement signal. */
-        (void)*a;
-        (void)*b;
-        _mm_lfence();
-        uint64_t t1 = __rdtsc();
-        _mm_lfence();
-        uint64_t dt = t1 - t0;
-        if (dt < best) best = dt;
-    }
-    return best;
-}
-
-/* Searches for up to out_max cache lines that hit the same bank as base and
- * a different row. Candidates always lie at the SAME position within a
- * different 4 KiB page: the page-internal offset determines part of the bank
- * bits, and we hold that fixed so that only the frame number (arbitrary on
- * Windows) varies.
- * Returns: the number of pointers stored in out[]. */
-static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
-                            uint8_t **out, int out_max, uint64_t seed,
-                            ThreadCtx *ctx, uint64_t *bytes_iter)
-{
-    size_t pages = win_size / PAGE_BYTES;
-    if (pages < 8 || out_max < 1) return 0;
-
-    size_t   page_off = (size_t)(base - win) % PAGE_BYTES;
-    size_t   base_page = (size_t)(base - win) / PAGE_BYTES;
-    int      ncand = BANKSET_PROBE_PAGES;
-    if ((size_t)ncand > pages - 1) ncand = (int)(pages - 1);
-
-    /* Fixed size instead of a VLA: `static const int` is not an integer
-     * constant in C, so an array derived from it would be a VLA. */
-    uint64_t lat[BANKSET_PROBE_PAGES];
-    uint32_t pg [BANKSET_PROBE_PAGES];
-    int      n = 0;
-
-    /* Choose candidate pages scattered over the window (not the first ncand),
-     * but GUARANTEED FREE OF DUPLICATES, via the same Feistel bijection as
-     * DepChain/PtrChase.
-     *
-     * A simple scattering via mix64() % pages was a real bug here and not a
-     * blemish: with 768 draws from a few thousand pages, duplicates are
-     * practically certain by the birthday problem. If two of them land in
-     * the same set, the setup loop writes THE SAME address once with the
-     * pattern and once with its inverse -- the second write wins, and the
-     * verification reports the first one as an error. Seen exactly like
-     * that: exp=0xFF..FF, got=0x00..00 on 65 addresses in the first
-     * regression run, without exception exact inverses. A bijection rules
-     * that out structurally. */
-    int      half_bits = feistel_half_bits_for((uint64_t)pages);
-    uint64_t permkey   = mix64(seed ^ 0xB4E5E7C0DEULL);
-    for (int i = 0; i < ncand; i++) {
-        if ((i & 0x3F) == 0 && ctx->use_deadline &&
-            deadline_passed(&ctx->deadline))
-            break;
-        size_t p = (size_t)feistel_permute((uint64_t)i, permkey, half_bits,
-                                           (uint64_t)pages);
-        if (p == base_page) continue;
-        uint8_t *cand = win + p * PAGE_BYTES + page_off;
-        lat[n] = bankset_probe((const volatile uint64_t *)base,
-                               (const volatile uint64_t *)cand);
-        pg [n] = (uint32_t)p;
-        n++;
-        /* 2 cache lines per round, BANKSET_ROUNDS rounds */
-        *bytes_iter += (uint64_t)BANKSET_ROUNDS * 2 * CACHE_LINE;
-    }
-    if (n < 2) return 0;
-
-    /* Partial selection sort: the out_max slowest candidates. A full sort
-     * would be unnecessary, out_max is small compared to n. */
-    int take = (n < out_max) ? n : out_max;
-    for (int i = 0; i < take; i++) {
-        int bestj = i;
-        for (int j = i + 1; j < n; j++)
-            if (lat[j] > lat[bestj]) bestj = j;
-        uint64_t tl = lat[i]; lat[i] = lat[bestj]; lat[bestj] = tl;
-        uint32_t tp = pg [i]; pg [i] = pg [bestj]; pg [bestj] = tp;
-        out[i] = win + (size_t)pg[i] * PAGE_BYTES + page_off;
-    }
-    return take;
-}
-
 /* --- RowCycle --------------------------------------------------------------
  * The test the suite did not have until v0.8.7: sustained row conflicts
  * INSIDE one bank.
@@ -4054,7 +4229,9 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
 /* Read storm rounds per bank set found.
  *
  * The value balances the measurement against the storm phase. The search
- * costs BANKSET_PROBE_PAGES * BANKSET_ROUNDS * 2 ~ 37000 DRAM accesses, a
+ * costs about 30000 DRAM accesses (v0.9.2, two stages:
+ * BANKSET_PROBE_PAGES * BANKSET_COARSE * 2 plus
+ * BANKSET_SHORTLIST * BANKSET_FINE * 2; before that ~37000 in one stage), a
  * storm round 32 * 2 (flush + read) = 64. At 192 rounds about 75 % of the
  * test time went into the calibration instead of into the row conflict
  * (measured in the first regression run). At 3072 rounds the storm is at

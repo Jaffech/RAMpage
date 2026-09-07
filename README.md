@@ -155,7 +155,7 @@ because their stress is not visible to any available counter.
 | 22 | FabricFld   | Parallel random cache-line requests — Infinity Fabric flood (FCLK) |
 | 23 | Hammer      | Isolated Row-Hammer aggressor stress — refresh marginals without any other traffic |
 | 24 | SoakRetain  | Multi-second retention soak — weak cells that decay long after a tREFI window has passed |
-| 25 | HammerStorm | Row-Hammer + simultaneous random write — maximum IMC command-queue stress |
+| 25 | HammerStorm | Row conflicts on a measured bank set + simultaneous random write — maximum IMC command-queue stress |
 | 26 | LLCThrash   | Simultaneous LLC eviction + NT-write flood — bidirectional Fabric stress (FCLK) |
 | 27 | BusTurn     | Read↔write bus-turnaround stress — tRDWR / tWRRD |
 | 28 | SeqStorm    | NT-store burst + flush — IMC write buffer and tRFC under full load |
@@ -310,11 +310,11 @@ category yet for this test.
 - **Windows:** the program requests administrative privileges
   automatically via a UAC prompt (larger usable buffer). Without
   Linux-style huge pages, the row/bank adjacency assumption (`DRAM_ROW`)
-  that Hammer/HammerStorm/BankConfl/RowCross rely on doesn't hold as
+  that Hammer/BankConfl/RowCross rely on doesn't hold as
   reliably as on Linux — test depth is otherwise identical. RowCycle (11)
-  is unaffected: it does not assume an address mapping, it measures which
-  addresses actually share a bank (row-conflict latency channel) and works
-  the same on both platforms.
+  and HammerStorm (25) are unaffected: they do not assume an address
+  mapping, they measure which addresses actually share a bank
+  (row-conflict latency channel) and work the same on both platforms.
 
 ---
 

@@ -3,6 +3,36 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.2  -  HammerStorm auf gemessene Bank-Sets
+--------------------------------------------------------------------------------
+  - HammerStorms Aggressorpaar wird jetzt gemessen (bankset_discover()) statt
+    aus dem geratenen Abstand r/r+2 genommen. Die DRAM_ROW-Annahme ist am
+    03.09. widerlegt worden: ~95 % der so erreichten Adressen liegen in einer
+    ANDEREN Bank, der Abstand traegt keine Information. Das alte Paar erzeugte
+    damit zwei ueberlappbare Zugriffe statt des Precharge-/Activate-Stroms,
+    fuer den der Test existiert.
+  - Bank-Set-Suche auf Median statt Minimum umgestellt, zweistufig: ein
+    billiger Median ueber 9 Proben rankt alle 768 Kandidaten, die besten 128
+    werden mit 65 Proben nachgemessen und muessen einen im selben Lauf
+    gemessenen Pegel ueberschreiten. Das Minimum ist genau der Fall, in dem
+    der Controller den Konflikt wegsortiert hat, und trennt nicht (329 gegen
+    329 Ticks); dazu kam Selektionsbias - von den 32 nach Rang gewaehlten
+    Lines war rund ein Drittel echter Bankpartner, zwei Drittel Rauschen.
+    Verifiziert nichts, faellt die Suche auf die alte Rangauswahl zurueck.
+  - Wirkung gemessen (9800X3D, 6000 MT/s, 15 s je Lauf): einzelthreadig 13
+    von 13 gehaemmerten Paaren echte Row-Konflikte gegen 0 von 32 bei der
+    alten Geometrie, Pulsrate 33,3-34,3 Mio. gegen 40,1-40,7 Mio. (-17 %,
+    jeder Puls kostet jetzt das Precharge). Mit 8 Threads -6,2 % in 3 von 3
+    Laeufen.
+  - Betrifft RowCycle mit: er nutzt dieselbe Suche und bekommt damit
+    ebenfalls gepruefte Bank-Sets. Hammer, BankConfl und RowCross raten ihre
+    Adressabstaende weiter.
+  - HammerStorms Fensterlage kommt jetzt aus mix64(seed) statt aus
+    seed % span. Der Seed traegt die Passnummer in Bit 16, der Modulus gab
+    diese Naehe unveraendert weiter - die Fenster zweier Passes lagen
+    nebeneinander statt ueber den Puffer verteilt.
+
+--------------------------------------------------------------------------------
 v0.9.1  -  RowCycle: ganzer Chunk, gemessener Platz
 --------------------------------------------------------------------------------
   - RowCycle arbeitet nicht mehr in einem 64-MiB-Fenster, sondern auf dem

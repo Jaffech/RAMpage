@@ -157,7 +157,7 @@ allein hergeben, weil ihre Belastung für keinen verfügbaren Zähler sichtbar i
 | 22 | FabricFld   | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK) |
 | 23 | Hammer      | Isolierter Row-Hammer-Aggressor-Stress — Refresh-Marginals ohne anderen Traffic |
 | 24 | SoakRetain  | Retention-Soak über Sekunden — schwache Zellen, die erst weit nach einem tREFI-Fenster kippen |
-| 25 | HammerStorm | Row-Hammer + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
+| 25 | HammerStorm | Row-Konflikte auf gemessenem Bank-Set + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
 | 26 | LLCThrash   | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
 | 27 | BusTurn     | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
 | 28 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
@@ -315,12 +315,12 @@ Test bisher kein Vorschlag in dieser Kategorie.
 - **Windows:** das Programm fordert automatisch per UAC-Prompt
   Administratorrechte an (größerer nutzbarer Puffer). Ohne
   Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-Annahme
-  (`DRAM_ROW`), auf die Hammer/HammerStorm/BankConfl/RowCross setzen,
+  (`DRAM_ROW`), auf die Hammer/BankConfl/RowCross setzen,
   nicht so zuverlässig wie unter Linux — Testtiefe ist ansonsten
-  identisch. RowCycle (11) ist davon nicht betroffen: er nimmt kein
-  Adress-Mapping an, sondern misst, welche Adressen tatsächlich dieselbe
-  Bank treffen (Row-Conflict-Latenzkanal), und arbeitet auf beiden
-  Plattformen gleich.
+  identisch. RowCycle (11) und HammerStorm (25) sind davon nicht
+  betroffen: sie nehmen kein Adress-Mapping an, sondern messen, welche
+  Adressen tatsächlich dieselbe Bank treffen (Row-Conflict-Latenzkanal),
+  und arbeiten auf beiden Plattformen gleich.
 
 ---
 
