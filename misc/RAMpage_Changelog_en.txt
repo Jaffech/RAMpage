@@ -3,6 +3,47 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.3  -  Diagnosis table reworked
+--------------------------------------------------------------------------------
+  - BitReversal: cause and suggestion contradicted each other - the cause
+    names the address/command path, the suggestion named only the activate
+    brakes. Now tCL/tRCD and CAD bus drive strength first, tRRD/tFAW behind.
+  - RMWStorm said "write-combining buffer error". The test uses
+    __atomic_fetch_* on normal cacheable memory, no NT store and therefore no
+    WC buffer at all. Now: read-modify-write on the same line, plus tWTR and
+    tRDWR/tWRRD.
+  - "Lower RAM temperature" now on the whole activate family (FAWStorm,
+    BankConfl, RowCross, ActStorm, HammerStorm, RowCycle) - charge restore is
+    temperature dependent on all of them, not just on RowCycle. BankConfl and
+    RowCross additionally get VPP.
+  - tRFC added to RefreshStr and SoakRetain: too long a tREFI and too short a
+    tRFC produce the same signature and cannot be told apart from the error
+    data. RefreshStr also gets VDD, SoakRetain already had it.
+  - "tCL +1" corrected: tCL can only be set in steps of 2. Affected
+    BitReversal, TwoLane and - already before - TLBStress. tRCD is now on +2
+    everywhere (DepChain/PtrChase included), and tRP as well on TLBStress.
+  - tCCD family added, +4 each: MaskWr gets tCCDL_WR2 (the spacing between
+    two masked writes inside one bank group, exactly this test's pattern),
+    RdRdStr tCCDL, WrWrStr and WriteStorm tCCDL_WR. The _SCL values of the
+    two storm tests are the controller side of it, the tCCD values the JEDEC
+    minimum inside the DRAM.
+  - CCDCross: VDDIO removed, it supplies the memory interface and not the
+    fabric; VDDG_CCD/VDDG_IOD instead.
+  - All six FCLK tests now say "reduce PBO/CO" - a too aggressive Curve
+    Optimizer destabilises the IOD and shows up in the log like an FCLK
+    error.
+  - TwoLane: "Align sub-channel timings" was not actionable, AM5 drives both
+    sub-channels from one set of timings, and which sub-channel delivered a
+    line is decided by the address - not by the byte lane. Instead tCL/tRCD
+    +2, plus tRDRD_SD/DD and tWRWR_SD/DD with 4 DIMMs (_DD) or dual rank
+    (_SD), and a pointer to the DQ analysis.
+  - The SSO patterns and TwoLane now name the resistances explicitly under
+    Misc (ProcODT, RTT_WR, RTT_PARK) instead of just "check termination".
+  - VDDIO_MEM unified to VDDIO everywhere (the BIOS label). The README note
+    on the fixed windows names ActStorm instead of the Hammer renamed in
+    v0.9.2.
+
+--------------------------------------------------------------------------------
 v0.9.2  -  Measured bank sets: HammerStorm and ActStorm (formerly Hammer)
 --------------------------------------------------------------------------------
   - Hammer (23) is now called ActStorm and has been rebuilt. The old test was

@@ -253,35 +253,35 @@ category yet for this test.
 | #  | Test        | Suspected Cause | Timings | Voltages | Misc |
 |----|-------------|--------------------------|---------|----------|------|
 | 0  | CacheEvict  | Write-back timing issue | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
-| 1  | MaskWr      | Partial-write path — byte masking / on-die-ECC read-modify-write | tWR +6, tWTR_S/tWTR_L +2 | - | - |
-| 2  | RdRdStr     | Bus collision on tightly consecutive reads (sub-channel/rank switch) | tRDRD_SC/SCL/SD/DD +1 | - | - |
-| 3  | DepChain    | Latency marginal | tCL +2 / tRCD +1 | VDD(Q) +0.02V | - |
-| 4  | PtrChase    | Latency marginal | tCL +2 / tRCD +1 | VDD(Q) +0.02V | - |
-| 5  | TLBStress   | General data corruption under combined page-walk + data access | tCL/tRCD/tRP +1 | VDD(Q) +0.02V | - |
-| 6  | BitReversal | Address-bit error, dual-channel interleave issue | tRRD_S/tRRD_L +2 and tFAW +8 | VDDIO +0.02V | - |
-| 7  | SSOStorm    | Signal integrity — switching current, crosstalk or write-DBI threshold (the log names the pattern: SSOSolid / SSOSolidInv / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | Check DQ drive strength / termination (board-specific) |
-| 8  | RMWStorm    | Write-combining buffer error | tWR +6 | - | - |
-| 9  | TwoLane     | Sub-channel synchronization error (DDR5 2×32-bit IMC) | Align sub-channel timings | Slightly raise VDDQ/VDDIO_MEM | - |
-| 10 | WrWrStr     | Bus collision on tightly consecutive writes (sub-channel/rank switch) | tWRWR_SC/SCL/SD/DD +1 | - | - |
+| 1  | MaskWr      | Partial-write path — byte masking / on-die-ECC read-modify-write | tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR2 +4 | VDD(Q) +0.02V | - |
+| 2  | RdRdStr     | Bus collision on tightly consecutive reads (sub-channel/rank switch) | tRDRD_SC/SCL/SD/DD +1, tCCDL +4 | - | - |
+| 3  | DepChain    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
+| 4  | PtrChase    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
+| 5  | TLBStress   | General data corruption under combined page-walk + data access | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
+| 6  | BitReversal | Address-bit error, dual-channel interleave issue | tCL +2 / tRCD +2; against the activate rate tRRD_S/tRRD_L +2, tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V | Check CAD bus drive strength (AddrCmd/Cs/Cke, board-specific) |
+| 7  | SSOStorm    | Signal integrity — switching current, crosstalk or write-DBI threshold (the log names the pattern: SSOSolid / SSOSolidInv / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | Check ProcODT / RTT_WR / RTT_PARK and DQ drive strength (board-specific) |
+| 8  | RMWStorm    | Read-modify-write on the same line — turnaround and write recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
+| 9  | TwoLane     | Sub-channel synchronization error (DDR5 2×32-bit IMC) | tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log; check ProcODT/RTT_WR (board-specific) |
+| 10 | WrWrStr     | Bus collision on tightly consecutive writes (sub-channel/rank switch) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4 | - | - |
 | 11 | RowCycle    | Row cycle within one bank too short — precharge/activate on measured same-bank addresses | tRP +2, tRAS +2 (tRC follows), tRCD +2 | VDD +0.02V, VPP +0.02V | Lower RAM temperature (airflow) |
-| 12 | FAWStorm    | Row-activate rate too high — activate window violated | tFAW +8, tRRD_S/tRRD_L +2, tRC +1 | VPP +0.02V | - |
-| 13 | ShareStorm  | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
-| 14 | RefreshStr  | Retention (temperature-dependent) | tREFI -5000 | - | Lower RAM temperature (airflow) |
-| 15 | ProdCons    | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
-| 16 | CCDCross    | FCLK/IOD marginal — cross-CCD coherency path unstable | - | SoC Voltage +/-0.02V, VDDIO_MEM +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling |
-| 17 | BankConfl   | Precharge/activate cycle too short under repeated access to the same bank | tRP/tRAS +1 and tRC +1/2 | - | - |
+| 12 | FAWStorm    | Row-activate rate too high — activate window violated | tFAW +8, tRRD_S/tRRD_L +2, tRC +1 | VPP +0.02V | Lower RAM temperature (airflow) |
+| 13 | ShareStorm  | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
+| 14 | RefreshStr  | Retention (temperature-dependent) | tREFI -5000, tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
+| 15 | ProdCons    | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
+| 16 | CCDCross    | FCLK/IOD marginal — cross-CCD coherency path unstable | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO |
+| 17 | BankConfl   | Precharge/activate cycle too short under repeated access to the same bank | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 18 | Random      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - |
-| 19 | LoadStep    | Voltage droop under load transients — regulator cannot follow | - | VDD/VDDQ +0.02V | Raise VDDIO_MEM slightly; note the PMIC voltage lock on some kits |
-| 20 | RowCross    | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8 | - | - |
-| 21 | WriteStorm  | IMC write-queue overflow under sustained write pressure | tWR +6 | - | - |
-| 22 | FabricFld   | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
-| 23 | ActStorm    | Row cycle marginal in one bank — sense amp/charge restore under maximum activate rate | tRP +2, tRAS +2, tRC +2 | Slightly raise VPP/VDD | - |
-| 24 | SoakRetain  | Retention over seconds — tREFI stretched too far for the weakest cells | tREFI -10000 (or back to 32768) | VDD +0.02V | Lower RAM temperature (airflow) |
-| 25 | HammerStorm | IMC command-queue overflow | tRRD_S/tRRD_L +2 and tFAW +8 | - | - |
-| 26 | LLCThrash   | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz |
+| 19 | LoadStep    | Voltage droop under load transients — regulator cannot follow | - | VDD/VDDQ +0.02V | Raise VDDIO slightly; note the PMIC voltage lock on some kits |
+| 20 | RowCross    | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
+| 21 | WriteStorm  | IMC write-queue overflow under sustained write pressure | tWR +6, tCCDL_WR +4 | - | - |
+| 22 | FabricFld   | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
+| 23 | ActStorm    | Row cycle marginal in one bank — sense amp/charge restore under maximum activate rate | tRP +2, tRAS +2, tRC +2 | Slightly raise VPP/VDD | Lower RAM temperature (airflow) |
+| 24 | SoakRetain  | Retention over seconds — tREFI stretched too far for the weakest cells | tREFI -10000 (or back to 32768), tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
+| 25 | HammerStorm | IMC command-queue overflow | tRRD_S/tRRD_L +2 and tFAW +8 | - | Lower RAM temperature (airflow) |
+| 26 | LLCThrash   | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 27 | BusTurn     | Bus collision on direction switch | tRDWR / tWRRD +2 | - | - |
 | 28 | SeqStorm    | Refresh cycle too short — IMC write buffer overflows during the refresh pause | tRFC +15 | - | - |
-| 29 | FabChain    | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz |
+| 29 | FabChain    | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 
 ## Exit Codes
 
@@ -297,7 +297,7 @@ category yet for this test.
   language you're reading
 - Order: each pass runs through tests 0–29 completely before the next pass
   begins — later passes run on warmed-up DIMMs
-- **Fixed stress windows:** Hammer, HammerStorm, BankConfl, RowCross, and
+- **Fixed stress windows:** ActStorm, HammerStorm, BankConfl, RowCross, and
   WrWrStr work in a fixed window instead of sweeping the whole buffer — 64
   MiB (RefreshStr: 4 MiB; WrWrStr: 256 MiB, since it lives off the
   *distance* between its four regions and needs more room to keep them

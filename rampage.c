@@ -44,7 +44,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.2"
+#define RAMPAGE_VERSION "0.9.3"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1704,10 +1704,10 @@ typedef struct {
 
 static const DiagEntry DIAGNOSIS[] = {
     { "DepChain",     "Latency marginal",
-                       "tCL +2 / tRCD +1",
+                       "tCL +2 / tRCD +2",
                        "VDD(Q) +0.02V", "" },
     { "PtrChase",     "Latency marginal",
-                       "tCL +2 / tRCD +1",
+                       "tCL +2 / tRCD +2",
                        "VDD(Q) +0.02V", "" },
     /* v0.8.0: SSOStorm logs the name of the active pattern phase instead of
      * the test name -- the four patterns indicate different causes
@@ -1716,92 +1716,126 @@ static const DiagEntry DIAGNOSIS[] = {
     { "SSOSolid",     "Signal integrity - all DQ lines switching simultaneously (SSO)",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
-                       "Check DQ drive strength / termination (board-specific)" },
+                       "Check ProcODT / RTT_WR / RTT_PARK and DQ drive strength (board-specific)" },
     { "SSOSolidInv",  "Signal integrity - all DQ lines switching simultaneously (SSO)",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
-                       "Check DQ drive strength / termination (board-specific)" },
+                       "Check ProcODT / RTT_WR / RTT_PARK and DQ drive strength (board-specific)" },
     { "SSOVictim",    "Crosstalk between neighbouring DQ lines",
                        "",
                        "VDDQ +0.02V",
-                       "Check DQ drive strength / termination (board-specific)" },
+                       "Check ProcODT / RTT_WR / RTT_PARK and DQ drive strength (board-specific)" },
     { "SSOCheck",     "Signal integrity at the write-DBI decision threshold",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
-                       "Check DQ drive strength / termination (board-specific)" },
+                       "Check ProcODT / RTT_WR / RTT_PARK and DQ drive strength (board-specific)" },
     { "LoadStep",     "Voltage droop under load transients - regulator cannot follow",
                        "",
                        "VDD/VDDQ +0.02V",
-                       "Raise VDDIO_MEM slightly; note the PMIC voltage lock on some kits" },
+                       "Raise VDDIO slightly; note the PMIC voltage lock on some kits" },
+    /* v0.9.3: cause and fix used to contradict each other -- the cause names
+     * the address/command path, the fix named only the activate-rate brakes.
+     * The bit-reversal permutation walks the address bits in an unusual
+     * order, so the CA bus and the interleave decode are what is under
+     * stress; the high activate rate is a side effect and stays as the
+     * secondary suggestion. */
     { "BitReversal",  "Address-bit error, dual-channel interleave issue",
-                       "tRRD_S/tRRD_L +2 and tFAW +8",
-                       "VDDIO +0.02V", "" },
-    { "RMWStorm",     "Write-combining buffer error",
-                       "tWR +6",
-                       "", "" },
+                       "tCL +2 / tRCD +2; against the activate rate tRRD_S/tRRD_L +2, tFAW +8",
+                       "VDDIO +0.02V, VDD(Q) +0.02V",
+                       "Check CAD bus drive strength (AddrCmd/Cs/Cke, board-specific)" },
+    /* v0.9.3: was "write-combining buffer error", which does not describe
+     * this test -- it runs locked RMW on normal cacheable memory
+     * (__atomic_fetch_*), not NT stores, so no write-combining buffer is
+     * involved at all. What it does produce is a read and a write-back on
+     * the same line over and over: read/write turnaround plus write
+     * recovery. */
+    { "RMWStorm",     "Read-modify-write on the same line - turnaround and write recovery",
+                       "tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2",
+                       "VDD(Q) +0.02V", "" },
+    /* v0.9.3: the whole activate family (FAWStorm, BankConfl, RowCross,
+     * ActStorm, HammerStorm, RowCycle) now carries the temperature hint.
+     * Charge restore and sense-amp settling are temperature dependent on all
+     * of them; previously only RowCycle said so. */
     { "HammerStorm",  "IMC command-queue overflow",
                        "tRRD_S/tRRD_L +2 and tFAW +8",
-                       "", "" },
+                       "", "Lower RAM temperature (airflow)" },
     { "CacheEvict",   "Write-back timing issue",
                        "tWTR_S +2 / tWTR_L +2",
                        "VDD(Q) +0.02V / VDDP +0.02V", "" },
     { "WriteStorm",   "IMC write-queue overflow under sustained write pressure",
-                       "tWR +6",
+                       "tWR +6, tCCDL_WR +4",
                        "", "" },
     { "FabricFld",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
-                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
     { "ProdCons",     "FCLK marginal - Fabric unstable/in error correction",
                        "",
-                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
     { "FabChain",     "FCLK marginal - retry capacity exceeded",
                        "",
-                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
     { "LLCThrash",    "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
-                       "FCLK -33 MHz" },
+                       "FCLK -33 MHz; reduce PBO/CO" },
     { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
                        "",
-                       "SoC Voltage +/-0.02V", "FCLK -33 MHz" },
+                       "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
     /* v0.8.1: CCDCross only applies to multi-CCD CPUs and exercises the
      * longest coherency path there (CCD -> IOD -> CCD). An error here with
      * the remaining FCLK tests clean points at the IOD share rather than at
-     * the fabric clock in general -- hence VDDIO_MEM in addition. */
+     * the fabric clock in general.
+     * v0.9.3: VDDIO removed here -- it supplies the memory interface, not
+     * the fabric, and the path this test walks never touches DRAM. The two
+     * VDDG rails are what feeds the CCD and IOD fabric halves, so they take
+     * its place. */
     { "CCDCross",     "FCLK/IOD marginal - cross-CCD coherency path unstable",
                        "",
-                       "SoC Voltage +/-0.02V, VDDIO_MEM +0.02V",
-                       "FCLK -33 MHz; check UCLK=MCLK coupling" },
+                       "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
+                       "FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO" },
     { "FAWStorm",     "Row-activate rate too high - activate window violated",
                        "tFAW +8, tRRD_S/tRRD_L +2, tRC +1",
-                       "VPP +0.02V", "" },
+                       "VPP +0.02V", "Lower RAM temperature (airflow)" },
+    /* v0.9.3: tCCDL_WR2 added. It is the write-to-write spacing inside one
+     * bank group for the second and every further masked write -- exactly
+     * the pattern this test produces, and the only one of the three
+     * tCCDL_* parameters that the plain write tests do not already cover. */
     { "MaskWr",       "Partial-write path - byte masking / on-die-ECC read-modify-write",
-                       "tWR +6, tWTR_S/tWTR_L +2",
-                       "", "" },
+                       "tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR2 +4",
+                       "VDD(Q) +0.02V", "" },
+    /* v0.9.3: tRFC added on both retention tests, and VDD on RefreshStr
+     * (SoakRetain already had it). Too long a tREFI and too short a tRFC
+     * produce the same signature -- in the first case the cell is refreshed
+     * too late, in the second the refresh is cut off before the charge is
+     * restored. Neither is distinguishable from the error data, so both
+     * belong in the suggestion. VDD is the retention knob itself: the cell
+     * is charged to VDD, so a higher VDD is a larger charge packet and a
+     * longer time until the sense amp can no longer tell it apart from a
+     * zero. */
     { "RefreshStr",   "Retention (temperature-dependent)",
-                       "tREFI -5000",
-                       "", "Lower RAM temperature (airflow)" },
+                       "tREFI -5000, tRFC +15",
+                       "VDD +0.02V", "Lower RAM temperature (airflow)" },
     /* v0.8.1: SoakRetain hits the same axis as RefreshStr, but on the second
      * scale. An error here with RefreshStr clean means: the refresh windows
      * are fine, tREFI is merely stretched too far overall -- hence a
      * considerably larger tREFI step than there. */
     { "SoakRetain",   "Retention over seconds - tREFI stretched too far for weak cells",
-                       "tREFI -10000 (or back to 32768)",
+                       "tREFI -10000 (or back to 32768), tRFC +15",
                        "VDD +0.02V", "Lower RAM temperature (airflow)" },
     { "BusTurn",      "Bus collision on direction switch",
                        "tRDWR / tWRRD +2",
                        "", "" },
     { "RdRdStr",      "Bus collision on tightly consecutive reads (sub-channel/rank switch)",
-                       "tRDRD_SC/SCL/SD/DD +1",
+                       "tRDRD_SC/SCL/SD/DD +1, tCCDL +4",
                        "", "" },
     { "WrWrStr",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
-                       "tWRWR_SC/SCL/SD/DD +1",
+                       "tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4",
                        "", "" },
     { "BankConfl",    "Precharge/activate cycle too short under repeated access to the same bank",
                        "tRP/tRAS +1 and tRC +1/2",
-                       "", "" },
+                       "VPP +0.02V", "Lower RAM temperature (airflow)" },
     { "TLBStress",    "General data corruption under combined page-walk + data access",
-                       "tCL/tRCD/tRP +1",
+                       "tCL +2, tRCD/tRP +2",
                        "VDD(Q) +0.02V", "" },
     { "SeqStorm",     "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
                        "tRFC +15",
@@ -1811,22 +1845,37 @@ static const DiagEntry DIAGNOSIS[] = {
                        "", "" },
     { "RowCross",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
                        "tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8",
-                       "", "" },
+                       "VPP +0.02V", "Lower RAM temperature (airflow)" },
+    /* v0.9.3: the old suggestion "Align sub-channel timings" was not
+     * actionable -- AM5 drives both sub-channels of a DIMM from one set of
+     * timings, there is nothing to align, and the test cannot tell the two
+     * apart either (a DDR5 cache line comes from ONE sub-channel, so which
+     * one carried it is decided by the address, not by the byte lane). What
+     * the test really does is run two independent streams over the two
+     * buffer halves simultaneously, which on top of the sub-channel load
+     * maximises rank and DIMM interleaving -- hence the _SD/_DD spacings.
+     * The DQ analysis resolves the rest: everything inside one byte lane
+     * means one device or one pin and no timing will fix it, spread over all
+     * four lanes means a genuine timing/voltage marginal. */
     { "TwoLaneHi",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "" },
+                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+                       "VDDQ/VDDIO +0.02V",
+                       "Read the DQ analysis below; check ProcODT/RTT_WR (board-specific)" },
     { "TwoLaneLo",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "" },
+                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+                       "VDDQ/VDDIO +0.02V",
+                       "Read the DQ analysis below; check ProcODT/RTT_WR (board-specific)" },
     { "TwoLaneSwHi",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "" },
+                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+                       "VDDQ/VDDIO +0.02V",
+                       "Read the DQ analysis below; check ProcODT/RTT_WR (board-specific)" },
     { "TwoLaneSwLo",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "Align sub-channel timings",
-                       "Slightly raise VDDQ/VDDIO_MEM", "" },
+                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+                       "VDDQ/VDDIO +0.02V",
+                       "Read the DQ analysis below; check ProcODT/RTT_WR (board-specific)" },
     { "ActStorm",     "Row cycle marginal in one bank - sense amp/charge restore under maximum activate rate",
                        "tRP +2, tRAS +2, tRC +2",
-                       "Slightly raise VPP/VDD", "" },
+                       "Slightly raise VPP/VDD", "Lower RAM temperature (airflow)" },
     { "Random",       "General data corruption, broad timing spectrum",
                        "Loosen primary timings and retest individual tests",
                        "Slightly raise VDD/VDDQ", "" },
