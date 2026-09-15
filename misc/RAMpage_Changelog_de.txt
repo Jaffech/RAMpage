@@ -3,6 +3,13 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.4  -  DQ-Analyse nach Absturz
+--------------------------------------------------------------------------------
+  - Die DQ-Analyse entsteht erst am Laufende - ein Lauf, der ohne RESULT-Zeile
+    endet (Freeze, Reboot, BSOD, geschlossenes Fenster), hatte bisher keine.
+    Beim naechsten Start baut RAMpage sie aus den ERROR-Zeilen des neuesten
+    Logs nach, zeigt sie im Menue und haengt sie einmalig an dieses Log an.
+--------------------------------------------------------------------------------
 v0.9.3  -  Diagnosetabelle ueberarbeitet
 --------------------------------------------------------------------------------
   - BitReversal: Ursache und Empfehlung widersprachen sich - die Ursache nennt

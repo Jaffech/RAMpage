@@ -236,6 +236,13 @@ ein Log zuordenbar, wenn Logs mehrerer Maschinen und Versionen verglichen
 werden. In der CSV steht dieser Block als `#`-Kommentarzeilen über der
 Kopfzeile `Test;Errors;Speed (GB/s)`.
 
+Erreicht ein Lauf sein Ende nicht (Freeze, Reboot, BSOD, geschlossenes
+Konsolenfenster), bricht das Log ohne `RESULT:`-Zeile ab und ohne die
+DQ-Analyse, die sonst am Laufende steht. Der nächste Start baut diese Analyse
+aus den `ERROR`-Zeilen des neuesten Logs in `Errorlogs/` nach, zeigt sie im
+Menü und hängt sie einmalig an dieses Log an — so steht sie drin, wenn das Log
+weitergegeben wird.
+
 Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
 
 Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test

@@ -3,6 +3,13 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.4  -  DQ analysis after a crash
+--------------------------------------------------------------------------------
+  - The DQ analysis is only written at the end of a run, so a run that ends
+    without a RESULT line (freeze, reboot, BSOD, closed window) had none. On
+    the next start RAMpage rebuilds it from the ERROR lines of the newest
+    log, shows it in the menu and appends it to that log once.
+--------------------------------------------------------------------------------
 v0.9.3  -  Diagnosis table reworked
 --------------------------------------------------------------------------------
   - BitReversal: cause and suggestion contradicted each other - the cause

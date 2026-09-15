@@ -1,6 +1,10 @@
 /*
  * RAMpage - Aggressive userspace RAM stability tester for Linux & Windows
  *
+ * Copyright 2026 Jaffech
+ * SPDX-License-Identifier: Apache-2.0
+ * Full license text: LICENSE. Copyright/attribution notice: NOTICE.
+ *
  * 30 tests (index 0-29, see TESTS[]) covering DRAM timings, refresh and
  * retention, DQ signal integrity, load transients and the Infinity Fabric.
  * No CLI mode - main() always enters run_interactive_menu().
@@ -33,6 +37,7 @@
   #include <sys/mman.h>
   #include <sys/sysinfo.h>
   #include <sys/stat.h>
+  #include <dirent.h>
 #endif
 
 /* -------------------------------------------------------------------------
@@ -44,7 +49,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.3"
+#define RAMPAGE_VERSION "0.9.4"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -2050,8 +2055,8 @@ static void log_error(int tid, const char *name, uint64_t off,
  * not the flip (see Error.exp_reconstructed). */
 
 /* Both destinations get byte-identical text -- no color codes here, for the
- * same reason as in the RESULTS block above. */
-static void dq_print(const char *fmt, ...)
+ * same reason as in the RESULTS block above. `log` may be NULL. */
+static void dq_print(FILE *log, const char *fmt, ...)
 {
     char    line[256];
     va_list ap;
@@ -2061,10 +2066,20 @@ static void dq_print(const char *fmt, ...)
     va_end(ap);
 
     fputs(line, stdout);
-    if (g_logfile) fputs(line, g_logfile);
+    if (log) fputs(line, log);
 }
 
-static void print_dq_analysis(void)
+/* An entry the analysis can read: expected value known before the write, and
+ * an actual difference to fold. */
+static int dq_usable(const Error *e)
+{
+    return !e->exp_reconstructed && (e->expected ^ e->actual) != 0;
+}
+
+/* v0.9.4: takes the error list and the log as parameters instead of reading
+ * g_errlog/g_logfile, so recover_dq_analysis() can feed it a list parsed
+ * from an unfinished log. */
+static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
 {
     uint64_t lane[4]    = { 0, 0, 0, 0 };   /* errors touching that lane   */
     uint64_t bithist[32] = { 0 };           /* flips per DQ pin            */
@@ -2073,14 +2088,13 @@ static void print_dq_analysis(void)
     unsigned one_lane = 0, to_zero = 0, to_one = 0;
     unsigned dbi_inv = 0;                   /* whole byte lanes inverted   */
 
-    for (unsigned i = 0; i < g_errlog_idx; i++) {
-        uint64_t x = g_errlog[i].expected ^ g_errlog[i].actual;
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t x = errs[i].expected ^ errs[i].actual;
         unsigned lanes_hit = 0, nbits = 0, last_lane = 0;
         unsigned inv_bytes = 0;
         int      seen_lane[4] = { 0, 0, 0, 0 };
 
-        if (g_errlog[i].exp_reconstructed) { skipped++; continue; }
-        if (x == 0)                        { skipped++; continue; }
+        if (!dq_usable(&errs[i])) { skipped++; continue; }
         used++;
 
         for (unsigned b = 0; b < 8; b++) {
@@ -2104,7 +2118,7 @@ static void print_dq_analysis(void)
             while (!((x >> b) & 1ULL)) b++;
             single_bit++;
             /* A direction only means anything for a lone flip. */
-            if ((g_errlog[i].expected >> b) & 1ULL) to_zero++;
+            if ((errs[i].expected >> b) & 1ULL) to_zero++;
             else                                    to_one++;
         } else {
             multi_bit++;
@@ -2113,11 +2127,11 @@ static void print_dq_analysis(void)
 
     if (used == 0) return;
 
-    dq_print("\n  DQ analysis (%u error(s) usable, %u skipped):\n",
-             used, skipped);
-    dq_print("    Byte lanes  :  L0 %-6" PRIu64 " L1 %-6" PRIu64
-             " L2 %-6" PRIu64 " L3 %-6" PRIu64 "\n",
-             lane[0], lane[1], lane[2], lane[3]);
+    dq_print(log, "\n  DQ analysis (%u error(s) usable, %u skipped):\n",
+                  used, skipped);
+    dq_print(log, "    Byte lanes  :  L0 %-6" PRIu64 " L1 %-6" PRIu64
+                  " L2 %-6" PRIu64 " L3 %-6" PRIu64 "\n",
+                  lane[0], lane[1], lane[2], lane[3]);
 
     /* Three strongest DQ pins, descending. */
     {
@@ -2140,13 +2154,13 @@ static void print_dq_analysis(void)
                                     "%sbit %d: %" PRIu64,
                                     pos ? "   " : "", best, bithist[best]);
         }
-        dq_print("    Top DQ pins :  %s\n", bits);
+        dq_print(log, "    Top DQ pins :  %s\n", bits);
 
-        dq_print("    Flip width  :  %u x single-bit, %u x multi-bit"
-                 "   (1->0: %u, 0->1: %u)\n",
-                 single_bit, multi_bit, to_zero, to_one);
-        dq_print("    Confinement :  %u/%u error(s) inside a single byte lane\n",
-                 one_lane, used);
+        dq_print(log, "    Flip width  :  %u x single-bit, %u x multi-bit"
+                      "   (1->0: %u, 0->1: %u)\n",
+                      single_bit, multi_bit, to_zero, to_one);
+        dq_print(log, "    Confinement :  %u/%u error(s) inside a single byte lane\n",
+                      one_lane, used);
         /* v0.9.2: an XOR of exactly 0xFF on one byte is the write-DBI
          * signature. DBI transmits a byte inverted whenever more than four of
          * its eight bits are 0 and marks that in a flag bit; if the flag is
@@ -2158,8 +2172,8 @@ static void print_dq_analysis(void)
          * v0.8.16. Only reported when it occurs; a random byte hits 0xFF with
          * probability 1/256, so a single occurrence is a hint, not proof. */
         if (dbi_inv)
-            dq_print("    DBI inverts :  %u/%u error(s) invert a complete byte"
-                     " (write-DBI decode)\n", dbi_inv, used);
+            dq_print(log, "    DBI inverts :  %u/%u error(s) invert a complete byte"
+                          " (write-DBI decode)\n", dbi_inv, used);
 
         /* Verdict. Deliberately only from a sample size where a lane
          * distribution can be told apart from chance -- with four lanes,
@@ -2171,35 +2185,186 @@ static void print_dq_analysis(void)
                 if (lane[b]) { lanes_used++; only = (int)b; }
 
             if (used < 8) {
-                dq_print("    => too few errors for a pattern verdict\n");
+                dq_print(log, "    => too few errors for a pattern verdict\n");
             } else if (lanes_used == 1 && shown[0] >= 0 &&
                        bithist[shown[0]] * 10 >= total_flips * 8) {
-                dq_print("    => all errors on byte lane %d, %.0f%% of them on "
-                         "bit %d: one DQ pin\n"
-                         "       (bit %d and bit %d are the same pin) - points "
-                         "at a defective\n"
-                         "       device or pin, not at a timing marginal\n",
-                         only,
-                         100.0 * (double)bithist[shown[0]] / (double)total_flips,
-                         shown[0], shown[0], shown[0] + 32);
+                dq_print(log, "    => all errors on byte lane %d, %.0f%% of them on "
+                              "bit %d: one DQ pin\n"
+                              "       (bit %d and bit %d are the same pin) - points "
+                              "at a defective\n"
+                              "       device or pin, not at a timing marginal\n",
+                              only,
+                              100.0 * (double)bithist[shown[0]] / (double)total_flips,
+                              shown[0], shown[0], shown[0] + 32);
             } else if (lanes_used == 1) {
-                dq_print("    => all errors on byte lane %d (bits %d-%d and "
-                         "%d-%d): one byte lane,\n"
-                         "       i.e. one device rather than a global timing "
-                         "marginal\n",
-                         only, only * 8, only * 8 + 7,
-                         only * 8 + 32, only * 8 + 39);
+                dq_print(log, "    => all errors on byte lane %d (bits %d-%d and "
+                              "%d-%d): one byte lane,\n"
+                              "       i.e. one device rather than a global timing "
+                              "marginal\n",
+                              only, only * 8, only * 8 + 7,
+                              only * 8 + 32, only * 8 + 39);
             } else if (lanes_used == 4) {
-                dq_print("    => spread over all four byte lanes: consistent "
-                         "with a timing or\n"
-                         "       voltage marginal, not with a single defective "
-                         "device\n");
+                dq_print(log, "    => spread over all four byte lanes: consistent "
+                              "with a timing or\n"
+                              "       voltage marginal, not with a single defective "
+                              "device\n");
             } else {
-                dq_print("    => %u of 4 byte lanes affected - no clear "
-                         "single-device pattern\n", lanes_used);
+                dq_print(log, "    => %u of 4 byte lanes affected - no clear "
+                              "single-device pattern\n", lanes_used);
             }
         }
     }
+}
+
+/* -------------------------------------------------------------------------
+ * DQ analysis recovered from an unfinished log
+ * ---------------------------------------------------------------------- */
+/* v0.9.4. print_dq_analysis() runs at the very end of main(), so a freeze,
+ * reboot, BSOD or a closed console window leaves a log full of ERROR lines
+ * and no analysis -- 17 of the corpus logs end like that. Ctrl+C is not
+ * affected: sig_handler() lets the run fall through to the RESULTS block.
+ * The ERROR lines carry everything the analysis reads (exp, got and the
+ * `exp~=` marker), so on the next start the analysis is rebuilt from the
+ * file, shown in the menu and appended to that log -- the log is what gets
+ * passed on, so the analysis has to end up in it.
+ *
+ * Only the newest log in ERRORLOG_DIR is considered, and "newest" comes from
+ * the timestamp in the file name, not from the mtime: a copied or touched old
+ * log must not jump the queue. Colleague logs in subfolders are not listed at
+ * all. A log is left alone when it contains RESULT: (the run finished and
+ * printed its own analysis) or the marker line below (already recovered).
+ * Known gap: a second instance started while a first one is still running
+ * takes the live log for a crashed one. */
+#define DQ_RECOVERED_MARK "DQ analysis recovered from this log"
+
+/* errorlog_DDMMYY_HHMM.log -> YYMMDDHHMM as a sortable key, 0 = no match. */
+static uint64_t errorlog_name_key(const char *name)
+{
+    unsigned dd, mo, yy, hh, mi;
+    int      end = 0;
+
+    if (sscanf(name, "errorlog_%2u%2u%2u_%2u%2u.log%n",
+               &dd, &mo, &yy, &hh, &mi, &end) != 5 ||
+        end == 0 || name[end] != '\0')
+        return 0;
+    return ((((uint64_t)yy * 100 + mo) * 100 + dd) * 100 + hh) * 100 + mi;
+}
+
+/* Newest errorlog_*.log directly in ERRORLOG_DIR, as a path for fopen().
+ * `best` holds a full d_name/cFileName (256/260 bytes) -- a matching name is
+ * only 24 characters, but the compiler cannot know that. */
+#define ERRORLOG_NAME_MAX 260
+static int find_newest_errorlog(char *out, size_t outsz)
+{
+    char     best[ERRORLOG_NAME_MAX] = "";
+    uint64_t best_key = 0;
+
+#ifdef _WIN32
+    WIN32_FIND_DATAA fd;
+    HANDLE           h = FindFirstFileA(ERRORLOG_DIR "/errorlog_*.log", &fd);
+
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        uint64_t k = errorlog_name_key(fd.cFileName);
+        if (k > best_key && !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            best_key = k;
+            snprintf(best, sizeof(best), "%s", fd.cFileName);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR           *d = opendir(ERRORLOG_DIR);
+    struct dirent *e;
+
+    if (!d) return 0;
+    while ((e = readdir(d)) != NULL) {
+        uint64_t k = errorlog_name_key(e->d_name);
+        if (k > best_key) {
+            best_key = k;
+            snprintf(best, sizeof(best), "%s", e->d_name);
+        }
+    }
+    closedir(d);
+#endif
+
+    if (best_key == 0) return 0;
+    snprintf(out, outsz, ERRORLOG_DIR "/%s", best);
+    return 1;
+}
+
+/* Called once from the menu, as its own section above the prompt. */
+static void recover_dq_analysis(void)
+{
+    static Error errs[MAX_ERRORS];
+    char         path[sizeof(ERRORLOG_DIR) + ERRORLOG_NAME_MAX];
+    char         line[512], cap[64] = "";
+    unsigned     n = 0, usable = 0;
+    uint64_t     logged = 0;
+    FILE        *f, *log;
+
+    if (!find_newest_errorlog(path, sizeof(path))) return;
+    if ((f = fopen(path, "r")) == NULL) return;
+    while (fgets(line, sizeof(line), f)) {
+        const char *pe, *pg;
+        int         recon;
+
+        if (strncmp(line, "RESULT:", 7) == 0 || strstr(line, DQ_RECOVERED_MARK)) {
+            fclose(f);
+            return;
+        }
+        /* FAIL lines repeat the first ERROR line of a test -- skip them. */
+        if (strncmp(line, "ERROR ", 6) != 0) continue;
+        logged++;
+        if (n == MAX_ERRORS) continue;   /* same cap as the live g_errlog */
+
+        pe = strstr(line, "  exp");
+        pg = strstr(line, "  got=0x");
+        if (!pe || !pg) continue;
+        pe += 5;
+        recon = (*pe == '~');
+        if (recon) pe++;
+        if (strncmp(pe, "=0x", 3) != 0) continue;
+        /* The `~` only exists since v0.8.15. ProdCons is the one test with a
+         * reconstructed expected value, so older logs are caught by name. */
+        if (strstr(line, " ProdCons ")) recon = 1;
+
+        errs[n].expected          = strtoull(pe + 3, NULL, 16);
+        errs[n].actual            = strtoull(pg + 8, NULL, 16);
+        errs[n].exp_reconstructed = recon;
+        usable += (unsigned)dq_usable(&errs[n]);
+        n++;
+    }
+    fclose(f);
+
+    if (usable == 0) return;   /* print_dq_analysis() would print nothing */
+    if (logged > n)
+        snprintf(cap, sizeof(cap), ", analysis uses the first %u", n);
+
+    printf(COL_BOLD "Previous run\n" COL_RESET
+           "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
+    printf(COL_YELLOW "  %s has no RESULT line - the run did not finish\n"
+           "  (crash, freeze or closed window). %" PRIu64 " error(s) logged%s.\n"
+           COL_RESET, path, logged, cap);
+
+    log = fopen(path, "a");
+    if (log) {
+        time_t    now = time(NULL);
+        struct tm tm_info;
+        char      ts[32];
+
+        ram_localtime(&now, &tm_info);
+        strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", &tm_info);
+        fprintf(log, "\n═════════ " DQ_RECOVERED_MARK " ═════════\n"
+                "  The run did not finish (no RESULT line). Recovered on %s by\n"
+                "  RAMpage v%s from %" PRIu64 " ERROR line(s)%s.\n",
+                ts, RAMPAGE_VERSION, logged, cap);
+    }
+    print_dq_analysis(errs, n, log);
+    if (log) {
+        fclose(log);
+        printf("\n  Appended to the log.\n");
+    }
+    printf("\n────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
 }
 
 static void flush_buffer(const uint8_t *buf, size_t size)
@@ -7650,6 +7815,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
     set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
     const char *active_preset = "Standard Test";
+    int show_recovered = 1;   /* v0.9.4: first menu only, see recover_dq_analysis() */
 
     for (;;) {
         int ntests = 0;
@@ -7714,6 +7880,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("  [0] Start Test\n");
         printf("  [9] Exit\n\n");
         printf("────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
+        if (show_recovered) {
+            recover_dq_analysis();
+            show_recovered = 0;
+        }
         printf("Selection: ");
         fflush(stdout);
 
@@ -8667,7 +8837,7 @@ int main(int argc, char **argv)
         /* v0.8.15: aggregate only, no raw addresses or values - therefore
          * shown outside expert mode as well, and this is the part of the
          * error output an OC user can actually act on. */
-        print_dq_analysis();
+        print_dq_analysis(g_errlog, g_errlog_idx, g_logfile);
     }
 
     if (g_logfile) {

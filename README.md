@@ -231,6 +231,12 @@ attributable when logs from several machines and versions are compared. In the
 CSV that block sits in `#` comment rows above the `Test;Errors;Speed (GB/s)`
 header row.
 
+If a run never reaches its end (freeze, reboot, BSOD, closed console window),
+the log stops without a `RESULT:` line and without the DQ analysis that is
+normally written at the end. The next start rebuilds that analysis from the
+`ERROR` lines of the newest log in `Errorlogs/`, shows it in the menu and
+appends it to that log once — so the log carries it when it is passed on.
+
 The timestamp allows correlation with external logging software (e.g. a
 temperature logger).
 
