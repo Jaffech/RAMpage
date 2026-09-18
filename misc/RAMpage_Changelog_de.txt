@@ -3,6 +3,11 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.5  -  Changelog gekuerzt
+--------------------------------------------------------------------------------
+  - Aeltere Eintraege (bis v0.8.11 zurueck) durch einen Verweis auf die
+    GitHub-Release-Seite ersetzt, in beiden Sprachen identisch.
+--------------------------------------------------------------------------------
 v0.9.4  -  DQ-Analyse nach Absturz
 --------------------------------------------------------------------------------
   - Die DQ-Analyse entsteht erst am Laufende - ein Lauf, der ohne RESULT-Zeile
