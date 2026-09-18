@@ -1350,6 +1350,16 @@ static volatile uint64_t g_iter_total = 0;
  * persisted between program starts. */
 static int g_expert_mode = 0;
 
+/* Hidden preset "Timing Sweep" (menu code 50, see run_interactive_menu()):
+ * free-text note of which timing is under test on the current run, entered
+ * once at preset selection. Goes as an extra "Timing:" line into the header
+ * of "timing_<stamp>.log" -- the sole output file for this preset (see
+ * main(): it replaces the normal errorlog_*.log/.csv pair instead of
+ * sitting next to it, so it alone carries system info + timing under test +
+ * full per-test results and needs no cross-referencing). The normal
+ * errorlog_*.log/.csv stay completely unaffected for every other preset. */
+static char g_timing_note[64] = "";
+
 /* -------------------------------------------------------------------------
  * RAM frequency detection for RefreshStr (v0.6.2)
  *
@@ -8095,6 +8105,39 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
             active_preset = "Preset 17 Setup";
             continue;
+        case 50: { /* not listed in the menu, personal preset: Timing Sweep.
+                    * All 30 tests, 2 passes of 150 s (2.5 h, between Q&D's
+                    * 60 min and Standard's 3.75 h) -- for characterizing
+                    * which test(s) a single timing pushed to a critical
+                    * level actually triggers, across several machines. Asks
+                    * once which timing is under test; the answer is a free
+                    * text note (g_timing_note), not parsed. Produces only
+                    * "timing_<stamp>.log" (see main()) -- no errorlog_*.log,
+                    * no CSV -- with system info and the timing note both in
+                    * its header, so this one file is everything needed to
+                    * tell which test(s) that timing triggered. */
+            printf("\n" COL_BOLD "Timing Sweep" COL_RESET
+                   " -- which timing are you testing? (e.g. \"tCL\", "
+                   "\"tRCD +2\")\n> ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            {
+                char *p = line;
+                while (*p == ' ' || *p == '\t') p++;
+                size_t len = strlen(p);
+                while (len > 0 &&
+                       (p[len - 1] == '\n' || p[len - 1] == '\r' || p[len - 1] == ' '))
+                    p[--len] = '\0';
+                snprintf(g_timing_note, sizeof(g_timing_note), "%s", p);
+            }
+            *mem_pct   = DEFAULT_MEM_PERCENT;
+            *passes    = 2;
+            *test_secs = 150;
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+            active_preset = "Timing Sweep";
+            continue;
+        }
         case 1337: /* not listed in the menu: expert mode on/off, shows
                     * offset/expected/got again (see log_error()) */
             g_expert_mode = !g_expert_mode;
@@ -8311,7 +8354,20 @@ int main(int argc, char **argv)
         ram_localtime(&now, &tm_info);
         char stamp[32];
         if (strftime(stamp, sizeof(stamp), "%d%m%y_%H%M", &tm_info) > 0) {
-            if (errorlog_dir_ok) {
+            /* Timing Sweep preset (menu code 50): a single "timing_" file
+             * instead of the errorlog_*.log/.csv pair -- no CSV at all (see
+             * the fopen(g_csvpath) call below, skipped for this preset), the
+             * system info that would otherwise only live in the errorlog
+             * goes straight into this file's own header instead (see the
+             * g_logfile header block below, "Timing:" line). The normal
+             * errorlog_*.log/.csv naming and content stay untouched for
+             * every other preset. */
+            if (strcmp(active_preset, "Timing Sweep") == 0) {
+                if (errorlog_dir_ok)
+                    snprintf(g_logpath, sizeof(g_logpath), ERRORLOG_DIR "/timing_%s.log", stamp);
+                else
+                    snprintf(g_logpath, sizeof(g_logpath), "timing_%s.log", stamp);
+            } else if (errorlog_dir_ok) {
                 snprintf(g_logpath, sizeof(g_logpath), ERRORLOG_DIR "/errorlog_%s.log", stamp);
                 snprintf(g_csvpath, sizeof(g_csvpath), ERRORLOG_DIR "/errorlog_%s.csv", stamp);
             } else {
@@ -8418,28 +8474,35 @@ int main(int argc, char **argv)
          *
          * The metadata goes in as '#' comment rows ABOVE the actual header
          * row, so that "Test;Errors;Speed (GB/s)" stays where every existing
-         * import expects it and a parser can drop the block by its prefix. */
-        g_csvfile = fopen(g_csvpath, "wb");
-        if (!g_csvfile) {
-            fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
-                    g_csvpath, strerror(errno));
-        } else {
-            fprintf(g_csvfile, "# RAMpage;v%s;%s\r\n",
-                    RAMPAGE_VERSION, RAMPAGE_PLATFORM);
-            fprintf(g_csvfile, "# Mode;%s\r\n", active_preset);
-            fprintf(g_csvfile, "# Started;%s\r\n", started_iso);
-            fprintf(g_csvfile, "# CPU;%s\r\n", log_cpu);
-            fprintf(g_csvfile, "# RAM;%s;%s\r\n", log_ram, log_l3);
-            fprintf(g_csvfile, "# DRAM;%s\r\n", log_dram);
-            fprintf(g_csvfile, "# Buffer;%.1f GiB;%d%% of free RAM\r\n",
-                    buf_gib, mem_pct);
-            fprintf(g_csvfile, "# Threads;%d\r\n", nthreads);
-            fprintf(g_csvfile, "# Passes;%d\r\n", passes);
-            fprintf(g_csvfile, "# Seconds per test;%d\r\n", test_secs);
-            fprintf(g_csvfile, "# Tests;%s;%d of %d\r\n",
-                    log_tests, ntests, NUM_TESTS);
-            fprintf(g_csvfile, "Test;Errors;Speed (GB/s)\r\n");
-            fflush(g_csvfile);
+         * import expects it and a parser can drop the block by its prefix.
+         *
+         * Timing Sweep preset (menu code 50): no CSV at all -- g_csvfile
+         * stays NULL, and every write site below is already guarded with
+         * "if (g_csvfile)" for the case where opening it failed, so skipping
+         * it here needs no further changes. */
+        if (strcmp(active_preset, "Timing Sweep") != 0) {
+            g_csvfile = fopen(g_csvpath, "wb");
+            if (!g_csvfile) {
+                fprintf(stderr, COL_YELLOW "[!] Cannot open %s: %s\n" COL_RESET,
+                        g_csvpath, strerror(errno));
+            } else {
+                fprintf(g_csvfile, "# RAMpage;v%s;%s\r\n",
+                        RAMPAGE_VERSION, RAMPAGE_PLATFORM);
+                fprintf(g_csvfile, "# Mode;%s\r\n", active_preset);
+                fprintf(g_csvfile, "# Started;%s\r\n", started_iso);
+                fprintf(g_csvfile, "# CPU;%s\r\n", log_cpu);
+                fprintf(g_csvfile, "# RAM;%s;%s\r\n", log_ram, log_l3);
+                fprintf(g_csvfile, "# DRAM;%s\r\n", log_dram);
+                fprintf(g_csvfile, "# Buffer;%.1f GiB;%d%% of free RAM\r\n",
+                        buf_gib, mem_pct);
+                fprintf(g_csvfile, "# Threads;%d\r\n", nthreads);
+                fprintf(g_csvfile, "# Passes;%d\r\n", passes);
+                fprintf(g_csvfile, "# Seconds per test;%d\r\n", test_secs);
+                fprintf(g_csvfile, "# Tests;%s;%d of %d\r\n",
+                        log_tests, ntests, NUM_TESTS);
+                fprintf(g_csvfile, "Test;Errors;Speed (GB/s)\r\n");
+                fflush(g_csvfile);
+            }
         }
 
         g_logfile = fopen(g_logpath, "w");
@@ -8454,6 +8517,8 @@ int main(int argc, char **argv)
              * extra knowledge if several logs with different presets are
              * present. */
             fprintf(g_logfile, "Mode: %s\n", active_preset);
+            if (g_timing_note[0] != '\0')
+                fprintf(g_logfile, "Timing: %s\n", g_timing_note);
             fprintf(g_logfile, "RAMpage started: %s", ctime(&now));
             fprintf(g_logfile, "CPU : %s\n", log_cpu);
             fprintf(g_logfile, "RAM : %s\n", log_ram);
