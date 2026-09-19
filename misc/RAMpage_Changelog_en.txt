@@ -9,6 +9,7 @@ v0.9.6  -  GB/s is throughput, not bandwidth
     instead of "Bandwidth"; the CSV header is unchanged.
   - README: new note that the value is the data volume the test code requested
     per wall-clock second and is not comparable to AIDA64-style bandwidth.
+  - The live progress line now reads "Throughput: X GB/s".
 --------------------------------------------------------------------------------
 v0.9.5  -  Changelog trimmed
 --------------------------------------------------------------------------------

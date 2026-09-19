@@ -10,6 +10,7 @@ v0.9.6  -  GB/s ist Durchsatz, keine Bandbreite
   - README: neuer Hinweis, dass der Wert die vom Testcode angeforderte
     Datenmenge je Wanduhrsekunde ist und nicht mit AIDA64-Bandbreite
     vergleichbar.
+  - Die Live-Fortschrittszeile zeigt jetzt "Throughput: X GB/s".
 --------------------------------------------------------------------------------
 v0.9.5  -  Changelog gekuerzt
 --------------------------------------------------------------------------------
