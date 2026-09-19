@@ -49,7 +49,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.5"
+#define RAMPAGE_VERSION "0.9.6"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -8775,7 +8775,7 @@ int main(int argc, char **argv)
                         "==================================================\n"
                         "Test       : %s\n"
                         "Duration   : %.0f s\n"
-                        "Bandwidth  : %.2f GB/s\n"
+                        "Throughput : %.2f GB/s\n"
                         "Errors     : %" PRIu64 "\n"
                         "==================================================\n",
                         TESTS[ti].name, total_elapsed_test, avg_gbps,
@@ -8823,12 +8823,12 @@ int main(int argc, char **argv)
     }
 
     /* Per-test summary: list only tests that actually ran (test_mask may
-     * have excluded individual tests). Speed = total bytes / total time
+     * have excluded individual tests). Throughput = total bytes / total time
      * across all passes (a true average, not an instantaneous
      * measurement). */
-    printf("\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
+    printf("\n  %-12s  %8s  %12s\n", "Test", "Errors", "Throughput");
     if (g_logfile)
-        fprintf(g_logfile, "\n  %-12s  %8s  %12s\n", "Test", "Errors", "Speed");
+        fprintf(g_logfile, "\n  %-12s  %8s  %12s\n", "Test", "Errors", "Throughput");
     for (int i = 0; i < NUM_TESTS; i++) {
         /* v0.8.1: list skipped tests with a stated reason instead of
          * omitting them. A missing entry would be indistinguishable from

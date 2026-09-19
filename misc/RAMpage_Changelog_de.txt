@@ -3,6 +3,14 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.6  -  GB/s ist Durchsatz, keine Bandbreite
+--------------------------------------------------------------------------------
+  - Die GB/s-Angabe heisst jetzt "Throughput" (Log-Feld, Ergebnistabelle)
+    statt "Bandwidth"; die CSV-Kopfzeile bleibt unveraendert.
+  - README: neuer Hinweis, dass der Wert die vom Testcode angeforderte
+    Datenmenge je Wanduhrsekunde ist und nicht mit AIDA64-Bandbreite
+    vergleichbar.
+--------------------------------------------------------------------------------
 v0.9.5  -  Changelog gekuerzt
 --------------------------------------------------------------------------------
   - Aeltere Eintraege (bis v0.8.11 zurueck) durch einen Verweis auf die

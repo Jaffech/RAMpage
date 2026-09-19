@@ -204,12 +204,36 @@ Während ein Test läuft, zeigt die Fortschrittszeile Prozent, verbleibende
 Zeit, den Fehlerzähler des aktuellen Tests und den Durchsatz in GB/s (ein
 gleitender Mittelwert, ca. alle 500ms aktualisiert). Der letzte Wert pro
 Test ist der echte Durchschnitt über die komplette Testlaufzeit (Gesamt-
-Bytes ÷ Gesamt-Zeit) — steht auch im Log unter `Bandwidth`; für Vergleiche
+Bytes ÷ Gesamt-Zeit) — steht auch im Log unter `Throughput`; für Vergleiche
 zwischen Läufen ist dieser Wert belastbarer als die live springende
-Anzeige. Die Zahl variiert stark zwischen Tests: latenzgebundene Tests
-(DepChain, PtrChase) zeigen bewusst niedrige Werte, da sie auf
-Zufallszugriffe statt Durchsatz optimiert sind; reine Bandbreiten-Tests
-(Random, WriteStorm) zeigen Werte nahe der tatsächlichen Speicherbandbreite.
+Anzeige.
+
+**Das ist keine Speicherbandbreite und nicht mit AIDA64 & Co. vergleichbar.**
+Die Zahl ist die Datenmenge, die der Testcode selbst angefordert hat
+(Lesen + Schreiben, über alle Threads summiert), geteilt durch die
+Wanduhrzeit — inklusive Setup, Verifikations-Pässen, Flushes und Wartezeiten.
+AIDA misst einen getunten, sequentiellen Streaming-Kernel auf maximale
+Bandbreite; RAMpages Tests sind darauf ausgelegt, den Speicher zu fordern,
+nicht schnell zu sein. Niedrige Werte sind deshalb erwartet und kein
+Hinweis auf ein Problem:
+
+- Abhängige Ketten und latenzgebundene Tests (DepChain, PtrChase, FabChain,
+  BusTurn) liegen konstruktionsbedingt bei rund 1 GB/s.
+- Tests um Teil-Writes, Row-Konflikte oder Bank-/Row-Wechsel (MaskWr,
+  WrWrStr, RdRdStr, BitReversal, RowCycle, ActStorm, BankConfl) landen bei
+  wenigen bis etwa 10 GB/s. Bei den Row-Aktivierungs-Tests ist die
+  Kennzahl die Aktivierungsrate, nicht GB/s.
+- Alle übrigen (CacheEvict, SSOStorm, TwoLane, WriteStorm, SeqStorm,
+  Random, ...) laufen bei grob 15–60 GB/s und kommen der praktischen
+  Plattform-Bandbreite nahe, enthalten aber weiterhin Verify- und Setup-Zeit.
+
+Typische Werte auf einem 9800X3D mit 8 Threads bei 6000 MT/s, nur zur
+Orientierung.
+
+Der Wert hängt außerdem von der Threadzahl ab (unter Linux aus der
+Affinitätsmaske) und zählt, was der Code angefasst hat, nicht was über den
+DRAM-Bus lief — Cache-Treffer blähen ihn auf. Er taugt als grober
+Gesundheitsindikator je Test, nicht als Spezifikation.
 
 Die pro Test angezeigte Restzeit (`Xs left`) gilt nur für diesen einen Test.
 Nach jedem abgeschlossenen Test zeigt eine Zeile `Run remaining : Xh Ym
@@ -251,7 +275,7 @@ Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test
 ==================================================
 Test       : DepChain
 Duration   : 150 s
-Bandwidth  : 42.81 GB/s
+Throughput : 42.81 GB/s
 Errors     : 0
 ==================================================
 ```

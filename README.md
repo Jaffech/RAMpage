@@ -201,11 +201,33 @@ While a test runs, the progress line shows percentage, remaining time, the
 current test's error count, and live throughput in GB/s (a moving average,
 refreshed roughly every 500ms). The final value per test is the true
 average over the whole test (total bytes ÷ total time) — also written to
-the log's `Bandwidth` field; use that one for comparisons across runs, not
-the live number. Values vary a lot between tests: latency-bound tests
-(DepChain, PtrChase) are deliberately low, since they're optimized for
-random access rather than throughput; pure bandwidth tests (Random,
-WriteStorm) are close to actual memory bandwidth.
+the log's `Throughput` field; use that one for comparisons across runs, not
+the live number.
+
+**This is not a memory bandwidth figure and is not comparable to AIDA64
+& co.** The number is the data volume the test code itself requested
+(reads + writes, summed over all threads) divided by wall-clock time,
+including setup, verification passes, flushes and waits. AIDA measures a
+tuned, sequential streaming kernel built for peak bandwidth; RAMpage's
+tests are built to be hard on the memory, not fast. Low values are
+therefore expected and not a sign of a problem:
+
+- Dependent-chain and latency-bound tests (DepChain, PtrChase, FabChain,
+  BusTurn) sit around 1 GB/s by design.
+- Tests built around partial writes, row conflicts or bank/row cycling
+  (MaskWr, WrWrStr, RdRdStr, BitReversal, RowCycle, ActStorm, BankConfl)
+  land at a few GB/s up to roughly 10. For the row-activation tests the
+  figure of merit is the activation rate, not GB/s.
+- Everything else (CacheEvict, SSOStorm, TwoLane, WriteStorm, SeqStorm,
+  Random, ...) runs at roughly 15-60 GB/s and comes close to the platform's
+  practical bandwidth, but still includes verification and setup time.
+
+Typical values on a 9800X3D with 8 threads at 6000 MT/s, for orientation only.
+
+The value also depends on the thread count (taken from the CPU affinity
+mask on Linux) and counts what the code accessed, not what crossed the DRAM
+bus — cache hits inflate it, so treat it as a rough per-test health
+indicator, not a spec.
 
 The remaining time shown per test (`Xs left`) is only for that one test.
 After each finished test, a `Run remaining : Xh Ym  (ETA HH:MM)` line shows
@@ -246,7 +268,7 @@ writes a block to the log:
 ==================================================
 Test       : DepChain
 Duration   : 150 s
-Bandwidth  : 42.81 GB/s
+Throughput : 42.81 GB/s
 Errors     : 0
 ==================================================
 ```
