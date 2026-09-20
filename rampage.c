@@ -8138,6 +8138,19 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             active_preset = "Timing Sweep";
             continue;
         }
+        case 100: /* not listed in the menu, personal preset: all 30 tests,
+                   * 2 passes of 300 s (5 h). Control run for FCLK-marginal
+                   * setups that failed under [4] FCLK Tests: several of
+                   * those fails only came after > 150 s, which Standard/
+                   * Overnight (120-180 s) would never reach, so the control
+                   * needs the same 300 s window to be comparable. */
+            *mem_pct   = DEFAULT_MEM_PERCENT;
+            *passes    = 2;
+            *test_secs = 300;
+            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+            active_preset = "Gupsterg Preset";
+            continue;
         case 1337: /* not listed in the menu: expert mode on/off, shows
                     * offset/expected/got again (see log_error()) */
             g_expert_mode = !g_expert_mode;
