@@ -113,9 +113,17 @@ Actual Testsettings
 [6] List available tests
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
+[9] Error sound: OFF
 [0] Start Test
-[9] Exit
 ```
+
+`[9]` toggles an error sound (off by default): one tone per failed test, three
+at the end of a failed run. On Windows it drives the mainboard buzzer when
+`inpoutx64.dll` sits next to the `.exe` (not shipped; its driver needs admin
+rights on first use and does not load with Memory Integrity on), otherwise it
+plays the Windows error sound over the speakers. On Linux it uses the `pcspkr`
+device if writable (root or `input` group), otherwise the terminal bell and
+the system error sound. The menu line shows which path is active.
 
 ## Tests (Index 0–29, sorted by severity)
 

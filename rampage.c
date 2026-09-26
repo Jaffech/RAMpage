@@ -38,6 +38,10 @@
   #include <sys/sysinfo.h>
   #include <sys/stat.h>
   #include <dirent.h>
+  #include <fcntl.h>
+  #include <spawn.h>
+  #include <sys/wait.h>
+  #include <linux/input.h>
 #endif
 
 /* -------------------------------------------------------------------------
@@ -49,7 +53,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.6"
+#define RAMPAGE_VERSION "0.9.7"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -399,6 +403,81 @@ static int ram_ensure_dir(const char *path)
 {
     if (CreateDirectoryA(path, NULL)) return 1;
     return (GetLastError() == ERROR_ALREADY_EXISTS);
+}
+
+/* v0.9.7: error sound ([9] in the menu). The mainboard buzzer is only
+ * reachable through PIT channel 2 and port 0x61 -- port I/O needs ring 0,
+ * and Beep()/MessageBeep() have both gone through the audio stack for years.
+ * inpoutx64.dll (which installs its own kernel driver) is therefore loaded
+ * optionally at runtime and only from the directory of the .exe, never via
+ * the DLL search path (no planting through the working directory). It is
+ * not shipped. Without it, or when its driver does not open (no admin on the
+ * first use, vulnerable-driver blocklist with Memory Integrity on),
+ * MessageBeep() plays the system error sound over the speakers. */
+typedef void  (__stdcall *inpout_out32_fn)(short, short);
+typedef short (__stdcall *inpout_inp32_fn)(short);
+typedef BOOL  (__stdcall *inpout_open_fn)(void);
+
+static inpout_out32_fn g_inp_out32 = NULL;
+static inpout_inp32_fn g_inp_inp32 = NULL;
+static int             g_sound_pcspk = -1;  /* -1 = not probed yet */
+static const char     *g_sound_desc  = "";
+
+static void ram_sound_probe(void)
+{
+    if (g_sound_pcspk >= 0) return;
+    g_sound_pcspk = 0;
+    g_sound_desc  = "system sound, no inpoutx64.dll next to the .exe";
+
+    char  path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    char *slash = strrchr(path, '\\');
+    if (!slash || (size_t)(slash + 1 - path) + sizeof("inpoutx64.dll") > MAX_PATH)
+        return;
+    strcpy(slash + 1, "inpoutx64.dll");
+
+    HMODULE h = LoadLibraryA(path);
+    if (!h) return;
+    /* via void(*)(void): FARPROC -> typed pointer, without -Wcast-function-type */
+    inpout_out32_fn o  = (inpout_out32_fn)(void (*)(void))GetProcAddress(h, "Out32");
+    inpout_inp32_fn i  = (inpout_inp32_fn)(void (*)(void))GetProcAddress(h, "Inp32");
+    inpout_open_fn  op = (inpout_open_fn)(void (*)(void))GetProcAddress(h, "IsInpOutDriverOpen");
+    if (!o || !i || !op || !op()) {
+        FreeLibrary(h);
+        g_sound_desc = "system sound, inpoutx64 driver not loaded";
+        return;
+    }
+    g_inp_out32   = o;
+    g_inp_inp32   = i;
+    g_sound_pcspk = 1;
+    g_sound_desc  = "PC speaker";
+}
+
+static void ram_pcspk_tone(unsigned hz, unsigned ms)
+{
+    unsigned div = 1193182u / hz;          /* PIT input clock */
+    g_inp_out32(0x43, 0xB6);               /* channel 2, lo/hi, square wave */
+    g_inp_out32(0x42, (short)(div & 0xFF));
+    g_inp_out32(0x42, (short)(div >> 8));
+    short p = g_inp_inp32(0x61);
+    g_inp_out32(0x61, (short)(p | 3));     /* gate + speaker on */
+    Sleep(ms);
+    g_inp_out32(0x61, (short)(p & 0xFC));
+}
+
+static void ram_sound_alert(int count)
+{
+    ram_sound_probe();
+    for (int k = 0; k < count; k++) {
+        if (g_sound_pcspk == 1) {
+            ram_pcspk_tone(1000, 200);
+            if (k + 1 < count) Sleep(150);
+        } else {
+            MessageBeep(MB_ICONHAND);
+            if (k + 1 < count) Sleep(700);  /* async, let it finish first */
+        }
+    }
 }
 
 #else /* Linux / POSIX */
@@ -765,6 +844,83 @@ static int ram_ensure_dir(const char *path)
 {
     if (mkdir(path, 0755) == 0) return 1;
     return (errno == EEXIST);
+}
+
+/* v0.9.7: see the Windows variant above. Here the buzzer is reachable
+ * without a driver of our own via the pcspkr input device (EV_SND/SND_TONE),
+ * which needs write access (root or the "input" group). Otherwise the
+ * terminal bell plus, if installed, the freedesktop error sound through
+ * pw-play/paplay. posix_spawnp() and not fork(): glibc spawns with
+ * CLONE_VM|CLONE_VFORK, a fork() would have to duplicate the page tables of
+ * the test buffer. */
+#define PCSPKR_DEV   "/dev/input/by-path/platform-pcspkr-event-spkr"
+#define ERROR_SOUND  "/usr/share/sounds/freedesktop/stereo/dialog-error.oga"
+
+static int         g_sound_pcspk = -1;  /* -1 = not probed yet */
+static int         g_spkr_fd     = -1;
+static const char *g_sound_desc  = "";
+
+static void ram_sound_probe(void)
+{
+    if (g_sound_pcspk >= 0) return;
+    g_spkr_fd = open(PCSPKR_DEV, O_WRONLY | O_CLOEXEC);
+    if (g_spkr_fd >= 0) {
+        g_sound_pcspk = 1;
+        g_sound_desc  = "PC speaker";
+    } else {
+        g_sound_pcspk = 0;
+        g_sound_desc  = (errno == EACCES)
+            ? "system sound, no write access to pcspkr"
+            : "system sound, no pcspkr device";
+    }
+}
+
+static void ram_pcspk_tone(unsigned hz, unsigned ms)
+{
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type  = EV_SND;
+    ev.code  = SND_TONE;
+    ev.value = (int)hz;
+    if (write(g_spkr_fd, &ev, sizeof(ev)) < 0) return;
+    usleep(ms * 1000);
+    ev.value = 0;
+    if (write(g_spkr_fd, &ev, sizeof(ev)) < 0) return;
+}
+
+static void ram_play_system_sound(void)
+{
+    fputs("\a", stdout);
+    fflush(stdout);
+    if (access(ERROR_SOUND, R_OK) != 0) return;
+
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}   /* reap earlier players */
+
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) return;
+    posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    static const char *players[] = { "pw-play", "paplay" };
+    for (size_t i = 0; i < sizeof(players) / sizeof(players[0]); i++) {
+        char *argv[] = { (char *)players[i], (char *)ERROR_SOUND, NULL };
+        pid_t pid;
+        if (posix_spawnp(&pid, players[i], &fa, NULL, argv, environ) == 0) break;
+    }
+    posix_spawn_file_actions_destroy(&fa);
+}
+
+static void ram_sound_alert(int count)
+{
+    ram_sound_probe();
+    for (int k = 0; k < count; k++) {
+        if (g_sound_pcspk == 1) {
+            ram_pcspk_tone(1000, 200);
+            if (k + 1 < count) usleep(150000);
+        } else {
+            ram_play_system_sound();
+            if (k + 1 < count) usleep(700000);
+        }
+    }
 }
 
 #endif
@@ -1349,6 +1505,13 @@ static volatile uint64_t g_iter_total = 0;
  * because expert mode was off during the run itself. Runtime-only, not
  * persisted between program starts. */
 static int g_expert_mode = 0;
+
+/* v0.9.7: error sound, toggled via [9] in the menu (see ram_sound_alert()).
+ * Played by the driver thread after the aborted test has been joined, never
+ * from log_error() -- that runs in the workers under g_mutex, and a blocking
+ * tone there would stall every thread reporting an error. Runtime-only, off
+ * by default (nobody wants a beeping box overnight unasked). */
+static int g_error_sound = 0;
 
 /* Hidden preset "Timing Sweep" (menu code 50, see run_interactive_menu()):
  * free-text note of which timing is under test on the current run, entered
@@ -7790,7 +7953,7 @@ static int parse_menu_choice(const char *line, int *out)
  *
  * Presets [1]-[4] only set the configuration (switchable several times before
  * starting) - [0] starts the test run with the configuration selected last,
- * [9] exits the program without testing. */
+ * [9] toggles the error sound (until v0.9.6: exit without testing). */
 static int run_interactive_menu(int *mem_pct, int *passes,
                                  int *test_secs, int *test_mask,
                                  int *ram_speed_mts_out, int *ram_trefi_out,
@@ -7886,9 +8049,12 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
         printf("  [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)\n");
-        printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n\n");
-        printf("  [0] Start Test\n");
-        printf("  [9] Exit\n\n");
+        printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
+        if (g_error_sound)
+            printf("  [9] Error sound: ON (%s)\n\n", g_sound_desc);
+        else
+            printf("  [9] Error sound: OFF\n\n");
+        printf("  [0] Start Test\n\n");
         printf("────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         if (show_recovered) {
             recover_dq_analysis();
@@ -8288,8 +8454,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             *ram_trefi_out     = ram_trefi;
             *preset_name_out   = active_preset;
             return 1;
-        case 9:
-            return 0;
+        case 9: /* v0.9.7: error sound on/off. Replaces the former
+                 * [9] Exit -- the window is closed via its X anyway. */
+            g_error_sound = !g_error_sound;
+            if (g_error_sound) ram_sound_alert(1);  /* test tone: audible right away */
+            continue;
         default:
             printf(COL_YELLOW "\nInvalid selection.\n\n" COL_RESET);
             continue;
@@ -8775,6 +8944,10 @@ int main(int argc, char **argv)
              * regular case, otherwise there would be an extra empty line. */
             if (!stopped_early) printf("\n");
 
+            /* v0.9.7: one tone per failed test, see g_error_sound. The
+             * workers are joined, the next test's clock has not started. */
+            if (stopped_early && g_error_sound) ram_sound_alert(1);
+
             /* The per-test block into the log, by user/colleague request:
              * previously the log held ONLY the STATUS table (filled only on
              * errors) plus the closing RESULT line -- the GB/s reached per
@@ -8821,6 +8994,10 @@ int main(int argc, char **argv)
         printf(COL_RED "%" PRIu64 "  – FAIL\n" COL_RESET, g_errors);
     printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
            COL_RESET);
+    fflush(stdout);
+    /* v0.9.7: three tones at the end of a failed run, for whoever was not
+     * at the machine when the per-test tone went off. */
+    if (g_errors > 0 && g_error_sound) ram_sound_alert(3);
 
     /* v0.8.6: the same RESULTS box + per-test table additionally at the end
      * of the log file -- previously only the terse RESULT: PASS/FAIL line

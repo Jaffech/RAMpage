@@ -3,6 +3,15 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.7  -  Fehlerton
+--------------------------------------------------------------------------------
+  - Neuer Menuepunkt [9] Error sound (Standard aus): ein Ton je
+    fehlgeschlagenem Test, drei am Laufende. [9] Exit entfaellt, das Fenster
+    wird ohnehin ueber das X geschlossen.
+  - Windows: Mainboard-Buzzer ueber inpoutx64.dll neben der .exe (nicht
+    mitgeliefert, Port-I/O braucht Ring 0), sonst Windows-Fehlersound.
+    Linux: pcspkr-Geraet, sonst Terminal-Bell und System-Fehlersound.
+--------------------------------------------------------------------------------
 v0.9.6  -  GB/s ist Durchsatz, keine Bandbreite
 --------------------------------------------------------------------------------
   - Die GB/s-Angabe heisst jetzt "Throughput" (Log-Feld, Ergebnistabelle)

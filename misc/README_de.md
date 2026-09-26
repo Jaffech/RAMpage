@@ -115,9 +115,18 @@ Actual Testsettings
 [6] List available tests
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
+[9] Error sound: OFF
 [0] Start Test
-[9] Exit
 ```
+
+`[9]` schaltet einen Fehlerton ein (standardmäßig aus): ein Ton je fehlgeschlagenem
+Test, drei am Ende eines fehlgeschlagenen Laufs. Unter Windows piept der
+Mainboard-Buzzer, wenn `inpoutx64.dll` neben der `.exe` liegt (nicht
+mitgeliefert; der Treiber braucht beim ersten Start Adminrechte und lädt nicht
+bei aktivierter Speicher-Integrität), sonst spielt der Windows-Fehlersound über
+die Lautsprecher. Unter Linux wird das `pcspkr`-Gerät genutzt, falls schreibbar
+(root oder Gruppe `input`), sonst Terminal-Bell und System-Fehlersound. Die
+Menüzeile zeigt, welcher Weg aktiv ist.
 
 ## Tests (Index 0–29, sortiert nach Härtegrad)
 

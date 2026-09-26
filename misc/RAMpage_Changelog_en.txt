@@ -3,6 +3,15 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.7  -  Error sound
+--------------------------------------------------------------------------------
+  - New menu item [9] Error sound (off by default): one tone per failed test,
+    three at the end of the run. [9] Exit is gone, the window is closed via
+    its X anyway.
+  - Windows: mainboard buzzer via inpoutx64.dll next to the .exe (not
+    shipped, port I/O needs ring 0), otherwise the Windows error sound.
+    Linux: pcspkr device, otherwise terminal bell and system error sound.
+--------------------------------------------------------------------------------
 v0.9.6  -  GB/s is throughput, not bandwidth
 --------------------------------------------------------------------------------
   - The GB/s figure is now labelled "Throughput" (log field, results table)
