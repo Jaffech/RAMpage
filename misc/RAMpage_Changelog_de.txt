@@ -3,6 +3,14 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.8  -  Menue ohne Logo
+--------------------------------------------------------------------------------
+  - Das Pixel-Logo im Menue entfaellt (rund 200 Zeilen Bilddaten im
+    Quelltext, die Windows-.exe schrumpft auf ~330 KB). Unter der Titelzeile
+    steht jetzt "Copyright 2026 Jaffech".
+  - Start-Banner: "Time/test" zeigt nur noch Sekunden. Bisher wurde auf
+    ganze Minuten abgeschnitten (150 s erschien als "2 min").
+--------------------------------------------------------------------------------
 v0.9.7  -  Fehlerton
 --------------------------------------------------------------------------------
   - Neuer Menuepunkt [9] Error sound (Standard aus): ein Ton je

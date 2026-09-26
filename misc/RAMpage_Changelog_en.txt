@@ -3,6 +3,14 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.8  -  Menu without logo
+--------------------------------------------------------------------------------
+  - The pixel logo in the menu is gone (about 200 lines of image data in
+    the source, the Windows .exe shrinks to ~330 KB). The title line is now
+    followed by "Copyright 2026 Jaffech".
+  - Start banner: "Time/test" shows seconds only. It used to truncate to
+    whole minutes (150 s showed up as "2 min").
+--------------------------------------------------------------------------------
 v0.9.7  -  Error sound
 --------------------------------------------------------------------------------
   - New menu item [9] Error sound (off by default): one tone per failed test,
