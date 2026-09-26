@@ -7790,7 +7790,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         print_centered_rule(menu_title, 100);
         printf(COL_RESET);
         {
-            static const char copyright[] = "Copyright 2026 Jaffech";
+            static const char copyright[] = "Copyright (c) 2026 Jaffech";
             int pad = (100 - (int)strlen(copyright)) / 2;
             printf("%*s%s\n\n", pad, "", copyright);
         }
