@@ -114,6 +114,7 @@ Actual Testsettings
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Error sound: OFF
+[10] Full coverage: OFF
 [0] Start Test
 ```
 
@@ -124,6 +125,18 @@ rights on first use and does not load with Memory Integrity on), otherwise it
 plays the Windows error sound over the speakers. On Linux it uses the `pcspkr`
 device if writable (root or `input` group), otherwise the terminal bell and
 the system error sound. The menu line shows which path is active.
+
+`[10]` toggles full coverage mode (off by default, works with any preset).
+Normally each windowed test (see *Fixed stress windows* below) stays on one
+window per invocation and reaches the rest of the buffer only through further
+passes — about 10 % per test after an Overnight run. With the mode on, the
+window walks through the whole thread buffer tile by tile within every
+invocation, each tile getting an equal share of Time/Test, so a single pass
+covers 100 %. The trade-off is fewer repetitions per row. The result table
+gets a *Coverage* column (worst pass per test): a test that stays below 100 %
+has iterations longer than its share per tile — raise Time/Test. HammerStorm
+always shows 75 %, its aggressor zone is hammered but not verified. ActStorm
+samples bank sets inside each tile rather than touching every line.
 
 ## Tests (Index 0–29, sorted by severity)
 
@@ -404,7 +417,8 @@ says nothing about which bits flipped.
   *distance* between its four regions and needs more room to keep them
   apart) — repeated hits on the same physical cells is what makes
   retention/timing-marginal errors visible in the first place; full-buffer
-  coverage happens across passes (new seed → new window) instead. Low GB/s
+  coverage happens across passes (new seed → new window) instead, or within
+  one pass with `[10]` Full coverage. Low GB/s
   values for these tests are expected, not a bug. RowCycle deliberately has
   no window (since v0.9.1): it gets its repetition rate from 3072 rounds on
   the same measured bank set, so a window would only have cost it rows.

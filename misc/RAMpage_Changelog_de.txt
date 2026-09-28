@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.0  -  Full-Coverage-Modus
+--------------------------------------------------------------------------------
+  - Neuer Schalter [10] Full coverage: die gefensterten Tests wandern mit
+    ihrem Fenster kachelweise durch den ganzen Thread-Puffer, statt je Aufruf
+    auf einer Lage zu bleiben. Ein Pass genuegt, damit jeder Fenstertest
+    100 % des Puffers gesehen hat (bisher ~10 % je Test nach Overnight).
+  - Jede Kachel bekommt denselben Anteil der Testzeit; Preis ist die
+    Wiederholrate je Row. Ein Test, dessen Iterationen laenger dauern als
+    sein Anteil, ueberspringt nichts, sondern endet vor den letzten Kacheln.
+  - Erreichte Abdeckung je Test im Log-Block und als Spalte in der
+    Ergebnistabelle (schlechtester Pass), Modus im Log- und CSV-Kopf.
+    HammerStorm meldet 75 %: seine Aggressor-Zone wird nie verifiziert.
+--------------------------------------------------------------------------------
 v0.9.9  -  DQ-Analyse mit Beat und Burst-Position
 --------------------------------------------------------------------------------
   - Die DQ-Analyse wertet jetzt auch den Beat aus: je Leitung die Aufteilung

@@ -53,7 +53,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.9"
+#define RAMPAGE_VERSION "0.10.0"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1201,6 +1201,13 @@ typedef struct {
     int       pass;
     struct timespec deadline;
     int       use_deadline;
+    /* v0.10.0: full coverage mode (menu [10], see g_full_coverage). Bytes of
+     * ctx->buf the test has verified in this invocation, set only by tests
+     * that do not cover their whole chunk per iteration; cov_used marks them
+     * so the driver can tell "not reported" from 0 %. Reset per test by the
+     * driver. */
+    uint64_t  cov_bytes;
+    int       cov_used;
 } ThreadCtx;
 
 /* v5.4: per-test summary for the final result table. Accumulated across all
@@ -1219,6 +1226,10 @@ typedef struct {
      * reveal that a test silently checked nothing. */
     int      skipped;
     const char *skip_reason;
+    /* v0.10.0: lowest coverage of any pass in full coverage mode (percent),
+     * cov_seen = at least one pass reported one. */
+    double   cov_min;
+    int      cov_seen;
 } TestSummary;
 
 /* Global state */
@@ -1300,6 +1311,17 @@ static int g_expert_mode = 0;
  * tone there would stall every thread reporting an error. Runtime-only, off
  * by default (nobody wants a beeping box overnight unasked). */
 static int g_error_sound = 0;
+
+/* v0.10.0: full coverage mode, toggled via [10] in the menu. The windowed
+ * tests normally sit on ONE window per invocation (see STRESS_WINDOW_BYTES)
+ * and reach the rest of their chunk only through further passes -- about
+ * 10 % of a 3.4 GiB chunk after six passes. With the mode on, the window
+ * walks through the whole chunk tile by tile within every single
+ * invocation instead (see CoverWalk), so one pass is enough for every
+ * windowed test to have seen 100 % of the buffer. The price is repetition:
+ * each tile only gets test_secs / tiles of dwell time. Runtime-only, off by
+ * default. */
+static int g_full_coverage = 0;
 
 /* Hidden preset "Timing Sweep" (menu code 50, see run_interactive_menu()):
  * free-text note of which timing is under test on the current run, entered
@@ -1642,6 +1664,111 @@ static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
 
     *out_offset = offset;
     *out_size   = win;
+}
+
+/* v0.10.0: full coverage mode (see g_full_coverage). The chunk is cut into
+ * tiles of the window size; the last one is shifted back so that it keeps
+ * the full size (tests derive row/page/region counts from win_size once and
+ * must not see a smaller window). Every tile gets an equal share of
+ * test_secs. At each iteration boundary cover_advance() moves on by at most
+ * ONE tile once its share has run out -- a test slower than its share
+ * therefore does not skip tiles, it ends before the last ones, and the
+ * logged coverage says so instead of pretending 100 %.
+ * A tile only counts once at least one iteration on it has COMPLETED
+ * (booked when the walk leaves it, or in cover_end()); an iteration cut
+ * off by the deadline verified only part of it.
+ * The start tile comes from mix64(seed) (same rule as everywhere a seed
+ * becomes an address), so an aborted invocation does not always leave the
+ * same end of the chunk unchecked. */
+typedef struct {
+    size_t   win;     /* window size in bytes, <= ctx->size          */
+    size_t   align;   /* offset granularity in bytes                 */
+    size_t   ntiles;  /* 0 = mode off, window stays where it is      */
+    size_t   first;   /* tile the walk starts at                     */
+    size_t   entered; /* tiles entered so far                        */
+    size_t   cur;     /* tile the window is on                       */
+    uint64_t iter0;   /* iteration that entered it                   */
+} CoverWalk;
+
+static size_t cover_tile_offset(const ThreadCtx *ctx, const CoverWalk *cw,
+                                size_t tile)
+{
+    size_t off = tile * cw->win;
+    if (off > ctx->size - cw->win) off = ctx->size - cw->win;
+    off -= off % cw->align;
+    return off;
+}
+
+/* Bytes of the chunk a tile adds. Tiles are counted as the disjoint
+ * partition [tile*win, (tile+1)*win), the shifted last one up to its real
+ * end -- the sum over all tiles is the chunk minus the < align bytes the
+ * alignment of the last tile leaves out. */
+static size_t cover_tile_share(const ThreadCtx *ctx, const CoverWalk *cw,
+                               size_t tile)
+{
+    size_t start = tile * cw->win;
+    size_t end   = (tile + 1 < cw->ntiles)
+                 ? start + cw->win
+                 : cover_tile_offset(ctx, cw, tile) + cw->win;
+    return (end > start) ? end - start : 0;
+}
+
+/* Starts the walk and returns the offset of the first tile. */
+static size_t cover_begin(ThreadCtx *ctx, CoverWalk *cw, size_t window_bytes,
+                          size_t align)
+{
+    cw->win     = (window_bytes < ctx->size) ? window_bytes : ctx->size;
+    cw->align   = align;
+    cw->ntiles  = (ctx->size + cw->win - 1) / cw->win;
+    cw->first   = (size_t)(mix64(ctx->seed) % (uint64_t)cw->ntiles);
+    cw->entered = 1;
+    cw->cur     = cw->first;
+    cw->iter0   = 0;
+    ctx->cov_used  = 1;
+    ctx->cov_bytes = 0;
+    return cover_tile_offset(ctx, cw, cw->first);
+}
+
+/* Called at the start of iteration `iter`, i.e. after iteration iter-1 has
+ * completed. Returns 1 and updates *offset if the window moved on. */
+static int cover_advance(ThreadCtx *ctx, CoverWalk *cw, uint64_t iter,
+                         size_t *offset)
+{
+    if (cw->entered >= cw->ntiles || !ctx->use_deadline || g_test_secs <= 0)
+        return 0;
+    double elapsed = (double)g_test_secs - deadline_remaining(&ctx->deadline);
+    size_t due = (size_t)(elapsed * (double)cw->ntiles / (double)g_test_secs) + 1;
+    if (due <= cw->entered || iter <= cw->iter0) return 0;
+    ctx->cov_bytes += cover_tile_share(ctx, cw, cw->cur);
+    cw->cur   = (cw->first + cw->entered) % cw->ntiles;
+    cw->iter0 = iter;
+    cw->entered++;
+    *offset = cover_tile_offset(ctx, cw, cw->cur);
+    return 1;
+}
+
+/* At the end of the test: books the tile the window is on if an iteration
+ * on it completed. `iter` = completed iterations (the exit labels sit
+ * after the loop, an aborted iteration never reaches iter++). */
+static void cover_end(ThreadCtx *ctx, const CoverWalk *cw, uint64_t iter)
+{
+    if (cw->ntiles && iter > cw->iter0)
+        ctx->cov_bytes += cover_tile_share(ctx, cw, cw->cur);
+}
+
+/* compute_stress_window() or, in full coverage mode, the first tile of the
+ * walk. The window size is the same in both cases. */
+static void stress_window_begin(ThreadCtx *ctx, CoverWalk *cw,
+                                size_t window_bytes, size_t *out_offset,
+                                size_t *out_size)
+{
+    cw->ntiles = 0;
+    if (!g_full_coverage) {
+        compute_stress_window(ctx, window_bytes, out_offset, out_size);
+        return;
+    }
+    *out_offset = cover_begin(ctx, cw, window_bytes, DRAM_ROW);
+    *out_size   = cw->win;
 }
 
 /* Likely cause + possible fix per test - a mirror of the README table "What
@@ -3028,7 +3155,9 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
      * timings visible. Coverage across the whole buffer comes from new
      * windows per pass, as everywhere else. */
     size_t win_off, win_size;
-    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    const size_t win_full = win_size;
     uint8_t *wbuf = ctx->buf + win_off;
     uint64_t err  = 0, iter = 0;
     uint8_t *set[BANKSET_MAX];
@@ -3047,6 +3176,15 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
     if (pages < 8) { ctx->errors += err; return err; }
 
     do {
+        /* Full coverage mode: next tile, same alignment as above. The
+         * adjustment is below one cache line, pages stays >= 8. */
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off)) {
+            wbuf = ctx->buf + win_off;
+            size_t adj = (size_t)(-(uintptr_t)wbuf) & (CACHE_LINE - 1);
+            wbuf    += adj;
+            win_size = win_full - adj;
+            pages    = win_size / PAGE_BYTES;
+        }
         uint64_t seed = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
                                   ^ ((uint64_t)ctx->thread_id << 40);
         uint64_t bytes_iter = 0;
@@ -3145,6 +3283,7 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 actstorm_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -3191,7 +3330,8 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
     /* v5.0: fixed window instead of a sweep through ctx->size, see the
      * STRESS_WINDOW_BYTES comment. */
     size_t win_off, win_size;
-    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
     size_t    rows = win_size / DRAM_ROW;
     uint64_t  err  = 0, iter = 0;
@@ -3202,6 +3342,10 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
     size_t    words_per_row = DRAM_ROW / sizeof(uint64_t);
 
     do {
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off)) {
+            wbuf = ctx->buf + win_off;
+            p    = (uint64_t *)wbuf;
+        }
         /* Choose distances: 2, 4, 6, 8 rows between write and read row.
          * Even values so that r+gap is a written row as well (the loop
          * advances in steps of two). */
@@ -3296,6 +3440,7 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 rowcross_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -3716,6 +3861,13 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
 
     /* Main thread: write + verify the lower 75% while aggressor hammers */
     size_t n_victim = (ctx->size * 3 / 4) / sizeof(uint64_t);
+    /* Full coverage mode does not move the zones (the aggressor runs in a
+     * subthread on a bank set measured once per invocation); it only
+     * reports that the aggressor quarter is never verified here. */
+    if (g_full_coverage) {
+        ctx->cov_used  = 1;
+        ctx->cov_bytes = n_victim * sizeof(uint64_t);
+    }
 
     do {
         uint64_t seed = ctx->seed ^ (iter * 0xFACEB00CDEADULL)
@@ -3923,7 +4075,8 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
      * many hundreds of ms with a large buffer, while the few-microsecond
      * wait windows drown in the noise. */
     size_t win_off, win_size;
-    compute_stress_window(ctx, REFRESH_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, REFRESH_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
     uint64_t *p    = (uint64_t *)wbuf;
     size_t    n    = win_size / sizeof(uint64_t);
@@ -3937,6 +4090,10 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
     const int   n_intervals = g_refresh_n_intervals;
 
     do {
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off)) {
+            wbuf = ctx->buf + win_off;
+            p    = (uint64_t *)wbuf;
+        }
         long wait_ns = refresh_ns[iter % n_intervals];
 
         uint64_t seed = ctx->seed ^ (iter * 0xC0DE0000CAFE0000ULL);
@@ -4036,6 +4193,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 refreshstress_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -4230,7 +4388,13 @@ static uint64_t test_depchain(ThreadCtx *ctx)
      * loop. */
     int half_bits = feistel_half_bits_for(wn);
 
+    /* Full coverage mode: tiles of wn words instead of the slide below. */
+    CoverWalk cw = { .ntiles = 0 };
+    size_t    cov_off = g_full_coverage
+        ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t)) : 0;
+
     do {
+        if (iter > 0) cover_advance(ctx, &cw, iter, &cov_off);
         uint64_t seed    = ctx->seed ^ (iter * 0xABCD1234EF005678ULL)
                                      ^ ((uint64_t)ctx->thread_id << 32);
         uint64_t key     = seed ^ 0xFEEDBEEF00000000ULL;
@@ -4256,6 +4420,7 @@ static uint64_t test_depchain(ThreadCtx *ctx)
             ? (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
                        % (uint64_t)span)
             : 0;
+        if (cw.ntiles) window_start = cov_off / sizeof(uint64_t);
         uint64_t *wp = p + window_start;
 
         /* v5.10: perm(k) is now computed on demand via the Feistel bijection
@@ -4318,6 +4483,7 @@ static uint64_t test_depchain(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 depchain_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -4339,7 +4505,13 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
 
     int half_bits = feistel_half_bits_for(wn);
 
+    /* Full coverage mode, see test_depchain(). */
+    CoverWalk cw = { .ntiles = 0 };
+    size_t    cov_off = g_full_coverage
+        ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t)) : 0;
+
     do {
+        if (iter > 0) cover_advance(ctx, &cw, iter, &cov_off);
         uint64_t seed    = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
                                      ^ ((uint64_t)ctx->thread_id << 40);
         uint64_t key     = seed ^ 0xC0FFEE0000000000ULL;
@@ -4354,6 +4526,7 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
         size_t window_start =
             (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
                      % (uint64_t)span);
+        if (cw.ntiles) window_start = cov_off / sizeof(uint64_t);
         uint64_t *wp = p + window_start;
 
         /* v5.10: perm(i) via the Feistel bijection instead of a Fisher-Yates
@@ -4403,6 +4576,7 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 ptrchase_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -4446,7 +4620,15 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
 
     if (bits < 2) { ctx->errors += err; return err; }
 
+    /* Full coverage mode: two tiles of n_pow2 words (start and end of the
+     * chunk) instead of the slide below, see test_depchain(). */
+    CoverWalk cw = { .ntiles = 0 };
+    size_t    cov_off = g_full_coverage
+        ? cover_begin(ctx, &cw, n_pow2 * sizeof(uint64_t), sizeof(uint64_t))
+        : 0;
+
     do {
+        if (iter > 0) cover_advance(ctx, &cw, iter, &cov_off);
         uint64_t key = ctx->seed ^ (iter * 0x55AA55AA55AA55AAULL)
                                  ^ ((uint64_t)ctx->thread_id << 32);
         uint64_t bytes_iter = 0;
@@ -4465,6 +4647,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
                              ? (size_t)(((mix64(ctx->seed) % (uint64_t)span)
                                          + iter * (n_pow2 / 2)) % (uint64_t)span)
                              : 0;
+        if (cw.ntiles) window_start = cov_off / sizeof(uint64_t);
         uint64_t *q = p + window_start;
 
         /* Phase 1: write sequentially */
@@ -4545,6 +4728,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 bitreversal_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -5029,7 +5213,8 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
     /* v5.0: fixed window instead of a sweep through ctx->size, see the
      * STRESS_WINDOW_BYTES comment. */
     size_t win_off, win_size;
-    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
     uint64_t *p    = (uint64_t *)wbuf;
     uint64_t  err  = 0, iter = 0;
@@ -5043,6 +5228,10 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
     if (rows < 64) { ctx->errors += err; return err; }
 
     do {
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off)) {
+            wbuf = ctx->buf + win_off;
+            p    = (uint64_t *)wbuf;
+        }
         size_t   stride_rows = bank_strides[iter % n_strides];
         uint64_t seed = ctx->seed ^ (iter * 0xBA0000CAFE000000ULL);
         uint64_t key  = seed ^ 0xC0DEBABE00000000ULL;
@@ -5157,6 +5346,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 bankconflict_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -5216,7 +5406,8 @@ static inline uint64_t faw_word(uint64_t key, size_t row, size_t word)
 static uint64_t test_fawstorm(ThreadCtx *ctx)
 {
     size_t win_off, win_size;
-    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint8_t  *wbuf = ctx->buf + win_off;
     size_t    rows = win_size / DRAM_ROW;
     uint64_t  err  = 0, iter = 0;
@@ -5227,6 +5418,8 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
     if (rows < 64) { ctx->errors += err; return err; }
 
     do {
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off))
+            wbuf = ctx->buf + win_off;
         size_t   stride = faw_strides[iter % FAW_N_STRIDES];
         /* The column position within the row rotates along, so that not
          * always the same cache line of every row is tested. */
@@ -5295,6 +5488,7 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 fawstorm_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -5770,7 +5964,8 @@ static const long LOADSTEP_PERIODS_NS[] = {
 static uint64_t test_loadstep(ThreadCtx *ctx)
 {
     size_t win_off, win_size;
-    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
     size_t    n   = win_size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
@@ -5779,6 +5974,8 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
     if (n < LOADSTEP_CHUNK_WORDS) { ctx->errors += err; return err; }
 
     do {
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off))
+            p = (uint64_t *)(ctx->buf + win_off);
         long   period_ns = LOADSTEP_PERIODS_NS[iter % LOADSTEP_N_PERIODS];
         double period    = (double)period_ns / 1e9;
         double half      = period / 2.0;
@@ -5852,6 +6049,7 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 loadstep_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -5924,7 +6122,8 @@ static inline uint64_t maskwr_over(uint64_t key, size_t line, int round)
 static uint64_t test_maskwrite(ThreadCtx *ctx)
 {
     size_t win_off, win_size;
-    compute_stress_window(ctx, STRESS_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, STRESS_WINDOW_BYTES, &win_off, &win_size);
     uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
     uint64_t  err = 0, iter = 0;
 
@@ -5933,6 +6132,10 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
     if (lines < 2) { ctx->errors += err; return err; }
 
     do {
+        /* Only here, between two iterations: the previous one has verified
+         * every line including the done_round bookkeeping. */
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off))
+            p = (uint64_t *)(ctx->buf + win_off);
         uint64_t key    = ctx->seed ^ (iter * 0x4D3A5F1200BEEF00ULL)
                                     ^ ((uint64_t)ctx->thread_id << 40);
         size_t   tgt    = (size_t)(iter % CL_WORDS);        /* target word in the line */
@@ -6049,6 +6252,7 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 maskwrite_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -6293,7 +6497,8 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
      * pattern, the region split and the verification stay unchanged - only
      * the region they run over shrinks. */
     size_t win_off, win_size;
-    compute_stress_window(ctx, WRWR_WINDOW_BYTES, &win_off, &win_size);
+    CoverWalk cw;
+    stress_window_begin(ctx, &cw, WRWR_WINDOW_BYTES, &win_off, &win_size);
     uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
     size_t    n   = win_size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
@@ -6311,6 +6516,14 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
     int half_bits = feistel_half_bits_for(region);
 
     do {
+        /* The four regions keep their distance, only the base moves. */
+        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off)) {
+            p  = (uint64_t *)(ctx->buf + win_off);
+            r0 = p;
+            r1 = p + region;
+            r2 = p + region * 2;
+            r3 = p + region * 3;
+        }
         uint64_t seed = ctx->seed ^ (iter * 0x5757575757575757ULL)
                                   ^ ((uint64_t)ctx->thread_id << 24);
         uint64_t key      = seed ^ 0xFEDCBA9876543210ULL;
@@ -6421,6 +6634,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 wrwrstress_done:;
+    cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
@@ -8093,9 +8307,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("  [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)\n");
         printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
         if (g_error_sound)
-            printf("  [9] Error sound: ON (%s)\n\n", g_sound_desc);
+            printf("  [9] Error sound: ON (%s)\n", g_sound_desc);
         else
-            printf("  [9] Error sound: OFF\n\n");
+            printf("  [9] Error sound: OFF\n");
+        printf("  [10] Full coverage: %s\n\n",
+               g_full_coverage ? "ON (windows walk the whole buffer)" : "OFF");
         printf("  [0] Start Test\n\n");
         printf("────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         if (show_recovered) {
@@ -8501,6 +8717,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             g_error_sound = !g_error_sound;
             if (g_error_sound) ram_sound_alert(1);  /* test tone: audible right away */
             continue;
+        case 10: /* v0.10.0: full coverage mode on/off, see g_full_coverage.
+                  * Independent of the preset, like [9]. */
+            g_full_coverage = !g_full_coverage;
+            continue;
         default:
             printf(COL_YELLOW "\nInvalid selection.\n\n" COL_RESET);
             continue;
@@ -8724,6 +8944,8 @@ int main(int argc, char **argv)
                 fprintf(g_csvfile, "# Seconds per test;%d\r\n", test_secs);
                 fprintf(g_csvfile, "# Tests;%s;%d of %d\r\n",
                         log_tests, ntests, NUM_TESTS);
+                if (g_full_coverage)
+                    fprintf(g_csvfile, "# Coverage;full\r\n");
                 fprintf(g_csvfile, "Test;Errors;Speed (GB/s)\r\n");
                 fflush(g_csvfile);
             }
@@ -8755,6 +8977,8 @@ int main(int argc, char **argv)
                     passes == 1 ? "" : "es", test_secs);
             fprintf(g_logfile, "Tests : %s  (%d of %d)\n",
                     log_tests, ntests, NUM_TESTS);
+            if (g_full_coverage)
+                fprintf(g_logfile, "Coverage: full (windows walk the whole buffer)\n");
             fprintf(g_logfile, "\n");
 
             fprintf(g_logfile, "%-6s  %-4s  %-12s  %-18s  %-18s  %-18s\n",
@@ -8776,6 +9000,8 @@ int main(int argc, char **argv)
            (double)bufsize / (1024.0*1024*1024), mem_pct);
     printf("  Passes     : %d\n", passes);
     printf("  Time/test  : %d s\n", test_secs);
+    if (g_full_coverage)
+        printf("  Coverage   : full (windows walk the whole buffer)\n");
     printf("  Est. total : ~%d min\n", total_mins);
     {
         char eta_buf[8];
@@ -8891,6 +9117,8 @@ int main(int argc, char **argv)
                 ctxs[t].deadline     = deadline;
                 ctxs[t].use_deadline = 1;
                 ctxs[t].errors       = 0;
+                ctxs[t].cov_bytes    = 0;
+                ctxs[t].cov_used     = 0;
                 works[t].ctx         = &ctxs[t];
                 works[t].test_idx    = ti;
             }
@@ -8964,6 +9192,24 @@ int main(int argc, char **argv)
             g_summary[ti].errors         += (g_errors - errors_before_test);
             g_summary[ti].ran             = 1;
 
+            /* v0.10.0: share of the buffer this invocation verified, summed
+             * over the threads that reported one (see g_full_coverage). */
+            double cov_pct = -1.0;
+            if (g_full_coverage) {
+                uint64_t cov_done = 0, cov_size = 0;
+                for (int t = 0; t < nthreads; t++) {
+                    if (!ctxs[t].cov_used) continue;
+                    cov_done += ctxs[t].cov_bytes;
+                    cov_size += ctxs[t].size;
+                }
+                if (cov_size > 0) {
+                    cov_pct = 100.0 * (double)cov_done / (double)cov_size;
+                    if (!g_summary[ti].cov_seen || cov_pct < g_summary[ti].cov_min)
+                        g_summary[ti].cov_min = cov_pct;
+                    g_summary[ti].cov_seen = 1;
+                }
+            }
+
             /* v5.5: at this point g_stop is ONLY still set if log_error()
              * actually reported an error during this test (a test that ran
              * normally until test_secs never sets g_stop - see the test
@@ -9004,10 +9250,13 @@ int main(int argc, char **argv)
                         "Test       : %s\n"
                         "Duration   : %.0f s\n"
                         "Throughput : %.2f GB/s\n"
-                        "Errors     : %" PRIu64 "\n"
-                        "==================================================\n",
+                        "Errors     : %" PRIu64 "\n",
                         TESTS[ti].name, total_elapsed_test, avg_gbps,
                         g_errors - errors_before_test);
+                if (cov_pct >= 0.0)
+                    fprintf(g_logfile, "Coverage   : %.1f %%\n", cov_pct);
+                fprintf(g_logfile,
+                        "==================================================\n");
                 fflush(g_logfile);
             }
             #undef GBPS_WINDOW
@@ -9058,9 +9307,11 @@ int main(int argc, char **argv)
      * have excluded individual tests). Throughput = total bytes / total time
      * across all passes (a true average, not an instantaneous
      * measurement). */
-    printf("\n  %-12s  %8s  %12s\n", "Test", "Errors", "Throughput");
+    const char *cov_head = g_full_coverage ? "    Coverage" : "";
+    printf("\n  %-12s  %8s  %12s%s\n", "Test", "Errors", "Throughput", cov_head);
     if (g_logfile)
-        fprintf(g_logfile, "\n  %-12s  %8s  %12s\n", "Test", "Errors", "Throughput");
+        fprintf(g_logfile, "\n  %-12s  %8s  %12s%s\n", "Test", "Errors",
+                "Throughput", cov_head);
     for (int i = 0; i < NUM_TESTS; i++) {
         /* v0.8.1: list skipped tests with a stated reason instead of
          * omitting them. A missing entry would be indistinguishable from
@@ -9085,11 +9336,19 @@ int main(int argc, char **argv)
         double gbps = (g_summary[i].total_duration > 0)
             ? g_summary[i].total_bytes / g_summary[i].total_duration / 1e9
             : 0.0;
-        printf("  %-12s  %s%8" PRIu64 "%s  %9.1f GB/s\n",
+        /* v0.10.0: lowest coverage of any pass, only in full coverage mode
+         * and only for the tests that report one (the sweep tests cover
+         * their whole chunk by construction). Not in the CSV, its columns
+         * stay what existing imports expect. */
+        char cov_str[24] = "";
+        if (g_summary[i].cov_seen)
+            snprintf(cov_str, sizeof(cov_str), "  %6.1f %%",
+                     g_summary[i].cov_min);
+        printf("  %-12s  %s%8" PRIu64 "%s  %9.1f GB/s%s\n",
                TESTS[i].name,
                g_summary[i].errors ? COL_RED : COL_GREEN,
                g_summary[i].errors, COL_RESET,
-               gbps);
+               gbps, cov_str);
         if (g_csvfile) {
             char speed_str[32];
             format_speed_de_csv(gbps, speed_str, sizeof(speed_str));
@@ -9097,8 +9356,8 @@ int main(int argc, char **argv)
                     TESTS[i].name, g_summary[i].errors, speed_str);
         }
         if (g_logfile)
-            fprintf(g_logfile, "  %-12s  %8" PRIu64 "  %9.1f GB/s\n",
-                    TESTS[i].name, g_summary[i].errors, gbps);
+            fprintf(g_logfile, "  %-12s  %8" PRIu64 "  %9.1f GB/s%s\n",
+                    TESTS[i].name, g_summary[i].errors, gbps, cov_str);
     }
     if (g_csvfile) {
         fflush(g_csvfile);

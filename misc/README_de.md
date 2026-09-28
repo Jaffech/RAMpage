@@ -116,6 +116,7 @@ Actual Testsettings
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Error sound: OFF
+[10] Full coverage: OFF
 [0] Start Test
 ```
 
@@ -127,6 +128,20 @@ bei aktivierter Speicher-Integrität), sonst spielt der Windows-Fehlersound übe
 die Lautsprecher. Unter Linux wird das `pcspkr`-Gerät genutzt, falls schreibbar
 (root oder Gruppe `input`), sonst Terminal-Bell und System-Fehlersound. Die
 Menüzeile zeigt, welcher Weg aktiv ist.
+
+`[10]` schaltet den Full-Coverage-Modus ein (standardmäßig aus, mit jedem
+Preset kombinierbar). Normalerweise bleibt jeder gefensterte Test (siehe
+*Fixe Stress-Fenster* unten) je Aufruf auf einer Fensterlage und erreicht den
+Rest des Puffers nur über weitere Passes — nach einem Overnight-Lauf rund
+10 % je Test. Mit dem Modus wandert das Fenster innerhalb jedes Aufrufs
+kachelweise durch den ganzen Thread-Puffer, jede Kachel bekommt denselben
+Anteil von Time/Test, ein einziger Pass deckt damit 100 % ab. Der Preis sind
+weniger Wiederholungen je Row. Die Ergebnistabelle bekommt eine Spalte
+*Coverage* (schlechtester Pass je Test): bleibt ein Test unter 100 %, dauern
+seine Iterationen länger als sein Anteil je Kachel — Time/Test erhöhen.
+HammerStorm zeigt immer 75 %, seine Aggressor-Zone wird gehämmert, aber nicht
+verifiziert. ActStorm zieht je Kachel Stichproben von Bank-Sets, statt jede
+Line anzufassen.
 
 ## Tests (Index 0–29, sortiert nach Härtegrad)
 
@@ -417,7 +432,7 @@ nichts darüber, welche Bits gekippt sind.
   braucht) — die Wiederholrate auf denselben physischen Zellen ist es, die
   Retention-/Timing-Marginal-Fehler überhaupt sichtbar macht; Coverage über
   den gesamten Puffer entsteht stattdessen über verschiedene Passes (neuer
-  Seed → neues Fenster). Niedrige GB/s-Werte bei diesen Tests sind dadurch
+  Seed → neues Fenster) oder mit `[10]` Full coverage innerhalb eines Passes. Niedrige GB/s-Werte bei diesen Tests sind dadurch
   normal, kein Bug. RowCycle hat bewusst kein Fenster (seit v0.9.1): seine
   Wiederholrate kommt aus 3072 Runden auf demselben gemessenen Bank-Set, ein
   Fenster hätte ihn nur Rows gekostet.

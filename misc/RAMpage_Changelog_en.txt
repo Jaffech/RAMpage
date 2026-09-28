@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.0  -  Full coverage mode
+--------------------------------------------------------------------------------
+  - New toggle [10] Full coverage: the windowed tests walk their window tile
+    by tile through the whole thread buffer instead of staying on one
+    position per invocation. One pass is enough for every windowed test to
+    have seen 100 % of the buffer (previously ~10 % per test after
+    Overnight).
+  - Every tile gets the same share of the test time; the price is the
+    repetition rate per row. A test whose iterations take longer than its
+    share skips nothing, it ends before the last tiles.
+  - Coverage reached per test in the log block and as a column of the result
+    table (worst pass), the mode in the log and CSV header. HammerStorm
+    reports 75 %: its aggressor zone is never verified.
+--------------------------------------------------------------------------------
 v0.9.9  -  DQ analysis with beat and burst position
 --------------------------------------------------------------------------------
   - The DQ analysis now also evaluates the beat: per line the split over
