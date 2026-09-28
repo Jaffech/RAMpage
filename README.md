@@ -319,6 +319,71 @@ category yet for this test.
 | 28 | SeqStorm    | Refresh cycle too short — IMC write buffer overflows during the refresh pause | tRFC +15 | - | - |
 | 29 | FabChain    | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 
+## DQ Analysis
+
+At the end of every run with errors (and in a log recovered after a crash)
+RAMpage evaluates **where** the bits flipped. Which test failed says which
+access pattern hit the weakness; the flipped bits often say more: whether it
+is one data line of one memory chip or a timing that is marginal everywhere.
+
+**How bits map to the bus.** A DDR5 sub-channel is 32 bits wide, so a 64-bit
+word crosses the bus in two beats: bit b and bit b+32 travel on the same data
+line, which the analysis calls `DQb` (DQ0–DQ31). Eight neighbouring lines
+form a byte lane, one per x8 memory chip (L0 = DQ0–7 … L3 = DQ24–31). A
+64-byte cache line is one burst of 16 beats; word n of the line (W0–W7) rides
+beats 2n and 2n+1, its low half on the even beat, its high half on the odd one.
+
+Example:
+```
+  DQ analysis (171 error(s) usable, 0 skipped):
+    Byte lanes  :  L0 63     L1 0      L2 0      L3 108
+    DQ pins     :  DQ1 59 (5/54)       DQ31 42 (7/35)      DQ28 38 (16/22)  ...
+                   flips (even/odd beat), strongest first
+    Burst words :  W0 17  W1 23  W2 7  W3 49  W4 5  W5 25  W6 15  W7 30   (Wn = beats 2n/2n+1)
+    Prior beat  :  DQ1  48 after a toggle, 6 after a hold   (data toggles a pin 49%)
+    Flip width  :  147 x single-bit, 24 x multi-bit   (1->0: 72, 0->1: 75)
+    Confinement :  171/171 error(s) inside a single byte lane
+    Tests       :  22 different test(s), 19 of them hit DQ1
+    => DQ1: 54 of 59 flips on odd beats - one half of every beat pair, ...
+```
+
+| Line | Meaning |
+|------|---------|
+| Byte lanes | Errors per byte lane. One lane only points at one chip or its routing |
+| DQ pins | Every line that flipped, strongest first, with the split over even/odd beats |
+| Burst words | Errors per word of the cache line, i.e. per position in the burst |
+| Prior beat | For flips on an odd beat: had the line just changed level, or was it holding it? Compared against how often the test data toggles a line anyway |
+| Flip width | Single-bit errors are typical of a marginal setting; many bits at once (8 and more) mean the transfer as a whole broke down |
+| Confinement | Errors that stay inside one byte lane |
+| DBI inverts | A complete byte came back inverted — the write-DBI flag was misread (only shown when it occurs) |
+| Tests | How many different tests hit the strongest line |
+| Per error | With up to 8 errors: each error with test, line, beat and direction |
+
+**Verdicts (`=>` lines).** From 8 errors on. Lane and pin verdicts: all errors
+on one line → a weak chip or pin rather than a timing; spread over all four
+lanes → a genuine timing or voltage marginal. Many tests on the same line →
+one weak spot found over and over, not many separate problems. Beat and burst
+verdicts only appear when the pattern is statistically clear (p < 0.001):
+one line failing almost only on even or only on odd beats (one strobe edge:
+duty cycle / edge skew), failing right after a level change (slow edge,
+inter-symbol interference) or while holding its level (crosstalk from
+switching neighbours, Vref offset), errors bunched in the first or last word
+of the burst (preamble/DQS gating, postamble/turnaround).
+
+**Few errors.** One or two errors allow no verdict, but the `DQ pins` and
+`Per error` lines are still written. Compared across several logs they show
+whether rare errors keep landing on the same line — a line that shows up
+again and again under different tests and settings is a hardware weak spot,
+not a timing.
+
+Notes: `DQn` is the bit position as the memory controller sees it; the board
+routing reorders lines within a byte lane, so it is not the pin number on the
+memory chip. That the odd beat is the falling strobe edge is likely but not
+verified. With data scrambling enabled in the memory controller, the
+`Prior beat` statistic loses its meaning. ProdCons and CCDCross errors are
+skipped: their expected value is reconstructed from the value read, so it
+says nothing about which bits flipped.
+
 ## Exit Codes
 
 - `0` – All tests passed

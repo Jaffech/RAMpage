@@ -53,7 +53,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.9.8"
+#define RAMPAGE_VERSION "0.9.9"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1176,9 +1176,10 @@ typedef struct {
     const char *test_name;
     int         thread_id;
     /* v0.8.15: 1 = `expected` was RECONSTRUCTED from the value read, not
-     * captured before the write. Only ProdCons does that (see pc_payload()):
-     * it decodes the sequence number out of the word it just read and
-     * recomputes the check field from it. A flip in the low 32 bits therefore
+     * captured before the write. ProdCons and CCDCross do that (see
+     * pc_payload(); CCDCross is marked since v0.9.9): they decode the
+     * sequence number out of the word just read and recompute the check
+     * field from it. A flip in the low 32 bits therefore
      * avalanches the whole upper half, and expected^actual says nothing about
      * which bits really flipped. The DQ analysis in the results box skips
      * these entries, and the log marks them as `exp~=`. */
@@ -2010,9 +2011,32 @@ static void log_error(int tid, const char *name, uint64_t off,
  * bit 28/60 -- i.e. on one pin, across four runs, three days and ten
  * different tests.
  *
- * ProdCons entries are excluded: their expected value is reconstructed from
- * the word read, so expected^actual is the avalanche of the check field and
- * not the flip (see Error.exp_reconstructed). */
+ * ProdCons and CCDCross entries are excluded: their expected value is
+ * reconstructed from the word read, so expected^actual is the avalanche of
+ * the check field and not the flip (see Error.exp_reconstructed).
+ *
+ * v0.9.9: the beat. The fold above throws away WHICH beat carried a flip, and
+ * that is known too. A 64-byte line is one BL16 burst of 16 beats x 4 bytes;
+ * word w of the line (offset bits 3-5) rides beats 2w and 2w+1, its low half
+ * on the even beat, its high half on the odd one. Every logged offset is
+ * relative to a 64-byte aligned base (ctx->buf, a DRAM_ROW aligned window, a
+ * line-aligned shared region), so bits 3-5 are the word in the line. Over the
+ * corpus that separated three things the pin alone does not:
+ *   - beat parity: on colleague 3's 8700F DQ1 failed 0 times on an even and
+ *     47 times on an odd beat, across 21 tests -- one edge of one pin.
+ *   - level on the beat before: for an odd beat that is the same pin in the
+ *     low half of the same word, so it is in the expected value. Same
+ *     machine: DQ1 failed after the pin changed level (42/47), DQ31 while it
+ *     held it (33/35, data toggles it 44%) -- slow edge vs crosstalk/Vref.
+ *   - burst position: colleague 1's v0.8.7 logs put 59 of 106 errors on
+ *     word 0, the start of the burst.
+ * The parity holds for any burst that starts on an even beat; the word
+ * position assumes the line is fetched in address order, and which DQS edge
+ * "odd" is has not been verified. With data scrambling enabled in the IMC the
+ * level statistic would lose its link to the written data (the 8700F numbers
+ * suggest it was off there). "DQn" is the controller-side bit of the 32-bit
+ * subchannel; board routing swizzles bits within a byte lane, so it is not
+ * the DRAM package pin. */
 
 /* Both destinations get byte-identical text -- no color codes here, for the
  * same reason as in the RESULTS block above. `log` may be NULL. */
@@ -2036,26 +2060,75 @@ static int dq_usable(const Error *e)
     return !e->exp_reconstructed && (e->expected ^ e->actual) != 0;
 }
 
+/* Tests that log under a phase or variant name count as ONE test when the
+ * analysis asks how many different tests hit a pin. Explicit list for the
+ * same reason as in DIAGNOSIS[]: no prefix heuristic over TESTS[]. */
+static const char *dq_test_family(const char *name)
+{
+    if (!name)                             return "?";
+    if (strncmp(name, "SSO", 3) == 0)      return "SSOStorm";
+    if (strncmp(name, "TwoLane", 7) == 0)  return "TwoLane";
+    if (strncmp(name, "SeqStorm", 8) == 0) return "SeqStorm";
+    return name;
+}
+
+/* P(X >= k) for X ~ Bin(n, p). The beat and burst verdicts below only speak
+ * up below DQ_SIGNIFICANCE -- with 11 flips that takes 11:0 on one beat
+ * parity, so a handful of errors never produces a verdict by chance. */
+#define DQ_SIGNIFICANCE 0.001
+static double dq_binom_tail(unsigned n, unsigned k, double p)
+{
+    double s = 0.0;
+
+    if (k == 0)   return 1.0;
+    if (k > n)    return 0.0;
+    if (p >= 1.0) return 1.0;
+    if (p <= 0.0) return 0.0;
+    for (unsigned i = k; i <= n; i++)
+        s += exp(lgamma(n + 1.0) - lgamma(i + 1.0) - lgamma(n - i + 1.0)
+                 + (double)i * log(p) + (double)(n - i) * log1p(-p));
+    return s;
+}
+
+/* Up to this many usable errors the analysis also lists every error on its
+ * own line (test, pin, beat, direction). Below the verdict threshold that is
+ * all a run can say -- but collected over several logs, a pin that keeps
+ * coming back is the same finding the verdict would make from one log. */
+#define DQ_LIST_MAX 8
+
 /* v0.9.4: takes the error list and the log as parameters instead of reading
  * g_errlog/g_logfile, so recover_dq_analysis() can feed it a list parsed
  * from an unfinished log. */
 static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
 {
-    uint64_t lane[4]    = { 0, 0, 0, 0 };   /* errors touching that lane   */
-    uint64_t bithist[32] = { 0 };           /* flips per DQ pin            */
+    uint64_t lane[4]      = { 0, 0, 0, 0 };  /* errors touching that lane    */
+    uint64_t bithist[64]  = { 0 };           /* flips per bit, beat kept     */
+    uint64_t pinhist[32];                    /* bithist folded onto the pin  */
+    unsigned toggled[32]  = { 0 };           /* odd-beat flips after the pin */
+    unsigned held[32]     = { 0 };           /* toggled / held its level     */
+    unsigned base_tog[32] = { 0 };           /* usable errors whose expected
+                                              * word toggles the pin between
+                                              * its two beats                */
+    uint64_t tog_all = 0;                    /* the same, summed over pins   */
+    unsigned word[8]      = { 0 };           /* errors per word of the line  */
     unsigned used = 0, skipped = 0;
     unsigned single_bit = 0, multi_bit = 0;
     unsigned one_lane = 0, to_zero = 0, to_one = 0;
-    unsigned dbi_inv = 0;                   /* whole byte lanes inverted   */
+    unsigned dbi_inv = 0;                    /* whole byte lanes inverted    */
+    uint64_t total_flips = 0;
+    int      order[32];                      /* hit pins, strongest first    */
+    unsigned npins = 0;
 
     for (unsigned i = 0; i < n; i++) {
-        uint64_t x = errs[i].expected ^ errs[i].actual;
-        unsigned lanes_hit = 0, nbits = 0, last_lane = 0;
+        const Error *e = &errs[i];
+        uint64_t x = e->expected ^ e->actual;
+        unsigned lanes_hit = 0, nbits = 0;
         unsigned inv_bytes = 0;
         int      seen_lane[4] = { 0, 0, 0, 0 };
 
-        if (!dq_usable(&errs[i])) { skipped++; continue; }
+        if (!dq_usable(e)) { skipped++; continue; }
         used++;
+        word[(e->address_offset >> 3) & 7]++;
 
         for (unsigned b = 0; b < 8; b++) {
             if (((x >> (8 * b)) & 0xFF) == 0) continue;
@@ -2064,22 +2137,35 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
         }
         if (inv_bytes) dbi_inv++;
         for (unsigned b = 0; b < 4; b++)
-            if (seen_lane[b]) { lanes_hit++; last_lane = b; }
+            if (seen_lane[b]) lanes_hit++;
         if (lanes_hit == 1) one_lane++;
-        (void)last_lane;
+
+        for (unsigned p = 0; p < 32; p++)
+            if (((e->expected >> p) ^ (e->expected >> (p + 32))) & 1ULL) {
+                base_tog[p]++;
+                tog_all++;
+            }
 
         for (unsigned b = 0; b < 64; b++) {
             if (!((x >> b) & 1ULL)) continue;
-            bithist[b % 32]++;
+            bithist[b]++;
             nbits++;
+            /* Odd beat: the beat before is the same pin in the low half of
+             * the same word, so its level is in the expected value. */
+            if (b >= 32) {
+                if (((e->expected >> b) ^ (e->expected >> (b - 32))) & 1ULL)
+                    toggled[b - 32]++;
+                else
+                    held[b - 32]++;
+            }
         }
         if (nbits == 1) {
             unsigned b = 0;
             while (!((x >> b) & 1ULL)) b++;
             single_bit++;
             /* A direction only means anything for a lone flip. */
-            if ((errs[i].expected >> b) & 1ULL) to_zero++;
-            else                                    to_one++;
+            if ((e->expected >> b) & 1ULL) to_zero++;
+            else                           to_one++;
         } else {
             multi_bit++;
         }
@@ -2087,93 +2173,246 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
 
     if (used == 0) return;
 
+    for (unsigned p = 0; p < 32; p++) {
+        pinhist[p]   = bithist[p] + bithist[p + 32];
+        total_flips += pinhist[p];
+        if (!pinhist[p]) continue;
+        /* Insertion by count, ties keep the lower pin first. */
+        unsigned k = npins++;
+        while (k > 0 && pinhist[order[k - 1]] < pinhist[p]) {
+            order[k] = order[k - 1];
+            k--;
+        }
+        order[k] = (int)p;
+    }
+
     dq_print(log, "\n  DQ analysis (%u error(s) usable, %u skipped):\n",
                   used, skipped);
     dq_print(log, "    Byte lanes  :  L0 %-6" PRIu64 " L1 %-6" PRIu64
                   " L2 %-6" PRIu64 " L3 %-6" PRIu64 "\n",
                   lane[0], lane[1], lane[2], lane[3]);
 
-    /* Three strongest DQ pins, descending. */
+    /* Every hit pin, not just the strongest: across several logs the full
+     * set is what gets compared. Four per line, capped for the bus-level
+     * corruption case where all 32 light up. */
     {
-        char     bits[128] = "";
+        char     row[256];
         size_t   pos = 0;
-        uint64_t total_flips = 0;
-        int      shown[3] = { -1, -1, -1 };
+        unsigned shown = npins < 12 ? npins : 12;
 
-        for (unsigned b = 0; b < 32; b++) total_flips += bithist[b];
-        for (unsigned k = 0; k < 3; k++) {
-            int best = -1;
-            for (unsigned b = 0; b < 32; b++) {
-                if (!bithist[b]) continue;
-                if (b == (unsigned)shown[0] || b == (unsigned)shown[1]) continue;
-                if (best < 0 || bithist[b] > bithist[best]) best = (int)b;
+        for (unsigned k = 0; k < shown; k++) {
+            int  p = order[k];
+            char cell[48];
+
+            snprintf(cell, sizeof(cell), "DQ%d %" PRIu64 " (%" PRIu64 "/%" PRIu64 ")",
+                     p, pinhist[p], bithist[p], bithist[p + 32]);
+            pos += (size_t)snprintf(row + pos, sizeof(row) - pos, "%-20s", cell);
+            if (k % 4 == 3 || k + 1 == shown) {
+                dq_print(log, "    %s  %s\n",
+                              k < 4 ? "DQ pins     :" : "             ", row);
+                pos = 0;
             }
-            if (best < 0) break;
-            shown[k] = best;
-            pos += (size_t)snprintf(bits + pos, sizeof(bits) - pos,
-                                    "%sbit %d: %" PRIu64,
-                                    pos ? "   " : "", best, bithist[best]);
         }
-        dq_print(log, "    Top DQ pins :  %s\n", bits);
+        if (npins > shown)
+            dq_print(log, "                   +%u more pin(s)\n", npins - shown);
+        dq_print(log, "                   flips (even/odd beat), strongest first\n");
+    }
 
-        dq_print(log, "    Flip width  :  %u x single-bit, %u x multi-bit"
-                      "   (1->0: %u, 0->1: %u)\n",
-                      single_bit, multi_bit, to_zero, to_one);
-        dq_print(log, "    Confinement :  %u/%u error(s) inside a single byte lane\n",
-                      one_lane, used);
-        /* v0.9.2: an XOR of exactly 0xFF on one byte is the write-DBI
-         * signature. DBI transmits a byte inverted whenever more than four of
-         * its eight bits are 0 and marks that in a flag bit; if the flag is
-         * misread, the receiver inverts a byte that was meant to stay as it
-         * is -- eight flips at once, all in one lane, and not a crosstalk or
-         * timing shape. Measured on the 8700F of colleague 3 on 07.09.2026:
-         * one of eight errors, and it appeared under SSOStorm, whose patterns
-         * sit on exactly that decision threshold (four 1s per byte) since
-         * v0.8.16. Only reported when it occurs; a random byte hits 0xFF with
-         * probability 1/256, so a single occurrence is a hint, not proof. */
-        if (dbi_inv)
-            dq_print(log, "    DBI inverts :  %u/%u error(s) invert a complete byte"
-                          " (write-DBI decode)\n", dbi_inv, used);
+    dq_print(log, "    Burst words :  W0 %u  W1 %u  W2 %u  W3 %u  W4 %u  W5 %u"
+                  "  W6 %u  W7 %u   (Wn = beats 2n/2n+1)\n",
+                  word[0], word[1], word[2], word[3],
+                  word[4], word[5], word[6], word[7]);
 
-        /* Verdict. Deliberately only from a sample size where a lane
-         * distribution can be told apart from chance -- with four lanes,
-         * eight errors landing in one is already p < 1e-4. */
-        {
-            unsigned lanes_used = 0;
-            int      only = -1;
-            for (unsigned b = 0; b < 4; b++)
-                if (lane[b]) { lanes_used++; only = (int)b; }
+    /* Level of the pin on the beat before an odd-beat flip, for the three
+     * strongest pins, against how often the tests' data toggles a pin
+     * between two beats anyway. That base rate comes from the OTHER 31 pins
+     * of all usable errors: the failing pin's own words are selected by the
+     * effect (a pin that only fails while holding shows "held" in every one
+     * of them), while the test data is pin-symmetric -- 0.49-0.51 on every
+     * machine of the corpus, also on those with one bad pin. */
+    for (unsigned k = 0, lines = 0; k < npins && k < 3; k++) {
+        int      p   = order[k];
+        unsigned odd = toggled[p] + held[p];
 
-            if (used < 8) {
-                dq_print(log, "    => too few errors for a pattern verdict\n");
-            } else if (lanes_used == 1 && shown[0] >= 0 &&
-                       bithist[shown[0]] * 10 >= total_flips * 8) {
-                dq_print(log, "    => all errors on byte lane %d, %.0f%% of them on "
-                              "bit %d: one DQ pin\n"
-                              "       (bit %d and bit %d are the same pin) - points "
-                              "at a defective\n"
-                              "       device or pin, not at a timing marginal\n",
-                              only,
-                              100.0 * (double)bithist[shown[0]] / (double)total_flips,
-                              shown[0], shown[0], shown[0] + 32);
-            } else if (lanes_used == 1) {
-                dq_print(log, "    => all errors on byte lane %d (bits %d-%d and "
-                              "%d-%d): one byte lane,\n"
-                              "       i.e. one device rather than a global timing "
-                              "marginal\n",
-                              only, only * 8, only * 8 + 7,
-                              only * 8 + 32, only * 8 + 39);
-            } else if (lanes_used == 4) {
-                dq_print(log, "    => spread over all four byte lanes: consistent "
-                              "with a timing or\n"
-                              "       voltage marginal, not with a single defective "
-                              "device\n");
-            } else {
-                dq_print(log, "    => %u of 4 byte lanes affected - no clear "
-                              "single-device pattern\n", lanes_used);
+        if (!odd) continue;
+        dq_print(log, "    %s  DQ%-2d %u after a toggle, %u after a hold"
+                      "   (data toggles a pin %.0f%%)\n",
+                      lines++ ? "             " : "Prior beat  :",
+                      p, toggled[p], held[p],
+                      100.0 * (double)(tog_all - base_tog[p]) / (31.0 * used));
+    }
+
+    dq_print(log, "    Flip width  :  %u x single-bit, %u x multi-bit"
+                  "   (1->0: %u, 0->1: %u)\n",
+                  single_bit, multi_bit, to_zero, to_one);
+    dq_print(log, "    Confinement :  %u/%u error(s) inside a single byte lane\n",
+                  one_lane, used);
+    /* v0.9.2: an XOR of exactly 0xFF on one byte is the write-DBI
+     * signature. DBI transmits a byte inverted whenever more than four of
+     * its eight bits are 0 and marks that in a flag bit; if the flag is
+     * misread, the receiver inverts a byte that was meant to stay as it
+     * is -- eight flips at once, all in one lane, and not a crosstalk or
+     * timing shape. Measured on the 8700F of colleague 3 on 07.09.2026:
+     * one of eight errors, and it appeared under SSOStorm, whose patterns
+     * sit on exactly that decision threshold (four 1s per byte) since
+     * v0.8.16. Only reported when it occurs; a random byte hits 0xFF with
+     * probability 1/256, so a single occurrence is a hint, not proof. */
+    if (dbi_inv)
+        dq_print(log, "    DBI inverts :  %u/%u error(s) invert a complete byte"
+                      " (write-DBI decode)\n", dbi_inv, used);
+
+    /* How many different tests found the strongest pin. On the measuring
+     * machine ten tests all found DQ28, on colleague 3's 21 tests found the
+     * same x8 device -- the list of failed tests reads like ten problems
+     * and is one. */
+    unsigned fam_all = 0, fam_top = 0, err_top = 0;
+    {
+        const char *seen[MAX_ERRORS];
+        const char *seen_top[MAX_ERRORS];
+        uint64_t    mask = npins ? ((1ULL << order[0]) | (1ULL << (order[0] + 32)))
+                                 : 0;
+
+        for (unsigned i = 0; i < n; i++) {
+            const Error *e = &errs[i];
+            const char  *f;
+            unsigned     j;
+
+            if (!dq_usable(e)) continue;
+            f = dq_test_family(e->test_name);
+            for (j = 0; j < fam_all && strcmp(seen[j], f) != 0; j++) ;
+            if (j == fam_all) seen[fam_all++] = f;
+            if (!((e->expected ^ e->actual) & mask)) continue;
+            err_top++;
+            for (j = 0; j < fam_top && strcmp(seen_top[j], f) != 0; j++) ;
+            if (j == fam_top) seen_top[fam_top++] = f;
+        }
+        if (fam_all > 1)
+            dq_print(log, "    Tests       :  %u different test(s), %u of them"
+                          " hit DQ%d\n", fam_all, fam_top, order[0]);
+    }
+
+    /* Few errors: no verdict, but each one on its own line. */
+    if (used <= DQ_LIST_MAX) {
+        unsigned listed = 0;
+
+        for (unsigned i = 0; i < n; i++) {
+            const Error *e = &errs[i];
+            uint64_t     x = e->expected ^ e->actual;
+            unsigned     w = (unsigned)((e->address_offset >> 3) & 7);
+            unsigned     flips = 0;
+            char         row[192];
+            size_t       pos = 0;
+
+            if (!dq_usable(e)) continue;
+            for (unsigned b = 0; b < 64; b++) {
+                if (!((x >> b) & 1ULL)) continue;
+                if (++flips > 3) continue;
+                pos += (size_t)snprintf(row + pos, sizeof(row) - pos,
+                        "%sDQ%d beat %u %s%s", flips > 1 ? ", " : "",
+                        b % 32, 2 * w + (b >= 32),
+                        ((e->expected >> b) & 1ULL) ? "1->0" : "0->1",
+                        b < 32 ? "" :
+                        (((e->expected >> b) ^ (e->expected >> (b - 32))) & 1ULL)
+                            ? " after toggle" : " after hold");
             }
+            if (flips > 3)
+                snprintf(row + pos, sizeof(row) - pos, ", +%u more", flips - 3);
+            dq_print(log, "    %s  %-12s  %s\n",
+                          listed++ ? "             " : "Per error   :",
+                          e->test_name ? e->test_name : "?", row);
         }
     }
+
+    /* Verdicts. Deliberately only from a sample size where a lane
+     * distribution can be told apart from chance -- with four lanes,
+     * eight errors landing in one is already p < 1e-4. */
+    if (used < 8) {
+        dq_print(log, "    => too few errors for a pattern verdict\n");
+        return;
+    }
+    {
+        unsigned lanes_used = 0;
+        int      only = -1;
+        int      top  = npins ? order[0] : -1;
+
+        for (unsigned b = 0; b < 4; b++)
+            if (lane[b]) { lanes_used++; only = (int)b; }
+
+        if (lanes_used == 1 && top >= 0 && pinhist[top] * 10 >= total_flips * 8) {
+            dq_print(log, "    => all errors on byte lane %d, %.0f%% of them on "
+                          "DQ%d (bits %d/%d):\n"
+                          "       one DQ pin - points at a defective device or "
+                          "pin, not at a timing marginal\n",
+                          only,
+                          100.0 * (double)pinhist[top] / (double)total_flips,
+                          top, top, top + 32);
+        } else if (lanes_used == 1) {
+            dq_print(log, "    => all errors on byte lane %d (bits %d-%d and "
+                          "%d-%d): one byte lane,\n"
+                          "       i.e. one device rather than a global timing "
+                          "marginal\n",
+                          only, only * 8, only * 8 + 7,
+                          only * 8 + 32, only * 8 + 39);
+        } else if (lanes_used == 4) {
+            dq_print(log, "    => spread over all four byte lanes: consistent "
+                          "with a timing or\n"
+                          "       voltage marginal, not with a single defective "
+                          "device\n");
+        } else {
+            dq_print(log, "    => %u of 4 byte lanes affected - no clear "
+                          "single-device pattern\n", lanes_used);
+        }
+    }
+
+    /* One weak spot found by many tests. */
+    if (fam_top >= 3 && err_top * 10 >= used * 8)
+        dq_print(log, "    => %u different tests all found DQ%d: one weak spot "
+                      "found over and over,\n"
+                      "       not %u separate problems - which tests failed "
+                      "says little about the timing\n",
+                      fam_top, order[0], fam_top);
+
+    /* Beat parity and prior level, per strongest pin. */
+    for (unsigned k = 0; k < npins && k < 3; k++) {
+        int      p   = order[k];
+        uint64_t ev  = bithist[p], od = bithist[p + 32];
+        unsigned odd = toggled[p] + held[p];
+        double   bt  = (double)(tog_all - base_tog[p]) / (31.0 * used);
+
+        if (2.0 * dq_binom_tail((unsigned)pinhist[p],
+                                (unsigned)(ev > od ? ev : od), 0.5) < DQ_SIGNIFICANCE)
+            dq_print(log, "    => DQ%d: %" PRIu64 " of %" PRIu64 " flips on %s "
+                          "beats - one half of every beat pair,\n"
+                          "       i.e. one DQS edge of that pin: consistent "
+                          "with duty cycle / edge skew\n",
+                          p, ev > od ? ev : od, pinhist[p],
+                          ev > od ? "even" : "odd");
+        if (dq_binom_tail(odd, toggled[p], bt) < DQ_SIGNIFICANCE)
+            dq_print(log, "    => DQ%d fails right after changing level (%u/%u; "
+                          "the data toggles a pin %.0f%%):\n"
+                          "       slow edge / inter-symbol interference on "
+                          "that pin\n",
+                          p, toggled[p], odd, 100.0 * bt);
+        else if (dq_binom_tail(odd, held[p], 1.0 - bt) < DQ_SIGNIFICANCE)
+            dq_print(log, "    => DQ%d fails while holding its level (%u/%u; "
+                          "the data holds a pin %.0f%%):\n"
+                          "       crosstalk from switching neighbours or a "
+                          "Vref offset\n",
+                          p, held[p], odd, 100.0 * (1.0 - bt));
+    }
+
+    /* Burst start and end. Every test checks all eight words of a line
+     * (CCDCross only word 0, but it is excluded as reconstructed). */
+    if (dq_binom_tail(used, word[0], 1.0 / 8.0) < DQ_SIGNIFICANCE)
+        dq_print(log, "    => %u/%u errors in the first word of the burst "
+                      "(beats 0-1, 12%% expected):\n"
+                      "       burst start - preamble / DQS gating rather than "
+                      "the data eye\n", word[0], used);
+    if (dq_binom_tail(used, word[7], 1.0 / 8.0) < DQ_SIGNIFICANCE)
+        dq_print(log, "    => %u/%u errors in the last word of the burst "
+                      "(beats 14-15, 12%% expected):\n"
+                      "       burst end - postamble / write-to-read turnaround\n",
+                      word[7], used);
 }
 
 /* -------------------------------------------------------------------------
@@ -2256,6 +2495,7 @@ static int find_newest_errorlog(char *out, size_t outsz)
 static void recover_dq_analysis(void)
 {
     static Error errs[MAX_ERRORS];
+    static char  names[MAX_ERRORS][16];  /* test_name storage for errs[] */
     char         path[sizeof(ERRORLOG_DIR) + ERRORLOG_NAME_MAX];
     char         line[512], cap[64] = "";
     unsigned     n = 0, usable = 0;
@@ -2266,7 +2506,8 @@ static void recover_dq_analysis(void)
     if ((f = fopen(path, "r")) == NULL) return;
     while (fgets(line, sizeof(line), f)) {
         const char *pe, *pg;
-        int         recon;
+        int         recon, tid;
+        uint64_t    off;
 
         if (strncmp(line, "RESULT:", 7) == 0 || strstr(line, DQ_RECOVERED_MARK)) {
             fclose(f);
@@ -2277,6 +2518,11 @@ static void recover_dq_analysis(void)
         logged++;
         if (n == MAX_ERRORS) continue;   /* same cap as the live g_errlog */
 
+        /* Test name and offset feed the per-test count and the burst
+         * position (v0.9.9). */
+        if (sscanf(line, "ERROR T%d %15s offset=0x%" SCNx64,
+                   &tid, names[n], &off) != 3)
+            continue;
         pe = strstr(line, "  exp");
         pg = strstr(line, "  got=0x");
         if (!pe || !pg) continue;
@@ -2284,10 +2530,14 @@ static void recover_dq_analysis(void)
         recon = (*pe == '~');
         if (recon) pe++;
         if (strncmp(pe, "=0x", 3) != 0) continue;
-        /* The `~` only exists since v0.8.15. ProdCons is the one test with a
-         * reconstructed expected value, so older logs are caught by name. */
-        if (strstr(line, " ProdCons ")) recon = 1;
+        /* The `~` only exists since v0.8.15 (for CCDCross since v0.9.9).
+         * These two are the tests with a reconstructed expected value, so
+         * older logs are caught by name. */
+        if (strstr(line, " ProdCons ") || strstr(line, " CCDCross ")) recon = 1;
 
+        errs[n].address_offset    = off;
+        errs[n].test_name         = names[n];
+        errs[n].thread_id         = tid;
         errs[n].expected          = strtoull(pe + 3, NULL, 16);
         errs[n].actual            = strtoull(pg + 8, NULL, 16);
         errs[n].exp_reconstructed = recon;
@@ -6737,8 +6987,9 @@ static void *cc_worker(void *arg)
                 uint64_t s32 = got & 0xFFFFFFFFULL;
                 uint64_t exp = (pc_check32(s32, (uint64_t)i, key) << 32) | s32;
                 if (got != exp) {
-                    log_error(a->thread_id, "CCDCross",
-                              (uint64_t)i * sizeof(ProdConsSlot), exp, got);
+                    log_error_ex(a->thread_id, "CCDCross",
+                                 (uint64_t)i * sizeof(ProdConsSlot),
+                                 exp, got, 1);
                     err++;
                 }
                 i += g_cc_stride; if (i >= ns) i -= ns;

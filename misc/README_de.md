@@ -327,6 +327,75 @@ Test bisher kein Vorschlag in dieser Kategorie.
 | 28 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über | tRFC +15 | - | - |
 | 29 | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 
+## DQ-Analyse
+
+Am Ende jedes Laufs mit Fehlern (und in einem nach einem Absturz
+wiederhergestellten Log) wertet RAMpage aus, **wo** die Bits gekippt sind.
+Welcher Test fehlschlug, sagt, welches Zugriffsmuster die Schwachstelle
+getroffen hat; die gekippten Bits sagen oft mehr: ob es eine Datenleitung
+eines Speicherchips ist oder ein Timing, das überall knapp ist.
+
+**Wie die Bits auf dem Bus liegen.** Ein DDR5-Subchannel ist 32 Bit breit, ein
+64-Bit-Wort läuft also in zwei Beats über den Bus: Bit b und Bit b+32 liegen
+auf derselben Datenleitung, die Analyse nennt sie `DQb` (DQ0–DQ31). Acht
+benachbarte Leitungen bilden eine Byte-Lane, eine je x8-Speicherchip (L0 =
+DQ0–7 … L3 = DQ24–31). Eine 64-Byte-Cacheline ist ein Burst aus 16 Beats;
+Wort n der Line (W0–W7) liegt auf den Beats 2n und 2n+1, die untere Hälfte auf
+dem geraden, die obere auf dem ungeraden Beat.
+
+Beispiel:
+```
+  DQ analysis (171 error(s) usable, 0 skipped):
+    Byte lanes  :  L0 63     L1 0      L2 0      L3 108
+    DQ pins     :  DQ1 59 (5/54)       DQ31 42 (7/35)      DQ28 38 (16/22)  ...
+                   flips (even/odd beat), strongest first
+    Burst words :  W0 17  W1 23  W2 7  W3 49  W4 5  W5 25  W6 15  W7 30   (Wn = beats 2n/2n+1)
+    Prior beat  :  DQ1  48 after a toggle, 6 after a hold   (data toggles a pin 49%)
+    Flip width  :  147 x single-bit, 24 x multi-bit   (1->0: 72, 0->1: 75)
+    Confinement :  171/171 error(s) inside a single byte lane
+    Tests       :  22 different test(s), 19 of them hit DQ1
+    => DQ1: 54 of 59 flips on odd beats - one half of every beat pair, ...
+```
+
+| Zeile | Bedeutung |
+|-------|-----------|
+| Byte lanes | Fehler je Byte-Lane. Nur eine Lane deutet auf einen Chip oder dessen Leitungsführung |
+| DQ pins | Jede gekippte Leitung, stärkste zuerst, mit der Aufteilung auf gerade/ungerade Beats |
+| Burst words | Fehler je Wort der Cacheline, also je Position im Burst |
+| Prior beat | Für Kipper auf einem ungeraden Beat: hatte die Leitung gerade den Pegel gewechselt oder gehalten? Verglichen damit, wie oft die Testdaten eine Leitung ohnehin wechseln |
+| Flip width | Einzelbitfehler sind typisch für eine knappe Einstellung; viele Bits auf einmal (8 und mehr) heißen, dass die Übertragung als Ganzes zusammenbricht |
+| Confinement | Fehler, die innerhalb einer Byte-Lane bleiben |
+| DBI inverts | Ein komplettes Byte kam invertiert zurück — das Write-DBI-Flag wurde falsch gelesen (nur angezeigt, wenn es vorkommt) |
+| Tests | Wie viele verschiedene Tests die stärkste Leitung getroffen haben |
+| Per error | Bei bis zu 8 Fehlern: jeder Fehler mit Test, Leitung, Beat und Richtung |
+
+**Urteile (`=>`-Zeilen).** Ab 8 Fehlern. Lane- und Pin-Urteile: alle Fehler
+auf einer Leitung → schwacher Chip oder Pin statt Timing; über alle vier
+Lanes verteilt → echtes Timing- oder Spannungsmarginal. Viele Tests auf
+derselben Leitung → eine Schwachstelle, immer wieder gefunden, nicht viele
+getrennte Probleme. Beat- und Burst-Urteile erscheinen nur, wenn das Muster
+statistisch eindeutig ist (p < 0,001): eine Leitung fällt fast nur auf
+geraden oder nur auf ungeraden Beats aus (eine Strobe-Flanke: Duty Cycle /
+Flankenversatz), direkt nach einem Pegelwechsel (langsame Flanke,
+Intersymbolinterferenz) oder während sie ihren Pegel hält (Übersprechen
+schaltender Nachbarn, Vref-Versatz), Fehler gehäuft im ersten oder letzten
+Wort des Bursts (Preamble/DQS-Gating, Postamble/Richtungswechsel).
+
+**Wenige Fehler.** Ein oder zwei Fehler erlauben kein Urteil, die Zeilen
+`DQ pins` und `Per error` werden trotzdem geschrieben. Über mehrere Logs
+hinweg verglichen zeigen sie, ob seltene Fehler immer wieder auf derselben
+Leitung landen — eine Leitung, die unter verschiedenen Tests und Einstellungen
+immer wieder auftaucht, ist eine Hardware-Schwachstelle, kein Timing.
+
+Hinweise: `DQn` ist die Bitposition aus Sicht des Speichercontrollers; die
+Leitungsführung auf dem Board vertauscht Leitungen innerhalb einer Byte-Lane,
+es ist also nicht die Pin-Nummer am Speicherchip. Dass der ungerade Beat die
+fallende Strobe-Flanke ist, ist wahrscheinlich, aber nicht verifiziert. Mit
+aktivem Data Scrambling im Speichercontroller verliert die Statistik in
+`Prior beat` ihre Aussage. Fehler aus ProdCons und CCDCross bleiben außen vor:
+ihr Erwartungswert wird aus dem gelesenen Wert rekonstruiert und sagt daher
+nichts darüber, welche Bits gekippt sind.
+
 ## Exit-Codes
 
 - `0` – Alle Tests bestanden

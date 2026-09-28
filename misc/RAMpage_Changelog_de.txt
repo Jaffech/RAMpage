@@ -3,6 +3,25 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.9  -  DQ-Analyse mit Beat und Burst-Position
+--------------------------------------------------------------------------------
+  - Die DQ-Analyse wertet jetzt auch den Beat aus: je Leitung die Aufteilung
+    auf gerade/ungerade Beats, Fehler je Wort des Bursts (W0-W7) und ob die
+    Leitung vor dem Kipper den Pegel gewechselt oder gehalten hat.
+  - Neue Urteile ab p < 0,001: eine Leitung faellt nur auf einer Beat-Haelfte
+    aus (Duty Cycle/Flankenversatz), nach Pegelwechsel (langsame Flanke) oder
+    beim Halten (Uebersprechen/Vref), Haeufung am Burst-Anfang oder -Ende.
+  - Neue Zeile "Tests": wie viele verschiedene Tests die staerkste Leitung
+    getroffen haben; ab drei Tests der Hinweis, dass es eine Schwachstelle
+    ist und nicht viele getrennte Probleme.
+  - Alle getroffenen Leitungen stehen im Log (bisher nur die drei
+    staerksten), bei bis zu 8 Fehlern zusaetzlich jeder Fehler einzeln mit
+    Test, Leitung, Beat und Richtung - fuer den Vergleich ueber mehrere Logs.
+  - CCDCross-Fehler sind jetzt als rekonstruiert markiert (exp~=) und
+    fliessen nicht mehr in die DQ-Analyse ein; der Erwartungswert wird wie
+    bei ProdCons aus dem gelesenen Wert berechnet.
+  - README: neuer Abschnitt "DQ-Analyse", der jede Zeile erklaert.
+--------------------------------------------------------------------------------
 v0.9.8  -  Menue ohne Logo
 --------------------------------------------------------------------------------
   - Das Pixel-Logo im Menue entfaellt (rund 200 Zeilen Bilddaten im

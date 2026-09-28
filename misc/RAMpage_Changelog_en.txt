@@ -3,6 +3,25 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.9.9  -  DQ analysis with beat and burst position
+--------------------------------------------------------------------------------
+  - The DQ analysis now also evaluates the beat: per line the split over
+    even/odd beats, errors per word of the burst (W0-W7), and whether the
+    line had changed or held its level before the flip.
+  - New verdicts at p < 0.001: a line failing on one half of the beats only
+    (duty cycle/edge skew), after a level change (slow edge) or while holding
+    (crosstalk/Vref), errors bunched at the start or end of the burst.
+  - New "Tests" line: how many different tests hit the strongest line; from
+    three tests on a note that it is one weak spot, not many separate
+    problems.
+  - Every line that flipped is listed (previously only the three strongest);
+    with up to 8 errors each error also gets its own line with test, line,
+    beat and direction - for comparing several logs.
+  - CCDCross errors are now marked as reconstructed (exp~=) and no longer
+    enter the DQ analysis; like ProdCons it derives the expected value from
+    the value read.
+  - README: new section "DQ Analysis" explaining every line.
+--------------------------------------------------------------------------------
 v0.9.8  -  Menu without logo
 --------------------------------------------------------------------------------
   - The pixel logo in the menu is gone (about 200 lines of image data in
