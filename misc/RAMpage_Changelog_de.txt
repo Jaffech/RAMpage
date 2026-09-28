@@ -15,6 +15,14 @@ v0.10.0  -  Full-Coverage-Modus
   - Erreichte Abdeckung je Test im Log-Block und als Spalte in der
     Ergebnistabelle (schlechtester Pass), Modus im Log- und CSV-Kopf.
     HammerStorm meldet 75 %: seine Aggressor-Zone wird nie verifiziert.
+  - Testzeit skaliert mit dem Puffer je Thread: ab ~5,25 GiB je Thread
+    (gerundet auf Vielfache von 3,5 GiB, der Auslegung der Presets fuer
+    2x32 GiB) besuchen die Fenstertests k Fensterlagen je Aufruf und laufen
+    k x Time/Test, jede Lage mit voller Verweildauer. Gleiche Abdeckung je
+    Pass wie bei 64 GiB, Haerte je Row unveraendert.
+  - BitReversal und RdRdStr skalieren mit, ihre Iterationsdauer waechst mit
+    dem Puffer. Alle anderen Tests behalten Time/Test. Faktor in Menue,
+    Banner, Log- und CSV-Kopf; Est. total und ETA rechnen ihn ein.
 --------------------------------------------------------------------------------
 v0.9.9  -  DQ-Analyse mit Beat und Burst-Position
 --------------------------------------------------------------------------------

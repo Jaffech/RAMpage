@@ -138,6 +138,18 @@ has iterations longer than its share per tile — raise Time/Test. HammerStorm
 always shows 75 %, its aggressor zone is hammered but not verified. ActStorm
 samples bank sets inside each tile rather than touching every line.
 
+**Size scale.** The presets are laid out for about 3.5 GiB of buffer per
+thread (2×32 GiB, 16 threads). With much more per thread a window covers a
+smaller share of it, so from about 5.25 GiB per thread the windowed tests
+visit *k* window positions per invocation and run *k* × Time/Test — every
+position keeps the full Time/Test, the hardness per row does not change, and
+the coverage per pass stays that of the reference. *k* is the buffer per
+thread divided by 3.5 GiB, rounded (2×64 GiB with 16 threads: ×2; the same RAM
+over 32 threads: ×1). BitReversal and RdRdStr scale along because their
+iteration time grows with the buffer; every other test keeps Time/Test. The
+menu, banner and log show the factor, Est. total includes it — the preset
+lines keep their reference estimate.
+
 ## Tests (Index 0–29, sorted by severity)
 
 Since v0.8.2 the order is based on measurement rather than estimation: two full

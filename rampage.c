@@ -1208,6 +1208,9 @@ typedef struct {
      * driver. */
     uint64_t  cov_bytes;
     int       cov_used;
+    /* v0.10.0: length of this invocation in seconds, test_run_secs() --
+     * test_secs times the size scale for the tests that carry it. */
+    int       run_secs;
 } ThreadCtx;
 
 /* v5.4: per-test summary for the final result table. Accumulated across all
@@ -1322,6 +1325,32 @@ static int g_error_sound = 0;
  * each tile only gets test_secs / tiles of dwell time. Runtime-only, off by
  * default. */
 static int g_full_coverage = 0;
+
+/* v0.10.0: size scale. A windowed test sees window / chunk of its thread
+ * chunk per invocation, so at 2x64 GiB a pass covers half of what it covers
+ * at 2x32 GiB -- the presets were laid out for 2x32 GiB with 16 threads
+ * (3.44 GiB per thread, see the case 2 comment). From about twice that
+ * chunk on, the windowed tests visit g_size_scale window positions per
+ * invocation and run g_size_scale x test_secs for it: every position keeps
+ * the full test_secs of dwell (hardness per row unchanged), the coverage per
+ * pass stays that of the reference. BitReversal and RdRdStr carry the scale
+ * as well, their iteration time grows with the chunk (v0.8.4 note: 12-16 %
+ * unverified time at 2x64 GiB). Everything else keeps test_secs. With
+ * g_full_coverage on, the scale lengthens the walk instead, so the dwell
+ * per tile does not shrink with the buffer.
+ * Per thread, not per machine: 128 GiB over 32 threads is the same chunk as
+ * 64 GiB over 16. Rounded, so a machine just above the reference does not
+ * double its runtime. */
+#define SIZE_SCALE_REF_BYTES  ((size_t)3584 * 1024 * 1024)   /* 3.5 GiB */
+static int g_size_scale = 1;
+
+static int size_scale_for(size_t bufsize, int nthreads)
+{
+    if (nthreads <= 0) nthreads = 1;
+    size_t chunk = bufsize / (size_t)nthreads;
+    int k = (int)((chunk + SIZE_SCALE_REF_BYTES / 2) / SIZE_SCALE_REF_BYTES);
+    return (k < 1) ? 1 : k;
+}
 
 /* Hidden preset "Timing Sweep" (menu code 50, see run_interactive_menu()):
  * free-text note of which timing is under test on the current run, entered
@@ -1684,6 +1713,7 @@ typedef struct {
     size_t   win;     /* window size in bytes, <= ctx->size          */
     size_t   align;   /* offset granularity in bytes                 */
     size_t   ntiles;  /* 0 = mode off, window stays where it is      */
+    size_t   nvisit;  /* tiles to visit in this invocation           */
     size_t   first;   /* tile the walk starts at                     */
     size_t   entered; /* tiles entered so far                        */
     size_t   cur;     /* tile the window is on                       */
@@ -1713,13 +1743,16 @@ static size_t cover_tile_share(const ThreadCtx *ctx, const CoverWalk *cw,
     return (end > start) ? end - start : 0;
 }
 
-/* Starts the walk and returns the offset of the first tile. */
+/* Starts the walk and returns the offset of the first tile. nvisit = how
+ * many tiles to visit, 0 = all of them (full coverage mode); the size scale
+ * visits g_size_scale consecutive ones. */
 static size_t cover_begin(ThreadCtx *ctx, CoverWalk *cw, size_t window_bytes,
-                          size_t align)
+                          size_t align, size_t nvisit)
 {
     cw->win     = (window_bytes < ctx->size) ? window_bytes : ctx->size;
     cw->align   = align;
     cw->ntiles  = (ctx->size + cw->win - 1) / cw->win;
+    cw->nvisit  = (nvisit == 0 || nvisit > cw->ntiles) ? cw->ntiles : nvisit;
     cw->first   = (size_t)(mix64(ctx->seed) % (uint64_t)cw->ntiles);
     cw->entered = 1;
     cw->cur     = cw->first;
@@ -1734,10 +1767,11 @@ static size_t cover_begin(ThreadCtx *ctx, CoverWalk *cw, size_t window_bytes,
 static int cover_advance(ThreadCtx *ctx, CoverWalk *cw, uint64_t iter,
                          size_t *offset)
 {
-    if (cw->entered >= cw->ntiles || !ctx->use_deadline || g_test_secs <= 0)
+    if (cw->ntiles == 0 || cw->entered >= cw->nvisit ||
+        !ctx->use_deadline || ctx->run_secs <= 0)
         return 0;
-    double elapsed = (double)g_test_secs - deadline_remaining(&ctx->deadline);
-    size_t due = (size_t)(elapsed * (double)cw->ntiles / (double)g_test_secs) + 1;
+    double elapsed = (double)ctx->run_secs - deadline_remaining(&ctx->deadline);
+    size_t due = (size_t)(elapsed * (double)cw->nvisit / (double)ctx->run_secs) + 1;
     if (due <= cw->entered || iter <= cw->iter0) return 0;
     ctx->cov_bytes += cover_tile_share(ctx, cw, cw->cur);
     cw->cur   = (cw->first + cw->entered) % cw->ntiles;
@@ -1756,18 +1790,20 @@ static void cover_end(ThreadCtx *ctx, const CoverWalk *cw, uint64_t iter)
         ctx->cov_bytes += cover_tile_share(ctx, cw, cw->cur);
 }
 
-/* compute_stress_window() or, in full coverage mode, the first tile of the
- * walk. The window size is the same in both cases. */
+/* compute_stress_window(), or the first tile of a walk: over the whole
+ * chunk in full coverage mode, over g_size_scale positions with the size
+ * scale (see there). The window size is the same in all cases. */
 static void stress_window_begin(ThreadCtx *ctx, CoverWalk *cw,
                                 size_t window_bytes, size_t *out_offset,
                                 size_t *out_size)
 {
-    cw->ntiles = 0;
-    if (!g_full_coverage) {
+    memset(cw, 0, sizeof(*cw));   /* ntiles = 0: no walk */
+    if (!g_full_coverage && g_size_scale <= 1) {
         compute_stress_window(ctx, window_bytes, out_offset, out_size);
         return;
     }
-    *out_offset = cover_begin(ctx, cw, window_bytes, DRAM_ROW);
+    *out_offset = cover_begin(ctx, cw, window_bytes, DRAM_ROW,
+                              g_full_coverage ? 0 : (size_t)g_size_scale);
     *out_size   = cw->win;
 }
 
@@ -4391,7 +4427,7 @@ static uint64_t test_depchain(ThreadCtx *ctx)
     /* Full coverage mode: tiles of wn words instead of the slide below. */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
-        ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t)) : 0;
+        ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t), 0) : 0;
 
     do {
         if (iter > 0) cover_advance(ctx, &cw, iter, &cov_off);
@@ -4508,7 +4544,7 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
     /* Full coverage mode, see test_depchain(). */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
-        ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t)) : 0;
+        ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t), 0) : 0;
 
     do {
         if (iter > 0) cover_advance(ctx, &cw, iter, &cov_off);
@@ -4624,7 +4660,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
      * chunk) instead of the slide below, see test_depchain(). */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
-        ? cover_begin(ctx, &cw, n_pow2 * sizeof(uint64_t), sizeof(uint64_t))
+        ? cover_begin(ctx, &cw, n_pow2 * sizeof(uint64_t), sizeof(uint64_t), 0)
         : 0;
 
     do {
@@ -7992,6 +8028,38 @@ static const struct {
 
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
 
+/* v0.10.0: the tests that carry the size scale (see g_size_scale): the
+ * windowed ones plus BitReversal and RdRdStr. By function, not by index --
+ * the index order is a measurement result and moves. HammerStorm is not
+ * among them: its verified zone is the whole lower 75 % already, the
+ * window only places the aggressor. */
+static int test_is_size_scaled(int ti)
+{
+    TestFn f = TESTS[ti].fn;
+    return f == test_maskwrite   || f == test_depchain   ||
+           f == test_ptrchase    || f == test_bitreversal ||
+           f == test_wrwrstress  || f == test_fawstorm   ||
+           f == test_refreshstress || f == test_bankconflict ||
+           f == test_loadstep    || f == test_rowcross   ||
+           f == test_actstorm    || f == test_rdrdstress;
+}
+
+/* Seconds one invocation of test ti runs. */
+static int test_run_secs(int ti, int test_secs, int scale)
+{
+    return test_is_size_scaled(ti) ? test_secs * scale : test_secs;
+}
+
+/* Planned seconds of a whole run for the estimates. */
+static double planned_run_secs(const int *mask, int test_secs, int passes,
+                               int scale)
+{
+    double sum = 0.0;
+    for (int i = 0; i < NUM_TESTS; i++)
+        if (mask[i]) sum += test_run_secs(i, test_secs, scale);
+    return sum * passes;
+}
+
 /* v0.9.0: execution order of the selected tests. The default is the index
  * order of TESTS[] -- that is the measured v0.8.2 hardness sort and stays
  * the order for every preset. Quick & Dirty is the sole exception: it is the
@@ -8245,7 +8313,17 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     for (;;) {
         int ntests = 0;
         for (int i = 0; i < NUM_TESTS; i++) ntests += test_mask[i];
-        int total_mins = (*test_secs * ntests * *passes) / 60;
+        /* v0.10.0: size scale from the same formula main() uses (free RAM x
+         * RAM%, rounded to 2 MiB, over the thread count) -- an estimate, the
+         * free RAM can move until the start. */
+        size_t est_buf   = (size_t)((double)freeb * *mem_pct / 100.0)
+                         & ~((size_t)(2 * 1024 * 1024 - 1));
+        int    est_scale = (freeb > 0) ? size_scale_for(est_buf, ncpus) : 1;
+        int    n_scaled  = 0;
+        for (int i = 0; i < NUM_TESTS; i++)
+            if (test_mask[i] && test_is_size_scaled(i)) n_scaled++;
+        int total_mins = (int)(planned_run_secs(test_mask, *test_secs, *passes,
+                                                est_scale) / 60.0);
 
         char menu_title[80];
         snprintf(menu_title, sizeof(menu_title),
@@ -8288,6 +8366,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("  Preset         : %s\n", active_preset);
         printf("  RAM Usage      : %d%%\n", *mem_pct);
         printf("  Time/Test      : %ds\n", *test_secs);
+        if (est_scale > 1 && n_scaled > 0)
+            printf("  Size scale     : x%d for %d tests (%.1f GiB per thread)\n",
+                   est_scale, n_scaled,
+                   (double)(est_buf / (size_t)(ncpus > 0 ? ncpus : 1))
+                   / (1024.0 * 1024 * 1024));
         printf("  Iterations     : %d\n", *passes);
         printf("  Tests selected : %d / %d\n", ntests, NUM_TESTS);
         printf("  Est. total     : ~%d min\n\n", total_mins);
@@ -8299,6 +8382,11 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         print_preset_line("3", "Overnight Burn-In", 30, "0-29",     180,               6, strcmp(active_preset, "Overnight Burn-In") == 0);
         print_preset_line("4", "FCLK Tests",         6, "13,15-16,22,26,29", 300,               2, strcmp(active_preset, "FCLK Tests") == 0);
         print_preset_line("5", "Non-FCLK Tests",    24, "all except FCLK",150,               3, strcmp(active_preset, "Non-FCLK Tests") == 0);
+        /* v0.10.0: the preset lines keep their reference estimate; with a
+         * size scale above 1 the real one is Est. total above. */
+        if (est_scale > 1)
+            printf("  Est. Time for up to 3.5 GiB per thread; here x%d for the "
+                   "windowed tests, see Est. total.\n", est_scale);
         printf("\n");
 
         printf(COL_BOLD "Tools\n" COL_RESET
@@ -8842,11 +8930,21 @@ int main(int argc, char **argv)
 
     int ntests = 0;
     for (int i = 0; i < NUM_TESTS; i++) ntests += test_mask[i];
-    int total_mins = (test_secs * ntests * passes) / 60;
+    /* v0.10.0: size scale from the real buffer and thread count, see
+     * g_size_scale. The menu showed the same value from its own estimate. */
+    g_size_scale = size_scale_for(bufsize, nthreads);
+    int n_scaled = 0;
+    for (int i = 0; i < NUM_TESTS; i++)
+        if (test_mask[i] && test_is_size_scaled(i)) n_scaled++;
+    double chunk_gib = (double)(bufsize / (size_t)nthreads)
+                     / (1024.0 * 1024 * 1024);
     /* v0.8.5: planned time in seconds for the run ETA (Est. finish below,
      * Run remaining after every test) -- the same formula as total_mins, only
-     * without the rounding to whole minutes. */
-    double planned_total_secs = (double)test_secs * ntests * passes;
+     * without the rounding to whole minutes. v0.10.0: per test, the size
+     * scale lengthens some of them. */
+    double planned_total_secs = planned_run_secs(test_mask, test_secs, passes,
+                                                 g_size_scale);
+    int total_mins = (int)(planned_total_secs / 60.0);
 
     /* v0.8.14: log and CSV are only opened HERE, after the run configuration
      * is fully resolved -- nthreads and bufsize do not exist earlier, and the
@@ -8942,6 +9040,9 @@ int main(int argc, char **argv)
                 fprintf(g_csvfile, "# Threads;%d\r\n", nthreads);
                 fprintf(g_csvfile, "# Passes;%d\r\n", passes);
                 fprintf(g_csvfile, "# Seconds per test;%d\r\n", test_secs);
+                if (g_size_scale > 1 && n_scaled > 0)
+                    fprintf(g_csvfile, "# Size scale;x%d;%d tests;%.1f GiB per thread\r\n",
+                            g_size_scale, n_scaled, chunk_gib);
                 fprintf(g_csvfile, "# Tests;%s;%d of %d\r\n",
                         log_tests, ntests, NUM_TESTS);
                 if (g_full_coverage)
@@ -8977,6 +9078,9 @@ int main(int argc, char **argv)
                     passes == 1 ? "" : "es", test_secs);
             fprintf(g_logfile, "Tests : %s  (%d of %d)\n",
                     log_tests, ntests, NUM_TESTS);
+            if (g_size_scale > 1 && n_scaled > 0)
+                fprintf(g_logfile, "Scale : x%d time and window positions for %d tests "
+                        "(%.1f GiB per thread)\n", g_size_scale, n_scaled, chunk_gib);
             if (g_full_coverage)
                 fprintf(g_logfile, "Coverage: full (windows walk the whole buffer)\n");
             fprintf(g_logfile, "\n");
@@ -9000,6 +9104,9 @@ int main(int argc, char **argv)
            (double)bufsize / (1024.0*1024*1024), mem_pct);
     printf("  Passes     : %d\n", passes);
     printf("  Time/test  : %d s\n", test_secs);
+    if (g_size_scale > 1 && n_scaled > 0)
+        printf("  Scale      : x%d for %d tests (%.1f GiB per thread)\n",
+               g_size_scale, n_scaled, chunk_gib);
     if (g_full_coverage)
         printf("  Coverage   : full (windows walk the whole buffer)\n");
     printf("  Est. total : ~%d min\n", total_mins);
@@ -9100,8 +9207,10 @@ int main(int argc, char **argv)
                 }
             }
 
+            /* v0.10.0: this test's own length, see test_run_secs(). */
+            const int run_secs = test_run_secs(ti, test_secs, g_size_scale);
             struct timespec deadline;
-            make_deadline(&deadline, test_secs);
+            make_deadline(&deadline, run_secs);
 
             for (int t = 0; t < nthreads; t++) {
                 ctxs[t].buf          = buf + t * chunk;
@@ -9119,6 +9228,7 @@ int main(int argc, char **argv)
                 ctxs[t].errors       = 0;
                 ctxs[t].cov_bytes    = 0;
                 ctxs[t].cov_used     = 0;
+                ctxs[t].run_secs     = run_secs;
                 works[t].ctx         = &ctxs[t];
                 works[t].test_idx    = ti;
             }
@@ -9141,7 +9251,7 @@ int main(int argc, char **argv)
             int    gbps_hist_n   = 0;
             int    gbps_hist_pos = 0;
 
-            print_progress(pass, passes, TESTS[ti].name, 0, test_secs, 0.0, 0,
+            print_progress(pass, passes, TESTS[ti].name, 0, run_secs, 0.0, 0,
                            g_errors - errors_before_test);
 
             for (int t = 0; t < nthreads; t++)
@@ -9150,7 +9260,7 @@ int main(int argc, char **argv)
             while (!g_stop) {
                 usleep(500000);
                 double elapsed = now_secs() - t0;
-                if (elapsed >= test_secs) break;
+                if (elapsed >= run_secs) break;
 
                 double now = now_secs();
                 uint64_t bytes_now = __atomic_load_n(&g_bytes_done, __ATOMIC_RELAXED);
@@ -9168,7 +9278,7 @@ int main(int argc, char **argv)
                 double smoothed_gbps = (gbps_hist_n > 0) ? sum / gbps_hist_n : 0.0;
 
                 print_progress(pass, passes, TESTS[ti].name,
-                               elapsed, (double)test_secs, smoothed_gbps, 0,
+                               elapsed, (double)run_secs, smoothed_gbps, 0,
                                g_errors - errors_before_test);
             }
 
@@ -9219,7 +9329,7 @@ int main(int argc, char **argv)
             int stopped_early = g_stop;
 
             print_progress(pass, passes, TESTS[ti].name,
-                           total_elapsed_test, (double)test_secs, avg_gbps,
+                           total_elapsed_test, (double)run_secs, avg_gbps,
                            stopped_early, g_errors - errors_before_test);
             /* v5.1: the former extra line "avg X.X GB/s over Ys" was removed
              * by user request (a two-line look per test, see the

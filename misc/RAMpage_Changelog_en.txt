@@ -16,6 +16,14 @@ v0.10.0  -  Full coverage mode
   - Coverage reached per test in the log block and as a column of the result
     table (worst pass), the mode in the log and CSV header. HammerStorm
     reports 75 %: its aggressor zone is never verified.
+  - Test time scales with the buffer per thread: from ~5.25 GiB per thread
+    (rounded to multiples of 3.5 GiB, what the presets were laid out for at
+    2x32 GiB) the windowed tests visit k window positions per invocation and
+    run k x Time/Test, every position with its full dwell time. The same
+    coverage per pass as at 64 GiB, hardness per row unchanged.
+  - BitReversal and RdRdStr scale along, their iteration time grows with
+    the buffer. Every other test keeps Time/Test. The factor is shown in the
+    menu, banner, log and CSV header; Est. total and the ETA include it.
 --------------------------------------------------------------------------------
 v0.9.9  -  DQ analysis with beat and burst position
 --------------------------------------------------------------------------------

@@ -143,6 +143,18 @@ HammerStorm zeigt immer 75 %, seine Aggressor-Zone wird gehämmert, aber nicht
 verifiziert. ActStorm zieht je Kachel Stichproben von Bank-Sets, statt jede
 Line anzufassen.
 
+**Größenskalierung.** Die Presets sind auf etwa 3,5 GiB Puffer je Thread
+ausgelegt (2×32 GiB, 16 Threads). Mit deutlich mehr je Thread deckt ein
+Fenster einen kleineren Anteil ab, deshalb besuchen die Fenstertests ab etwa
+5,25 GiB je Thread *k* Fensterlagen je Aufruf und laufen *k* × Time/Test —
+jede Lage behält die volle Time/Test, die Härte je Row ändert sich nicht, und
+die Abdeckung je Pass bleibt die der Referenz. *k* ist der Puffer je Thread
+geteilt durch 3,5 GiB, gerundet (2×64 GiB mit 16 Threads: ×2; derselbe RAM
+auf 32 Threads: ×1). BitReversal und RdRdStr skalieren mit, weil ihre
+Iterationsdauer mit dem Puffer wächst; alle anderen Tests behalten
+Time/Test. Menü, Banner und Log zeigen den Faktor, Est. total rechnet ihn
+ein — die Preset-Zeilen behalten ihre Referenzschätzung.
+
 ## Tests (Index 0–29, sortiert nach Härtegrad)
 
 Seit v0.8.2 beruht die Reihenfolge auf Messung statt auf Schätzung: zwei volle
