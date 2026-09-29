@@ -2841,7 +2841,7 @@ static void print_progress(int pass, int total_passes, const char *test,
  *     the argument that foreign load only ever lengthens a measurement. It
  *     does -- but the minimum is precisely the case in which the controller
  *     reordered the conflict away, so it hides the very signal being looked
- *     for. Measured for debug/row_span_probe.c: minimum 329 against 329
+ *     for. Measured for research/row_span_probe.c: minimum 329 against 329
  *     ticks (no separation at all), median 376 against 564.
  *   - Two stages: a cheap median over few samples ranks all candidates, and
  *     only the shortlist is measured again with many samples. That keeps the
@@ -3018,7 +3018,7 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
     /* The threshold is halfway between bulk and tail, but at least +12.5 %.
      *   - The floor: the measured distribution is discrete, in steps of
      *     about 47 ticks on the 9800X3D (bulk 423-470, conflict tail 517-564
-     *     -- the same level debug/row_span_probe.c measures for a verified
+     *     -- the same level research/row_span_probe.c measures for a verified
      *     row conflict). One step is about 10 % of the bulk, so +12.5 % means
      *     "at least two steps above the bulk" and separates the tail from the
      *     bulk's own jitter. Deliberately not +25 %: measured, that cuts away
@@ -3133,7 +3133,7 @@ random_done:;
  *
  * Why the test was rebuilt: until v0.9.2 this was a row hammer -- aggressors
  * at r and r+2, victim at r+1, all derived from DRAM_ROW. That geometry was
- * measured on 03.09.2026 (debug/row_span_probe.c) and does not hold: ~95 % of
+ * measured on 03.09.2026 (research/row_span_probe.c) and does not hold: ~95 % of
  * the victim area sits in a DIFFERENT bank than the aggressors, and the
  * remaining 3.3-4.4 % match the base rate of arbitrary offsets exactly -- no
  * enrichment at all. The aggressors could not physically act on the victim
@@ -3143,7 +3143,7 @@ random_done:;
  * A real double-sided hammer would need the victim in the row BETWEEN the two
  * aggressors. The latency channel cannot deliver that -- it separates "other
  * bank" from "same bank, other row", but says nothing about the ORDER of
- * rows. Measured on 07.09.2026 (debug/row_neighbor_probe.c): reconstructing
+ * rows. Measured on 07.09.2026 (research/row_neighbor_probe.c): reconstructing
  * row adjacency from addresses inside a huge page gives inconsistent results
  * (one base shows the expected distance profile, others show none at all).
  * On top of that, DDR5 has on-die ECC and TRR/RFM, so even a perfect hammer
@@ -3704,7 +3704,7 @@ twolane_done:;
  * v0.9.2: the aggressor pair is MEASURED (bankset_discover()) instead of
  * taken from the guessed distance r / r+2. Reason: on 03.09.2026 the
  * DRAM_ROW assumption was measured through the row conflict latency channel
- * (debug/row_span_probe.c, numbers in RAMpage_status.md). Result: a distance
+ * (research/row_span_probe.c, numbers in RAMpage_status.md). Result: a distance
  * of one or two DRAM_ROW carries no information at all about bank
  * neighbourhood -- about 95 % of the addresses reached that way sit in a
  * DIFFERENT bank, which is exactly the base rate of arbitrary offsets.
