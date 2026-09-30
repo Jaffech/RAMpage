@@ -3,6 +3,21 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.1  -  Abbruch im Log, doppelter Fehlerton
+--------------------------------------------------------------------------------
+  - Manueller Abbruch schreibt sofort eine ABORTED-Zeile ins Log (Ausloeser,
+    Pass, Test, Laufzeit); RESULTS zeigt "Aborted", die RESULT-Zeile endet auf
+    "aborted". Bisher war ein abgebrochener Lauf nicht von einem Freeze zu
+    unterscheiden, und Strg+C hinterliess ein nacktes RESULT: PASS.
+  - Erfasst werden Strg+C, SIGTERM und neu das Schliessen des Fensters: unter
+    Linux SIGHUP (beendete den Prozess bisher kommentarlos), unter Windows das
+    "X" der Konsole, Abmelden und Herunterfahren ueber einen eigenen
+    Console-Handler.
+  - Die Nachanalyse beim naechsten Start nennt ein Log mit ABORTED-Zeile
+    "stopped manually" statt "crash, freeze or closed window".
+  - Fehlerton [9]: zwei Toene je fehlgeschlagenem Test statt einem, drei am
+    Laufende wie bisher.
+--------------------------------------------------------------------------------
 v0.10.0  -  Full-Coverage-Modus
 --------------------------------------------------------------------------------
   - Neuer Schalter [10] Full coverage: die gefensterten Tests wandern mit

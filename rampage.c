@@ -53,7 +53,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.10.0"
+#define RAMPAGE_VERSION "0.10.1"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -2585,6 +2585,8 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
  * reboot, BSOD or a closed console window leaves a log full of ERROR lines
  * and no analysis -- 17 of the corpus logs end like that. Ctrl+C is not
  * affected: sig_handler() lets the run fall through to the RESULTS block.
+ * v0.10.1: a closed window leaves an ABORTED line (log_abort_line()), which
+ * only changes the wording below -- a crash has none.
  * The ERROR lines carry everything the analysis reads (exp, got and the
  * `exp~=` marker), so on the next start the analysis is rebuilt from the
  * file, shown in the menu and appended to that log -- the log is what gets
@@ -2663,6 +2665,7 @@ static void recover_dq_analysis(void)
     char         line[512], cap[64] = "";
     unsigned     n = 0, usable = 0;
     uint64_t     logged = 0;
+    int          aborted = 0;   /* v0.10.1: log carries an ABORTED line */
     FILE        *f, *log;
 
     if (!find_newest_errorlog(path, sizeof(path))) return;
@@ -2676,6 +2679,7 @@ static void recover_dq_analysis(void)
             fclose(f);
             return;
         }
+        if (strncmp(line, "ABORTED:", 8) == 0) aborted = 1;
         /* FAIL lines repeat the first ERROR line of a test -- skip them. */
         if (strncmp(line, "ERROR ", 6) != 0) continue;
         logged++;
@@ -2715,9 +2719,14 @@ static void recover_dq_analysis(void)
 
     printf(COL_BOLD "Previous run\n" COL_RESET
            "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
-    printf(COL_YELLOW "  %s has no RESULT line - the run did not finish\n"
-           "  (crash, freeze or closed window). %" PRIu64 " error(s) logged%s.\n"
-           COL_RESET, path, logged, cap);
+    if (aborted)
+        printf(COL_YELLOW "  %s has no RESULT line - the run was stopped\n"
+               "  manually (see its ABORTED line). %" PRIu64 " error(s) logged%s.\n"
+               COL_RESET, path, logged, cap);
+    else
+        printf(COL_YELLOW "  %s has no RESULT line - the run did not finish\n"
+               "  (crash, freeze or reboot). %" PRIu64 " error(s) logged%s.\n"
+               COL_RESET, path, logged, cap);
 
     log = fopen(path, "a");
     if (log) {
@@ -2728,8 +2737,10 @@ static void recover_dq_analysis(void)
         ram_localtime(&now, &tm_info);
         strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", &tm_info);
         fprintf(log, "\n═════════ " DQ_RECOVERED_MARK " ═════════\n"
-                "  The run did not finish (no RESULT line). Recovered on %s by\n"
+                "  %s Recovered on %s by\n"
                 "  RAMpage v%s from %" PRIu64 " ERROR line(s)%s.\n",
+                aborted ? "The run was stopped manually (no RESULT line)."
+                        : "The run did not finish (no RESULT line).",
                 ts, RAMPAGE_VERSION, logged, cap);
     }
     print_dq_analysis(errs, n, log);
@@ -8115,13 +8126,86 @@ static void *thread_worker(void *arg)
 /* =========================================================================
  * Signal handler
  * ========================================================================= */
+/* v0.10.1: a log without a RESULT line used to be read as a freeze or a
+ * reboot, and a manually stopped run could not be told apart from one. A
+ * user abort now writes an ABORTED line into the log the moment it is
+ * noticed. The line is written at most once and only while the test loop
+ * runs (g_run_active): closing the window at the final "press Enter" does
+ * not turn a finished run into an aborted one. g_mutex guards it against
+ * log_error_ex() and against the fclose() at the end of main(), because on
+ * Windows the console handler writes it from its own thread. */
+static const char *volatile g_abort_reason = NULL;
+static volatile int         g_run_active   = 0;
+static volatile int         g_run_done     = 0;
+static volatile int         g_cur_pass     = 0;
+static volatile int         g_cur_test     = -1;
+static double               g_run_t0       = 0.0;
+static int                  g_abort_logged = 0;
+
+static void log_abort_line(void)
+{
+    pthread_mutex_lock(&g_mutex);
+    if (g_logfile && g_run_active && !g_abort_logged) {
+        const int ti = g_cur_test;
+        fprintf(g_logfile,
+                "ABORTED: run stopped by %s in pass %d/%d, test %s, "
+                "after %.0f s -- not a crash\n",
+                g_abort_reason ? g_abort_reason : "the user",
+                g_cur_pass, g_passes, ti >= 0 ? TESTS[ti].name : "-",
+                now_secs() - g_run_t0);
+        fflush(g_logfile);
+        g_abort_logged = 1;
+    }
+    pthread_mutex_unlock(&g_mutex);
+}
+
+/* Only sets flags: log_abort_line() takes a mutex and is therefore called
+ * by the main loop, not from signal context. SIGHUP is a closed terminal
+ * window -- without a handler it killed the process and left a log that
+ * looked like a crash. */
 static void sig_handler(int sig)
 {
-    (void)sig;
+    if (!g_abort_reason) {
+        g_abort_reason = (sig == SIGINT)  ? "Ctrl+C"
+                       : (sig == SIGTERM) ? "SIGTERM"
+                       :                    "closing the terminal";
+    }
     g_stop        = 1;
     g_interrupted = 1; /* unlike a test error: stops the ENTIRE run */
     printf("\n" COL_YELLOW "[!] Interrupted – finalising…" COL_RESET "\n");
 }
+
+#ifdef _WIN32
+/* The CRT's signal(SIGINT) never sees a closed console window: Windows sends
+ * CTRL_CLOSE_EVENT and ends the process once the handler returns, or after
+ * about 5 s. The handler runs in its own thread, so it writes the ABORTED
+ * line itself right away and then gives main() a moment to finish the log.
+ * Ctrl+C and Ctrl+Break behave like sig_handler(): main() carries on. */
+static BOOL WINAPI console_ctrl_handler(DWORD type)
+{
+    const char *reason;
+    int         closing = 0;
+
+    switch (type) {
+    case CTRL_C_EVENT:        reason = "Ctrl+C";                     break;
+    case CTRL_BREAK_EVENT:    reason = "Ctrl+Break";                 break;
+    case CTRL_CLOSE_EVENT:    reason = "closing the console window"; closing = 1; break;
+    case CTRL_LOGOFF_EVENT:   reason = "logoff";                     closing = 1; break;
+    case CTRL_SHUTDOWN_EVENT: reason = "system shutdown";            closing = 1; break;
+    default: return FALSE;
+    }
+    if (!g_abort_reason) g_abort_reason = reason;
+    g_stop        = 1;
+    g_interrupted = 1;
+    if (!closing) {
+        printf("\n" COL_YELLOW "[!] Interrupted – finalising…" COL_RESET "\n");
+        return TRUE;
+    }
+    log_abort_line();
+    for (int i = 0; i < 45 && !g_run_done; i++) Sleep(100);
+    return TRUE;
+}
+#endif
 
 /* =========================================================================
  * Help / main
@@ -8859,6 +8943,12 @@ int main(int argc, char **argv)
 
     signal(SIGINT,  sig_handler);
     signal(SIGTERM, sig_handler);
+#ifdef _WIN32
+    /* registered after signal(), so it runs before the CRT's own handler */
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+#else
+    signal(SIGHUP,  sig_handler);
+#endif
 
     /* v5.6: a file name with a timestamp instead of a fixed
      * "rampage_errors.log" - format "errorlog_DDMMYY_HHMM.log" (day/month/
@@ -9145,7 +9235,10 @@ int main(int argc, char **argv)
     printf(COL_HIDE_CURSOR);
     fflush(stdout);
 
+    g_run_t0     = ts_start;
+    g_run_active = 1;
     for (int pass = 1; pass <= passes && !g_interrupted; pass++) {
+        g_cur_pass = pass;
         printf(COL_BOLD "  Pass %d / %d\n" COL_RESET, pass, passes);
 
         /* v0.8.6: remaining time/ETA for the ENTIRE run, once per pass
@@ -9174,6 +9267,7 @@ int main(int argc, char **argv)
         for (int oi = 0; oi < order_n && !g_interrupted; oi++) {
             const int ti = g_run_order_n ? g_run_order[oi] : oi;
             if (!test_mask[ti]) continue;
+            g_cur_test = ti;
 
             /* v5.4: reset g_stop before EVERY test -- an error in the previous
              * test must not abort the next one immediately (the test
@@ -9282,6 +9376,9 @@ int main(int argc, char **argv)
                                g_errors - errors_before_test);
             }
 
+            /* v0.10.1: before the join, which can take a while */
+            if (g_interrupted) log_abort_line();
+
             for (int t = 0; t < nthreads; t++)
                 pthread_join(tids[t], NULL);
 
@@ -9342,9 +9439,12 @@ int main(int argc, char **argv)
              * regular case, otherwise there would be an extra empty line. */
             if (!stopped_early) printf("\n");
 
-            /* v0.9.7: one tone per failed test, see g_error_sound. The
-             * workers are joined, the next test's clock has not started. */
-            if (stopped_early && g_error_sound) ram_sound_alert(1);
+            /* v0.9.7: tones per failed test, see g_error_sound. The
+             * workers are joined, the next test's clock has not started.
+             * v0.10.1: two instead of one -- a single tone was easy to take
+             * for a stray system sound. The three at the end of the run
+             * stay distinguishable. */
+            if (stopped_early && g_error_sound) ram_sound_alert(2);
 
             /* The per-test block into the log, by user/colleague request:
              * previously the log held ONLY the STATUS table (filled only on
@@ -9372,6 +9472,9 @@ int main(int argc, char **argv)
             #undef GBPS_WINDOW
         }
     }
+    /* an abort between two tests never reached the line above */
+    if (g_interrupted) log_abort_line();
+    g_run_active = 0;
 
     printf(COL_SHOW_CURSOR);
     fflush(stdout);
@@ -9393,6 +9496,9 @@ int main(int argc, char **argv)
         printf(COL_GREEN "0  – PASS\n" COL_RESET);
     else
         printf(COL_RED "%" PRIu64 "  – FAIL\n" COL_RESET, g_errors);
+    if (g_abort_logged)
+        printf(COL_YELLOW "  Aborted     : by %s – run incomplete\n" COL_RESET,
+               g_abort_reason);
     printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
            COL_RESET);
     fflush(stdout);
@@ -9410,6 +9516,9 @@ int main(int argc, char **argv)
                 total_elapsed/60.0, total_elapsed);
         fprintf(g_logfile, "  Total errors: %" PRIu64 "  %s\n",
                 g_errors, g_errors == 0 ? "– PASS" : "– FAIL");
+        if (g_abort_logged)
+            fprintf(g_logfile, "  Aborted     : by %s – run incomplete\n",
+                    g_abort_reason);
         fprintf(g_logfile, "═══════════════════════════════════════════════════════\n");
     }
 
@@ -9507,16 +9616,23 @@ int main(int argc, char **argv)
     }
 
     if (g_logfile) {
+        /* v0.10.1: ", aborted" inside the brackets keeps the RESULT: PASS/
+         * FAIL prefix that the recovery check and log readers look for. */
+        const char *ab = g_abort_logged ? ", aborted" : "";
         if (g_errors == 0)
-            fprintf(g_logfile, "\nRESULT: PASS  (0 errors, %.0f s)\n",
-                    total_elapsed);
+            fprintf(g_logfile, "\nRESULT: PASS  (0 errors, %.0f s%s)\n",
+                    total_elapsed, ab);
         else
-            fprintf(g_logfile, "\nRESULT: FAIL  (%" PRIu64 " error(s), %.0f s)\n",
-                    g_errors, total_elapsed);
+            fprintf(g_logfile, "\nRESULT: FAIL  (%" PRIu64 " error(s), %.0f s%s)\n",
+                    g_errors, total_elapsed, ab);
+        pthread_mutex_lock(&g_mutex);   /* see log_abort_line() */
         fclose(g_logfile);
+        g_logfile = NULL;
+        pthread_mutex_unlock(&g_mutex);
         if (g_errors > 0)
             printf("  Log file    : %s\n", g_logpath);
     }
+    g_run_done = 1;   /* releases a waiting console_ctrl_handler() */
 
     ram_free_buffer(buf, bufsize);
     free(ctxs); free(tids); free(works);

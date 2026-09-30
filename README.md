@@ -118,7 +118,7 @@ Actual Testsettings
 [0] Start Test
 ```
 
-`[9]` toggles an error sound (off by default): one tone per failed test, three
+`[9]` toggles an error sound (off by default): two tones per failed test, three
 at the end of a failed run. On Windows it drives the mainboard buzzer when
 `inpoutx64.dll` sits next to the `.exe` (not shipped; its driver needs admin
 rights on first use and does not load with Memory Integrity on), otherwise it
@@ -286,9 +286,12 @@ attributable when logs from several machines and versions are compared. In the
 CSV that block sits in `#` comment rows above the `Test;Errors;Speed (GB/s)`
 header row.
 
-If a run never reaches its end (freeze, reboot, BSOD, closed console window),
-the log stops without a `RESULT:` line and without the DQ analysis that is
-normally written at the end. The next start rebuilds that analysis from the
+A manual stop (Ctrl+C, closing the console or terminal window) writes an
+`ABORTED:` line with the cause, pass, test and elapsed time into the log the
+moment it happens; the RESULTS block then reads `Aborted : by ...` and the
+`RESULT:` line ends in `aborted`. If a run never reaches its end (freeze,
+reboot, BSOD), the log stops without a `RESULT:` line and without the DQ
+analysis that is normally written at the end. The next start rebuilds that analysis from the
 `ERROR` lines of the newest log in `Errorlogs/`, shows it in the menu and
 appends it to that log once — so the log carries it when it is passed on.
 

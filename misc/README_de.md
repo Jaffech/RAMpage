@@ -120,7 +120,7 @@ Actual Testsettings
 [0] Start Test
 ```
 
-`[9]` schaltet einen Fehlerton ein (standardmäßig aus): ein Ton je fehlgeschlagenem
+`[9]` schaltet einen Fehlerton ein (standardmäßig aus): zwei Töne je fehlgeschlagenem
 Test, drei am Ende eines fehlgeschlagenen Laufs. Unter Windows piept der
 Mainboard-Buzzer, wenn `inpoutx64.dll` neben der `.exe` liegt (nicht
 mitgeliefert; der Treiber braucht beim ersten Start Adminrechte und lädt nicht
@@ -296,9 +296,12 @@ ein Log zuordenbar, wenn Logs mehrerer Maschinen und Versionen verglichen
 werden. In der CSV steht dieser Block als `#`-Kommentarzeilen über der
 Kopfzeile `Test;Errors;Speed (GB/s)`.
 
-Erreicht ein Lauf sein Ende nicht (Freeze, Reboot, BSOD, geschlossenes
-Konsolenfenster), bricht das Log ohne `RESULT:`-Zeile ab und ohne die
-DQ-Analyse, die sonst am Laufende steht. Der nächste Start baut diese Analyse
+Ein manueller Abbruch (Strg+C, Schließen des Konsolen- oder Terminalfensters)
+schreibt sofort eine `ABORTED:`-Zeile mit Auslöser, Pass, Test und Laufzeit ins
+Log; der RESULTS-Block zeigt dann `Aborted : by ...`, und die `RESULT:`-Zeile
+endet auf `aborted`. Erreicht ein Lauf sein Ende nicht (Freeze, Reboot, BSOD),
+bricht das Log ohne `RESULT:`-Zeile ab und ohne die DQ-Analyse, die sonst am
+Laufende steht. Der nächste Start baut diese Analyse
 aus den `ERROR`-Zeilen des neuesten Logs in `Errorlogs/` nach, zeigt sie im
 Menü und hängt sie einmalig an dieses Log an — so steht sie drin, wenn das Log
 weitergegeben wird.

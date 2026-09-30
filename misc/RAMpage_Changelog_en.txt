@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.1  -  Abort in the log, double error tone
+--------------------------------------------------------------------------------
+  - A manual stop writes an ABORTED line into the log right away (cause,
+    pass, test, elapsed time); RESULTS shows "Aborted", the RESULT line ends
+    in "aborted". An aborted run used to be indistinguishable from a freeze,
+    and Ctrl+C left a bare RESULT: PASS.
+  - Covered: Ctrl+C, SIGTERM and now closing the window: SIGHUP on Linux
+    (used to kill the process without a trace), on Windows the console's
+    "X", logoff and shutdown via a dedicated console handler.
+  - The recovery on the next start calls a log with an ABORTED line
+    "stopped manually" instead of "crash, freeze or closed window".
+  - Error sound [9]: two tones per failed test instead of one, three at the
+    end of the run as before.
+--------------------------------------------------------------------------------
 v0.10.0  -  Full coverage mode
 --------------------------------------------------------------------------------
   - New toggle [10] Full coverage: the windowed tests walk their window tile
