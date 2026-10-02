@@ -117,6 +117,8 @@ Actual Testsettings
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Error sound: OFF
 [10] Full coverage: OFF
+[11] Save current test profile
+[12] Load test profile
 [0] Start Test
 ```
 
@@ -142,6 +144,14 @@ seine Iterationen länger als sein Anteil je Kachel — Time/Test erhöhen.
 HammerStorm zeigt immer 75 %, seine Aggressor-Zone wird gehämmert, aber nicht
 verifiziert. ActStorm zieht je Kachel Stichproben von Bank-Sets, statt jede
 Line anzufassen.
+
+`[11]` speichert die aktuelle Testkonfiguration (RAM %, Time/Test, Iterations,
+Testauswahl und Reihenfolge) als benanntes Profil, `[12]` lädt eines wieder.
+Profile liegen als einfache `key=value`-Textdateien im Ordner `Profiles/` neben
+dem Programm und lassen sich so weitergeben. Namen: Buchstaben, Ziffern, `_`,
+`-`, `.` (bis 32 Zeichen). RAM-Frequenz/tREFI (`[7]`) und die Schalter `[9]` und
+`[10]` gehören nicht zum Profil. Nach dem Laden zeigen Menü und Log
+`Profile: <Name>` als Preset.
 
 **Größenskalierung.** Die Presets sind auf etwa 3,5 GiB Puffer je Thread
 ausgelegt (2×32 GiB, 16 Threads). Mit deutlich mehr je Thread deckt ein

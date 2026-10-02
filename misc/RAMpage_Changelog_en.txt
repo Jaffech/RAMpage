@@ -3,6 +3,16 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.2  -  Test profiles
+--------------------------------------------------------------------------------
+  - New menu items [11] Save and [12] Load: the current RAM %, Time/Test,
+    Iterations, test selection and run order go into a named profile
+    (Profiles/<name>.profile, plain key=value text) and come back with
+    [12]. The loaded profile shows as "Profile: <name>" in menu, log and CSV.
+  - RAM frequency/tREFI ([7]) and the toggles [9]/[10] are not part of a
+    profile. An invalid or hand-edited file is rejected whole, nothing is
+    changed.
+--------------------------------------------------------------------------------
 v0.10.1  -  Abort in the log, double error tone
 --------------------------------------------------------------------------------
   - A manual stop writes an ABORTED line into the log right away (cause,

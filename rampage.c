@@ -53,7 +53,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.10.1"
+#define RAMPAGE_VERSION "0.10.2"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -8348,6 +8348,180 @@ static int parse_menu_choice(const char *line, int *out)
     return 1;
 }
 
+/* Test profiles ([11] save / [12] load). A profile is the part of
+ * the configuration the presets set -- RAM%, Time/Test, Iterations, the test
+ * selection and an explicit run order if one is active. NOT part of it: the
+ * RAM frequency/tREFI of [7] (a property of the current BIOS setup, not of
+ * the test), the toggles [9]/[10] (independent of the preset by design) and
+ * the name of a hidden preset. One plain-text file per profile in
+ * PROFILE_DIR, "key=value" per line, so it can be handed to a colleague and
+ * read or edited by hand. Unknown keys are ignored on load. */
+#define PROFILE_DIR   "Profiles"
+#define PROFILE_EXT   ".profile"
+#define PROFILE_MAGIC "rampage_profile=1"
+#define PROFILE_NAME_MAX 32
+
+/* Letters, digits, '_', '-' and '.' only: the name becomes a file name on
+ * both platforms and, as "Profile: <name>", the Mode field of log and CSV
+ * (';' is the CSV separator). No leading '.', so no hidden files and no "..". */
+static int profile_name_ok(const char *name)
+{
+    size_t len = strlen(name);
+    if (len == 0 || len > PROFILE_NAME_MAX || name[0] == '.') return 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = name[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+/* Strips surrounding blanks and the line end in place, returns the start. */
+static char *trim_line(char *s)
+{
+    while (*s == ' ' || *s == '\t') s++;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
+                       s[len - 1] == ' '  || s[len - 1] == '\t'))
+        s[--len] = '\0';
+    return s;
+}
+
+static void profile_path(char *out, size_t outlen, const char *name)
+{
+    snprintf(out, outlen, PROFILE_DIR "/%s" PROFILE_EXT, name);
+}
+
+/* Parses a comma separated index list into out[] (at most max entries, every
+ * index range-checked, no duplicates). Returns the count, -1 on any bad
+ * token. */
+static int profile_parse_list(char *s, int *out, int max)
+{
+    int n = 0;
+    int seen[NUM_TESTS] = { 0 };
+    for (char *tok = strtok(s, ","); tok; tok = strtok(NULL, ",")) {
+        char *end;
+        long  v = strtol(tok, &end, 10);
+        if (end == tok) return -1;
+        while (*end == ' ' || *end == '\t') end++;
+        if (*end != '\0' || v < 0 || v >= NUM_TESTS || seen[v] || n >= max)
+            return -1;
+        seen[v] = 1;
+        out[n++] = (int)v;
+    }
+    return n;
+}
+
+/* 1 = written, 0 = failed (the reason is in errno). */
+static int profile_save(const char *name, int mem_pct, int passes,
+                        int test_secs, const int *test_mask)
+{
+    if (!ram_ensure_dir(PROFILE_DIR)) return 0;
+    char path[160];
+    profile_path(path, sizeof(path), name);
+    FILE *f = fopen(path, "w");
+    if (!f) return 0;
+
+    fprintf(f, "%s\n", PROFILE_MAGIC);
+    fprintf(f, "# RAMpage v%s test profile\n", RAMPAGE_VERSION);
+    fprintf(f, "mem_pct=%d\n", mem_pct);
+    fprintf(f, "test_secs=%d\n", test_secs);
+    fprintf(f, "passes=%d\n", passes);
+    fputs("tests=", f);
+    for (int i = 0, first = 1; i < NUM_TESTS; i++) {
+        if (!test_mask[i]) continue;
+        fprintf(f, first ? "%d" : ",%d", i);
+        first = 0;
+    }
+    fputc('\n', f);
+    if (g_run_order_n > 0) {
+        fputs("order=", f);
+        for (int i = 0; i < g_run_order_n; i++)
+            fprintf(f, i ? ",%d" : "%d", g_run_order[i]);
+        fputc('\n', f);
+    }
+    /* A short write (full disk) only shows at fclose(). */
+    int ok = (fflush(f) == 0) & !ferror(f);
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
+
+/* Result of profile_load(). */
+enum { PROFILE_OK = 0, PROFILE_MISSING, PROFILE_INVALID };
+
+/* Reads a profile into the four outputs. Nothing is touched unless the whole
+ * file is valid. The explicit run order is only taken over if it lists
+ * exactly the selected tests (the contract of set_run_order()); otherwise it
+ * is dropped and the index order applies. */
+static int profile_load(const char *name, int *mem_pct, int *passes,
+                        int *test_secs, int *test_mask)
+{
+    char path[160];
+    profile_path(path, sizeof(path), name);
+    FILE *f = fopen(path, "r");
+    if (!f) return PROFILE_MISSING;
+
+    int  v_mem = 0, v_secs = 0, v_passes = 0;
+    int  mask[NUM_TESTS] = { 0 };
+    int  have_tests = 0;
+    int  order[NUM_TESTS], order_n = 0;
+    int  magic = 0, bad = 0;
+    char line[512];
+
+    while (fgets(line, sizeof(line), f)) {
+        char *s = trim_line(line);
+        if (*s == '\0' || *s == '#') continue;
+        if (strcmp(s, PROFILE_MAGIC) == 0) { magic = 1; continue; }
+        char *eq = strchr(s, '=');
+        if (!eq) { bad = 1; break; }
+        *eq = '\0';
+        char *key = trim_line(s), *val = trim_line(eq + 1);
+
+        if (!strcmp(key, "mem_pct") || !strcmp(key, "test_secs") ||
+            !strcmp(key, "passes")) {
+            char *end;
+            long  v = strtol(val, &end, 10);
+            if (end == val || *end != '\0') { bad = 1; break; }
+            if (!strcmp(key, "mem_pct")) {
+                if (v < 1 || v > 100) { bad = 1; break; }
+                v_mem = (int)v;
+            } else {
+                if (v < 1 || v > 1000000) { bad = 1; break; }
+                if (!strcmp(key, "test_secs")) v_secs = (int)v;
+                else                           v_passes = (int)v;
+            }
+        } else if (!strcmp(key, "tests")) {
+            int idx[NUM_TESTS];
+            int n = profile_parse_list(val, idx, NUM_TESTS);
+            if (n <= 0) { bad = 1; break; }
+            for (int i = 0; i < n; i++) mask[idx[i]] = 1;
+            have_tests = 1;
+        } else if (!strcmp(key, "order")) {
+            order_n = profile_parse_list(val, order, NUM_TESTS);
+            if (order_n < 0) { bad = 1; break; }
+        }
+    }
+    if (ferror(f)) bad = 1;
+    fclose(f);
+    if (bad || !magic || !v_mem || !v_secs || !v_passes || !have_tests)
+        return PROFILE_INVALID;
+
+    int order_ok = (order_n > 0);
+    int in_order[NUM_TESTS] = { 0 };
+    for (int i = 0; i < order_n; i++) in_order[order[i]] = 1;
+    for (int i = 0; i < NUM_TESTS && order_ok; i++)
+        if (in_order[i] != mask[i]) order_ok = 0;
+
+    *mem_pct   = v_mem;
+    *test_secs = v_secs;
+    *passes    = v_passes;
+    for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = mask[i];
+    if (order_ok) set_run_order(order, order_n);
+    else          set_run_order(NULL, 0);
+    return PROFILE_OK;
+}
+
 /* The presets correspond exactly to the CLI invocations documented in
  * README.md ("recommended runs") - only more convenient to select instead of
  * typing them yourself.
@@ -8482,8 +8656,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             printf("  [9] Error sound: ON (%s)\n", g_sound_desc);
         else
             printf("  [9] Error sound: OFF\n");
-        printf("  [10] Full coverage: %s\n\n",
+        printf("  [10] Full coverage: %s\n",
                g_full_coverage ? "ON (windows walk the whole buffer)" : "OFF");
+        printf("  [11] Save current test profile\n");
+        printf("  [12] Load test profile\n\n");
         printf("  [0] Start Test\n\n");
         printf("────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         if (show_recovered) {
@@ -8893,6 +9069,79 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                   * Independent of the preset, like [9]. */
             g_full_coverage = !g_full_coverage;
             continue;
+        case 11: { /* save the current test profile, see profile_save() */
+            printf("\n" COL_BOLD "Save current test profile" COL_RESET "\n\n");
+            printf("  Save current test profile? (y/n): ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            {
+                char *a = trim_line(line);
+                if (a[0] != 'y' && a[0] != 'Y') {
+                    printf("\n  Not saved.\n\n");
+                    continue;
+                }
+            }
+            printf("  Save under which name? (e.g. Setting1): ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            char *typed = trim_line(line);
+            if (!profile_name_ok(typed)) {
+                printf(COL_YELLOW "\n  Invalid name -- use 1-%d letters, digits, "
+                       "'_', '-' or '.' (no spaces, no leading '.').\n\n"
+                       COL_RESET, PROFILE_NAME_MAX);
+                continue;
+            }
+            /* own copy: the overwrite question below reuses line[] */
+            char name[PROFILE_NAME_MAX + 1];
+            snprintf(name, sizeof(name), "%s", typed);
+            char path[160];
+            profile_path(path, sizeof(path), name);
+            FILE *exists = fopen(path, "r");
+            if (exists) {
+                fclose(exists);
+                printf("  Profile '%s' already exists. Overwrite? (y/n): ", name);
+                fflush(stdout);
+                if (!fgets(line, sizeof(line), stdin)) return 0;
+                char *a = trim_line(line);
+                if (a[0] != 'y' && a[0] != 'Y') {
+                    printf("\n  Not saved.\n\n");
+                    continue;
+                }
+            }
+            if (profile_save(name, *mem_pct, *passes, *test_secs, test_mask))
+                printf("\n  Saved profile '%s' to %s\n\n", name, path);
+            else
+                printf(COL_RED "\n  Could not write %s: %s\n\n" COL_RESET,
+                       path, strerror(errno));
+            continue;
+        }
+        case 12: { /* load a test profile, see profile_load() */
+            printf("\n" COL_BOLD "Load test profile" COL_RESET "\n\n");
+            printf("  Which profile to load? Name it: ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) return 0;
+            char *name = trim_line(line);
+            if (!profile_name_ok(name)) {
+                printf(COL_YELLOW "\n  Invalid name.\n\n" COL_RESET);
+                continue;
+            }
+            int rc = profile_load(name, mem_pct, passes, test_secs, test_mask);
+            if (rc == PROFILE_MISSING) {
+                printf(COL_YELLOW "\n  Profile '%s' not found in %s/.\n\n"
+                       COL_RESET, name, PROFILE_DIR);
+            } else if (rc == PROFILE_INVALID) {
+                printf(COL_RED "\n  Profile '%s' is not a valid RAMpage "
+                       "profile -- nothing changed.\n\n" COL_RESET, name);
+            } else {
+                /* The label must outlive this function: main() logs it. */
+                static char profile_label[16 + PROFILE_NAME_MAX];
+                snprintf(profile_label, sizeof(profile_label), "Profile: %s",
+                         name);
+                active_preset = profile_label;
+                printf("\n  Loaded profile '%s'.\n\n", name);
+            }
+            continue;
+        }
         default:
             printf(COL_YELLOW "\nInvalid selection.\n\n" COL_RESET);
             continue;

@@ -115,6 +115,8 @@ Actual Testsettings
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Error sound: OFF
 [10] Full coverage: OFF
+[11] Save current test profile
+[12] Load test profile
 [0] Start Test
 ```
 
@@ -137,6 +139,14 @@ gets a *Coverage* column (worst pass per test): a test that stays below 100 %
 has iterations longer than its share per tile — raise Time/Test. HammerStorm
 always shows 75 %, its aggressor zone is hammered but not verified. ActStorm
 samples bank sets inside each tile rather than touching every line.
+
+`[11]` saves the current test configuration (RAM %, Time/Test, Iterations, test
+selection and run order) as a named profile, `[12]` loads one again. Profiles
+are plain `key=value` text files in a `Profiles/` folder next to the program,
+so they can be passed on to others. Names: letters, digits, `_`, `-`, `.`
+(up to 32). RAM frequency/tREFI (`[7]`) and the toggles `[9]` and `[10]` are
+not part of a profile. After loading, the menu and the log show
+`Profile: <name>` as the preset.
 
 **Size scale.** The presets are laid out for about 3.5 GiB of buffer per
 thread (2×32 GiB, 16 threads). With much more per thread a window covers a

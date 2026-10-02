@@ -3,6 +3,17 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.2  -  Testprofile
+--------------------------------------------------------------------------------
+  - Neue Menuepunkte [11] Speichern und [12] Laden: RAM %, Time/Test,
+    Iterations, Testauswahl und Reihenfolge landen unter einem Namen in einem
+    Profil (Profiles/<Name>.profile, einfacher key=value-Text) und kommen mit
+    [12] zurueck. Das geladene Profil steht als "Profile: <Name>" in Menue,
+    Log und CSV.
+  - RAM-Frequenz/tREFI ([7]) und die Schalter [9]/[10] gehoeren nicht zum
+    Profil. Eine ungueltige oder von Hand kaputt editierte Datei wird ganz
+    abgelehnt, nichts wird veraendert.
+--------------------------------------------------------------------------------
 v0.10.1  -  Abbruch im Log, doppelter Fehlerton
 --------------------------------------------------------------------------------
   - Manueller Abbruch schreibt sofort eine ABORTED-Zeile ins Log (Ausloeser,
