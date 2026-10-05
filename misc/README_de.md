@@ -10,90 +10,32 @@ Testtiefe ab mit abhängigen Zugriffsmustern, FFT-Patterns, IMC-Stress
 und Infinity-Fabric-spezifischen Tests (FCLK). Läuft nativ unter Linux
 und Windows (identische Test-Logik, gleiche Ergebnisse).
 
-## Build
-
-**Entwicklungsbuild (Linux):**
-```bash
-make
-```
-Baut `rampage` im aktuellen Ordner mit `-march=native` — am schnellsten, aber
-an die Build-Maschine gebunden. `make clean` räumt auf.
-
-**Verteilbare Binaries** — voll statisch, gestrippt, eine einzige Datei ohne
-Laufzeitabhängigkeit. Eines je Plattform:
-
-```bash
-make static     # → rampage_<version>_linux
-make windows    # → rampage_<version>_windows.exe
-make dist       # beide auf einmal
-```
-
-Beide werden mit `-march=x86-64-v3` (AVX2/FMA/BMI) gebaut: jedes Zen, jedes
-Intel ab Haswell (2013). Das deckt jede DDR5-Plattform und jedes DDR4-Ryzen
-ab, also die komplette Zielgruppe eines RAM-OC-Tools. Ein
-`-march=native`-Build von einem Zen-5-Rechner würde anderswo per `SIGILL`
-sterben — deshalb nutzen die Distributionen es nie.
-
-Einen eigenen AVX-512-Build gibt es bewusst nicht. Der komplette
-DRAM-Verkehr läuft über handgeschriebene SSE2-Intrinsics
-(`_mm_stream_si64/si32`, `_mm_clflush`, Fences), die auf jedem ISA-Level zur
-identischen Instruktion compilieren, und alles darüber endet an der
-64-Byte-Cacheline-Granularität — der Memory-Controller sieht dieselbe Line,
-dasselbe Activate, dieselbe Burst, egal ob die CPU sie mit 8× `mov`, 2× `ymm`
-oder 1× `zmm` befüllt hat. Über alle 30 Tests gemessen war ein
-AVX-512-Build vom AVX2-Build nicht zu unterscheiden.
-
-```bash
-make install      # → ~/.local  (kein root)
-make uninstall
-```
-Installiert das statische Binary nach `~/.local/bin/rampage`, das Logo
-als Themen-Icon und einen `.desktop`-Starter (absoluter `Exec`-Pfad,
-`Terminal=true`) — danach taucht RAMpage im Anwendungsmenü auf und startet
-beim Doppelklick in einem Terminal. Rein user-lokal, kein root. Zielpfad über
-`PREFIX=…` überschreibbar. `make uninstall` entfernt exakt diese drei Dateien.
-
-**Windows-Cross-Compile** braucht MinGW-w64 (`sudo apt install
-gcc-mingw-w64-x86-64`); `make windows` baut zusätzlich die Icon-Ressource
-(`rampage.rc`/`rampage.ico`). Entspricht diesen manuellen Schritten, falls
-kein `make` zur Hand ist:
-```bash
-x86_64-w64-mingw32-windres rampage.rc -O coff -o rampage_res.o
-x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -s -march=x86-64-v3 -o rampage_windows.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
-```
-`-ladvapi32` wird für das interaktive Startmenü benötigt (liest den
-CPU-Modellnamen aus der Registry). `-static` bindet `libwinpthread` fest
-ein, sodass die `.exe` ohne zusätzliche DLLs lauffähig ist. Native Builds
-direkt unter Windows funktionieren genauso über MSYS2/MinGW-w64.
-
 ## Verwendung
 
-```bash
+Das Binary für die eigene Plattform aus den Releases laden — je eine Datei,
+nichts zu installieren:
+
+```
 ./rampage_<version>_linux       (Linux)
 rampage_<version>_windows.exe   (Windows)
 ```
 
-Ein Binary je Plattform, nichts auszuwählen. Beide sind für **AVX2**
-(`x86-64-v3`) gebaut — jedes AMD Zen (Ryzen 1000 und neuer) und jedes Intel
-ab Haswell (2013). Das ist die einzige CPU-Voraussetzung; auf allem Älteren
-stirbt das Binary beim Start mit einer Illegal-Instruction-Ausnahme. Eine
-AVX-512-Variante gibt es bewusst nicht: über alle 30 Tests gemessen machte
-sie keinen Unterschied (siehe [Build](#build)).
+Einzige CPU-Voraussetzung ist **AVX2**: jedes AMD Zen (Ryzen 1000 und neuer)
+und jedes Intel ab Haswell (2013). Auf allem Älteren stirbt das Binary beim
+Start mit einer Illegal-Instruction-Ausnahme.
 
-Kein root/Administrator nötig — RAMpage nutzt nur normale
-`mmap`/`VirtualAlloc`-Seiten. `sudo` auf Linux vermeiden: je nach
-Sudoers-Konfiguration hängt der Prozess dann an einem
-Pseudo-Terminal-Relay statt am echten Terminal, was unter der hier
-typischen Extremlast die Live-Fortschrittszeile verunstalten kann.
+Unter Linux ist kein root nötig — RAMpage nutzt nur normale `mmap`-Seiten.
+`sudo` vermeiden: der Prozess kann dann an einem Pseudo-Terminal-Relay hängen,
+was unter der hier typischen Last die Live-Fortschrittszeile verunstalten kann.
+Unter Windows fordert das Programm per UAC-Prompt Administratorrechte an
+(größerer nutzbarer Puffer). Alle anderen speicherintensiven Anwendungen vorher
+schließen.
 
-Die RAM-Frequenz wird nicht mehr automatisch erkannt (in v0.8.5 entfernt —
-sowohl der Windows-SMBIOS- als auch der Linux-DMI-Reader lieferten auf
-manchen Systemen falsche Werte, z.B. durchgehend 5600 MT/s unabhängig von
-der echten Einstellung). Über `[7] Edit RAM Frequency + tREFI` lässt sich
-die Frequenz manuell eingeben, optional zusätzlich der tatsächlich im BIOS
-programmierte tREFI-Wert (nCK): sind beide bekannt, sondiert RefreshStr nur
-noch genau diesen einen realen Punkt; ohne sie hedged der Test stattdessen
-über drei gängige Geschwindigkeiten/tREFI-Werte.
+Die RAM-Frequenz wird nicht automatisch erkannt (die SMBIOS-/DMI-Reader
+lieferten auf manchen Systemen falsche Werte). Über `[7]` lässt sie sich
+manuell eingeben, optional zusätzlich der im BIOS programmierte tREFI-Wert
+(nCK). Sind beide bekannt, sondiert RefreshStr genau diesen Wert; ohne sie
+hedged der Test über drei gängige Kombinationen.
 
 Das Menü zeigt System-Infos und die aktuellen Testeinstellungen, per
 Zifferntaste umschaltbar auf einen der vordefinierten Presets:
@@ -125,56 +67,46 @@ Actual Testsettings
 `[9]` schaltet einen Fehlerton ein (standardmäßig aus): zwei Töne je fehlgeschlagenem
 Test, drei am Ende eines fehlgeschlagenen Laufs. Unter Windows piept der
 Mainboard-Buzzer, wenn `inpoutx64.dll` neben der `.exe` liegt (nicht
-mitgeliefert; der Treiber braucht beim ersten Start Adminrechte und lädt nicht
-bei aktivierter Speicher-Integrität), sonst spielt der Windows-Fehlersound über
-die Lautsprecher. Unter Linux wird das `pcspkr`-Gerät genutzt, falls schreibbar
-(root oder Gruppe `input`), sonst Terminal-Bell und System-Fehlersound. Die
-Menüzeile zeigt, welcher Weg aktiv ist.
+mitgeliefert; braucht Adminrechte und deaktivierte Speicher-Integrität), sonst
+spielt der Windows-Fehlersound. Unter Linux wird `pcspkr` genutzt, falls
+schreibbar (root oder Gruppe `input`), sonst die Terminal-Bell. Die Menüzeile
+zeigt, welcher Weg aktiv ist.
 
 `[10]` schaltet den Full-Coverage-Modus ein (standardmäßig aus, mit jedem
 Preset kombinierbar). Normalerweise bleibt jeder gefensterte Test (siehe
 *Fixe Stress-Fenster* unten) je Aufruf auf einer Fensterlage und erreicht den
 Rest des Puffers nur über weitere Passes — nach einem Overnight-Lauf rund
-10 % je Test. Mit dem Modus wandert das Fenster innerhalb jedes Aufrufs
-kachelweise durch den ganzen Thread-Puffer, jede Kachel bekommt denselben
-Anteil von Time/Test, ein einziger Pass deckt damit 100 % ab. Der Preis sind
-weniger Wiederholungen je Row. Die Ergebnistabelle bekommt eine Spalte
-*Coverage* (schlechtester Pass je Test): bleibt ein Test unter 100 %, dauern
-seine Iterationen länger als sein Anteil je Kachel — Time/Test erhöhen.
-HammerStorm zeigt immer 75 %, seine Aggressor-Zone wird gehämmert, aber nicht
-verifiziert. ActStorm zieht je Kachel Stichproben von Bank-Sets, statt jede
-Line anzufassen.
+10 % je Test. Mit dem Modus wandert das Fenster kachelweise durch den ganzen
+Thread-Puffer, jede Kachel bekommt denselben Anteil von Time/Test, ein
+einziger Pass deckt damit 100 % ab — auf Kosten von weniger Wiederholungen je
+Row. Die Ergebnistabelle bekommt eine Spalte *Coverage* (schlechtester Pass je
+Test); unter 100 % heißt: Iterationen länger als der Anteil je Kachel —
+Time/Test erhöhen. HammerStorm zeigt immer 75 % (Aggressor-Zone unverifiziert).
 
 `[11]` speichert die aktuelle Testkonfiguration (RAM %, Time/Test, Iterations,
 Testauswahl und Reihenfolge) als benanntes Profil, `[12]` lädt eines wieder.
 Profile liegen als einfache `key=value`-Textdateien im Ordner `Profiles/` neben
 dem Programm und lassen sich so weitergeben. Namen: Buchstaben, Ziffern, `_`,
-`-`, `.` (bis 32 Zeichen). RAM-Frequenz/tREFI (`[7]`) und die Schalter `[9]` und
-`[10]` gehören nicht zum Profil. Nach dem Laden zeigen Menü und Log
-`Profile: <Name>` als Preset.
+`-`, `.` (bis 32 Zeichen). RAM-Frequenz/tREFI (`[7]`) und die Schalter `[9]`/`[10]`
+gehören nicht zum Profil.
 
 **Größenskalierung.** Die Presets sind auf etwa 3,5 GiB Puffer je Thread
-ausgelegt (2×32 GiB, 16 Threads). Mit deutlich mehr je Thread deckt ein
-Fenster einen kleineren Anteil ab, deshalb besuchen die Fenstertests ab etwa
-5,25 GiB je Thread *k* Fensterlagen je Aufruf und laufen *k* × Time/Test —
-jede Lage behält die volle Time/Test, die Härte je Row ändert sich nicht, und
-die Abdeckung je Pass bleibt die der Referenz. *k* ist der Puffer je Thread
-geteilt durch 3,5 GiB, gerundet (2×64 GiB mit 16 Threads: ×2; derselbe RAM
-auf 32 Threads: ×1). BitReversal und RdRdStr skalieren mit, weil ihre
-Iterationsdauer mit dem Puffer wächst; alle anderen Tests behalten
-Time/Test. Menü, Banner und Log zeigen den Faktor, Est. total rechnet ihn
-ein — die Preset-Zeilen behalten ihre Referenzschätzung.
+ausgelegt (2×32 GiB, 16 Threads). Ab etwa 5,25 GiB je Thread besuchen die
+Fenstertests *k* Fensterlagen je Aufruf und laufen *k* × Time/Test, jede Lage
+mit der vollen Time/Test (Härte und Abdeckung je Pass bleiben die der
+Referenz). *k* ist der Puffer je Thread geteilt durch 3,5 GiB, gerundet
+(2×64 GiB mit 16 Threads: ×2). BitReversal und RdRdStr skalieren mit, weil ihre
+Iterationsdauer mit dem Puffer wächst. Menü, Banner und Log zeigen den Faktor,
+Est. total rechnet ihn ein.
 
 ## Tests (Index 0–29, sortiert nach Härtegrad)
 
-Seit v0.8.2 beruht die Reihenfolge auf Messung statt auf Schätzung: zwei volle
-Durchgänge à 90 s je Test, mit Row-Activate-Zählern aus dem Speichercontroller,
-einer Loaded-Latency-Sonde, Miss-Queue-Belegung, Store-Queue-Sättigung und
-Uncore-Leistung. Sortiert wird nach gemessener Last, gewichtet damit, wie
-einzigartig ein Test seinen Fehlermechanismus abdeckt — ein Test, der als
-einziger an einen Mechanismus herankommt, steht vor dem vierten Test derselben
-Sorte. Drei Tests (SSOStorm, LoadStep, ActStorm) stehen höher, als ihre Zahlen
-allein hergeben, weil ihre Belastung für keinen verfügbaren Zähler sichtbar ist.
+Die Reihenfolge beruht auf Messung (Row-Activate-Zähler, Loaded-Latency-Sonde,
+Miss-Queue-Belegung, Store-Queue-Sättigung, Uncore-Leistung), sortiert nach
+gemessener Last, gewichtet damit, wie einzigartig ein Test seinen
+Fehlermechanismus abdeckt. Drei Tests (SSOStorm, LoadStep, ActStorm) stehen
+höher, als ihre Zahlen allein hergeben, weil ihre Belastung für keinen
+verfügbaren Zähler sichtbar ist.
 
 | #  | Name        | Was wird getestet |
 |----|-------------|-------------------|
@@ -209,38 +141,23 @@ allein hergeben, weil ihre Belastung für keinen verfügbaren Zähler sichtbar i
 | 28 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
 | 29 | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
 
-Die 6 FCLK-Tests (13, 15, 16, 22, 26, 29 — ShareStorm, ProdCons, CCDCross,
-FabricFld, LLCThrash, FabChain) liegen in der Reihenfolge weit auseinander:
-sie teilen sich einen einzigen Belastungsmechanismus, daher zieht die
-Abdeckungs-Einzigartigkeit sie trotz vergleichbarer gemessener Last
-auseinander. Zwei davon (ShareStorm, LLCThrash) plus der tREFI-Test
-RefreshStr (14) gehören zur Quick & Dirty-Auswahl. Vorgabe seit
-v0.8.2: mindestens zwei FCLK-Tests plus ein tREFI-Test darin — die ältere
-Regel ("genau die 3 härtesten FCLK-Tests") ist entfallen, sie sagte nie, an
-welcher Achse "härtest" gemessen wird.
+Die 6 FCLK-Tests (13, 15, 16, 22, 26, 29) teilen sich einen Belastungsmechanismus,
+daher zieht die Einzigartigkeits-Gewichtung sie in der Reihenfolge weit
+auseinander.
 
-Quick & Dirty ist seit v0.9.0 keine Indexspanne 0-14 mehr, sondern eine
-explizite Liste von 15 Tests — 0-4, 6-10, 12-14 plus WriteStorm (21) und
-LLCThrash (26) — und läuft sie nach gemessener Erkennungsrate statt nach
-Index ab, damit
-der erste FAIL früh kommt: es ist das Preset, das am ehesten abgebrochen
-wird. Alle anderen Presets behalten die Indexreihenfolge, das ist die
-gemessene Härtesortierung. Getauscht wurden die beiden Tests, die im
-gesamten Errorlog-Bestand nie etwas gefunden haben: TLBStress (0 Fehler in
-85 Pässen) und ProdCons (0 in 43 Voll-Suite-Pässen, und im Median 170 s bis
-zum Fund — länger als das 120-s-Fenster selbst).
+Quick & Dirty ist eine explizite Liste von 15 Tests — 0-4, 6-10, 12-14 plus
+WriteStorm (21) und LLCThrash (26) — und läuft nach gemessener Erkennungsrate
+statt nach Index, damit der erste FAIL früh kommt. Enthalten sind zwei
+FCLK-Tests (ShareStorm, LLCThrash) plus der tREFI-Test RefreshStr; TLBStress
+und ProdCons fehlen, weil sie im gesamten Errorlog-Bestand nie etwas gefunden
+haben. Alle anderen Presets laufen in Indexreihenfolge (die gemessene
+Härtesortierung).
 
-Auf Single-CCD-CPUs meldet sich CCDCross als SKIP ab; der Grund steht in der
-Ergebnistabelle, im Log und in der CSV. Er wird nicht stillschweigend durch
-einen schwächeren Test ersetzt.
+Auf Single-CCD-CPUs meldet sich CCDCross als SKIP ab (Grund in Ergebnistabelle,
+Log und CSV); er wird nicht stillschweigend durch einen schwächeren Test ersetzt.
 
-Hinweis beim Vergleich mit älteren Läufen: die Index-Zuordnung hat sich in
-v0.7.3, in v0.8.0 (SSOStorm/LoadStep auf 2/3), in v0.8.1 (SoakRetain auf 5,
-CCDCross auf 15), in v0.8.2 (Komplettumsortierung auf die oben
-beschriebene Messgrundlage — praktisch jeder Index betroffen) und in v0.9.1
-(RowCycle auf 11 einsortiert, alles ab dem früheren 11 um eins nach hinten)
-geändert.
-Logs und Ergebnis-CSVs führen den Test*namen* und bleiben damit
+Die Index-Zuordnung hat sich in v0.7.3, v0.8.0, v0.8.1, v0.8.2 und v0.9.1
+geändert. Logs und Ergebnis-CSVs führen den Test*namen* und bleiben damit
 versionsübergreifend vergleichbar — nur von Hand notierte Index-Auswahlen
 bezeichnen danach andere Tests.
 
@@ -248,48 +165,35 @@ bezeichnen danach andere Tests.
 
 Während ein Test läuft, zeigt die Fortschrittszeile Prozent, verbleibende
 Zeit, den Fehlerzähler des aktuellen Tests und den Durchsatz in GB/s (ein
-gleitender Mittelwert, ca. alle 500ms aktualisiert). Der letzte Wert pro
-Test ist der echte Durchschnitt über die komplette Testlaufzeit (Gesamt-
-Bytes ÷ Gesamt-Zeit) — steht auch im Log unter `Throughput`; für Vergleiche
-zwischen Läufen ist dieser Wert belastbarer als die live springende
-Anzeige.
+gleitender Mittelwert, ca. alle 500 ms aktualisiert). Der letzte Wert pro
+Test ist der echte Durchschnitt über die komplette Laufzeit (Gesamt-Bytes ÷
+Gesamt-Zeit) und steht auch im Log unter `Throughput` — für Vergleiche
+zwischen Läufen ist er belastbarer als die live springende Anzeige.
 
 **Das ist keine Speicherbandbreite und nicht mit AIDA64 & Co. vergleichbar.**
-Die Zahl ist die Datenmenge, die der Testcode selbst angefordert hat
-(Lesen + Schreiben, über alle Threads summiert), geteilt durch die
-Wanduhrzeit — inklusive Setup, Verifikations-Pässen, Flushes und Wartezeiten.
-AIDA misst einen getunten, sequentiellen Streaming-Kernel auf maximale
-Bandbreite; RAMpages Tests sind darauf ausgelegt, den Speicher zu fordern,
-nicht schnell zu sein. Niedrige Werte sind deshalb erwartet und kein
-Hinweis auf ein Problem:
+Es ist die Datenmenge, die der Testcode angefordert hat (Lesen + Schreiben, alle
+Threads), geteilt durch die Wanduhrzeit — inklusive Setup, Verifikation, Flushes
+und Wartezeiten. Die Tests sind darauf ausgelegt, den Speicher zu fordern, nicht
+schnell zu sein; niedrige Werte sind erwartet. Typische Werte auf einem 9800X3D
+mit 8 Threads bei 6000 MT/s:
 
 - Abhängige Ketten und latenzgebundene Tests (DepChain, PtrChase, FabChain,
-  BusTurn) liegen konstruktionsbedingt bei rund 1 GB/s.
-- Tests um Teil-Writes, Row-Konflikte oder Bank-/Row-Wechsel (MaskWr,
-  WrWrStr, RdRdStr, BitReversal, RowCycle, ActStorm, BankConfl) landen bei
-  wenigen bis etwa 10 GB/s. Bei den Row-Aktivierungs-Tests ist die
-  Kennzahl die Aktivierungsrate, nicht GB/s.
+  BusTurn): konstruktionsbedingt rund 1 GB/s.
+- Teil-Writes, Row-Konflikte, Bank-/Row-Wechsel (MaskWr, WrWrStr, RdRdStr,
+  BitReversal, RowCycle, ActStorm, BankConfl): wenige bis etwa 10 GB/s. Bei den
+  Row-Aktivierungs-Tests ist die Kennzahl die Aktivierungsrate.
 - Alle übrigen (CacheEvict, SSOStorm, TwoLane, WriteStorm, SeqStorm,
-  Random, ...) laufen bei grob 15–60 GB/s und kommen der praktischen
-  Plattform-Bandbreite nahe, enthalten aber weiterhin Verify- und Setup-Zeit.
+  Random, ...): grob 15–60 GB/s.
 
-Typische Werte auf einem 9800X3D mit 8 Threads bei 6000 MT/s, nur zur
-Orientierung.
+Der Wert hängt von der Threadzahl ab und zählt, was der Code angefasst hat,
+nicht was über den DRAM-Bus lief — Cache-Treffer blähen ihn auf. Er taugt als
+grober Gesundheitsindikator je Test, nicht als Spezifikation.
 
-Der Wert hängt außerdem von der Threadzahl ab (unter Linux aus der
-Affinitätsmaske) und zählt, was der Code angefasst hat, nicht was über den
-DRAM-Bus lief — Cache-Treffer blähen ihn auf. Er taugt als grober
-Gesundheitsindikator je Test, nicht als Spezifikation.
-
-Die pro Test angezeigte Restzeit (`Xs left`) gilt nur für diesen einen Test.
-Nach jedem abgeschlossenen Test zeigt eine Zeile `Run remaining : Xh Ym
-(ETA HH:MM)`, wie viel vom GESAMTEN Lauf (alle verbleibenden Tests ×
-Passes) noch übrig ist und wann er voraussichtlich fertig sein wird;
-dieselbe Schätzung steht einmalig auch ganz am Anfang des Laufs als
-`Est. finish`. Beide sind eine grobe Schätzung auf Basis der konfigurierten
-Testanzahl/-dauer, kein Live-Fortschritt — ein übersprungener Test (z.B.
-CCDCross auf einer Single-CCD-CPU) macht den Lauf etwas früher fertig als
-angezeigt.
+Die Restzeit je Test (`Xs left`) gilt nur für diesen Test. Nach jedem
+abgeschlossenen Test zeigt `Run remaining : Xh Ym  (ETA HH:MM)`, was vom
+gesamten Lauf noch übrig ist (einmalig auch am Anfang als `Est. finish`). Die
+Schätzung beruht auf der konfigurierten Testanzahl/-dauer; ein übersprungener
+Test macht den Lauf früher fertig.
 
 ## Fehlerverhalten
 
@@ -301,22 +205,16 @@ Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 
 Beide Dateien beginnen mit einem Kopf aus RAMpage-Version, Plattform,
 CPU/RAM/Cache, der DRAM-Angabe aus `[7]` und der kompletten Laufkonfiguration
-(Threads, Puffer, Iterationen, Sekunden je Test, Testauswahl) — damit bleibt
-ein Log zuordenbar, wenn Logs mehrerer Maschinen und Versionen verglichen
-werden. In der CSV steht dieser Block als `#`-Kommentarzeilen über der
-Kopfzeile `Test;Errors;Speed (GB/s)`.
+(in der CSV als `#`-Kommentarzeilen), damit Logs mehrerer Maschinen und
+Versionen zuordenbar bleiben. Die Timestamps ermöglichen den Abgleich mit
+externer Logging-Software (z.B. Temperatur-Logger).
 
-Ein manueller Abbruch (Strg+C, Schließen des Konsolen- oder Terminalfensters)
-schreibt sofort eine `ABORTED:`-Zeile mit Auslöser, Pass, Test und Laufzeit ins
-Log; der RESULTS-Block zeigt dann `Aborted : by ...`, und die `RESULT:`-Zeile
-endet auf `aborted`. Erreicht ein Lauf sein Ende nicht (Freeze, Reboot, BSOD),
-bricht das Log ohne `RESULT:`-Zeile ab und ohne die DQ-Analyse, die sonst am
-Laufende steht. Der nächste Start baut diese Analyse
-aus den `ERROR`-Zeilen des neuesten Logs in `Errorlogs/` nach, zeigt sie im
-Menü und hängt sie einmalig an dieses Log an — so steht sie drin, wenn das Log
-weitergegeben wird.
-
-Der Timestamp ermöglicht den Abgleich mit externer Logging-Software (z.B. Temperatur-Logger).
+Ein manueller Abbruch (Strg+C, Schließen des Fensters) schreibt eine
+`ABORTED:`-Zeile mit Auslöser, Pass, Test und Laufzeit; die `RESULT:`-Zeile
+endet dann auf `aborted`. Erreicht ein Lauf sein Ende nicht (Freeze, Reboot,
+BSOD), bricht das Log ohne `RESULT:`-Zeile und DQ-Analyse ab. Der nächste Start
+baut die Analyse aus den `ERROR`-Zeilen des neuesten Logs nach, zeigt sie im
+Menü und hängt sie einmalig an dieses Log an.
 
 Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test
 (unabhängig vom Ergebnis) einen Block ins Log:
@@ -331,8 +229,7 @@ Errors     : 0
 
 ## Was der Test-Name bei einem Fehler verrät
 
-Die "Lösung" ist in 3 Unterkategorien aufgeteilt. `-` bedeutet: für diesen
-Test bisher kein Vorschlag in dieser Kategorie.
+`-` bedeutet: für diesen Test kein Vorschlag in dieser Kategorie.
 
 | #  | Test        | Wahrscheinliche Ursache | Timings | Voltages | Misc |
 |----|-------------|--------------------------|---------|----------|------|
@@ -370,10 +267,8 @@ Test bisher kein Vorschlag in dieser Kategorie.
 ## DQ-Analyse
 
 Am Ende jedes Laufs mit Fehlern (und in einem nach einem Absturz
-wiederhergestellten Log) wertet RAMpage aus, **wo** die Bits gekippt sind.
-Welcher Test fehlschlug, sagt, welches Zugriffsmuster die Schwachstelle
-getroffen hat; die gekippten Bits sagen oft mehr: ob es eine Datenleitung
-eines Speicherchips ist oder ein Timing, das überall knapp ist.
+wiederhergestellten Log) wertet RAMpage aus, **wo** die Bits gekippt sind:
+eine Datenleitung eines Speicherchips oder ein Timing, das überall knapp ist.
 
 **Wie die Bits auf dem Bus liegen.** Ein DDR5-Subchannel ist 32 Bit breit, ein
 64-Bit-Wort läuft also in zwei Beats über den Bus: Bit b und Bit b+32 liegen
@@ -409,32 +304,28 @@ Beispiel:
 | Tests | Wie viele verschiedene Tests die stärkste Leitung getroffen haben |
 | Per error | Bei bis zu 8 Fehlern: jeder Fehler mit Test, Leitung, Beat und Richtung |
 
-**Urteile (`=>`-Zeilen).** Ab 8 Fehlern. Lane- und Pin-Urteile: alle Fehler
-auf einer Leitung → schwacher Chip oder Pin statt Timing; über alle vier
-Lanes verteilt → echtes Timing- oder Spannungsmarginal. Viele Tests auf
-derselben Leitung → eine Schwachstelle, immer wieder gefunden, nicht viele
-getrennte Probleme. Beat- und Burst-Urteile erscheinen nur, wenn das Muster
-statistisch eindeutig ist (p < 0,001): eine Leitung fällt fast nur auf
-geraden oder nur auf ungeraden Beats aus (eine Strobe-Flanke: Duty Cycle /
-Flankenversatz), direkt nach einem Pegelwechsel (langsame Flanke,
-Intersymbolinterferenz) oder während sie ihren Pegel hält (Übersprechen
-schaltender Nachbarn, Vref-Versatz), Fehler gehäuft im ersten oder letzten
-Wort des Bursts (Preamble/DQS-Gating, Postamble/Richtungswechsel).
+**Urteile (`=>`-Zeilen).** Ab 8 Fehlern. Alle Fehler auf einer Leitung →
+schwacher Chip oder Pin statt Timing; über alle vier Lanes verteilt → echtes
+Timing- oder Spannungsmarginal; viele Tests auf derselben Leitung → eine
+Schwachstelle, immer wieder gefunden. Beat- und Burst-Urteile erscheinen nur,
+wenn das Muster statistisch eindeutig ist (p < 0,001): eine Leitung fällt fast
+nur auf geraden oder nur auf ungeraden Beats aus (eine Strobe-Flanke: Duty
+Cycle / Flankenversatz), direkt nach einem Pegelwechsel (langsame Flanke,
+Intersymbolinterferenz) oder während sie ihren Pegel hält (Übersprechen,
+Vref-Versatz), Fehler gehäuft im ersten oder letzten Wort des Bursts
+(Preamble/DQS-Gating, Postamble/Richtungswechsel).
 
-**Wenige Fehler.** Ein oder zwei Fehler erlauben kein Urteil, die Zeilen
-`DQ pins` und `Per error` werden trotzdem geschrieben. Über mehrere Logs
-hinweg verglichen zeigen sie, ob seltene Fehler immer wieder auf derselben
-Leitung landen — eine Leitung, die unter verschiedenen Tests und Einstellungen
-immer wieder auftaucht, ist eine Hardware-Schwachstelle, kein Timing.
+**Wenige Fehler.** Ein oder zwei Fehler erlauben kein Urteil, `DQ pins` und
+`Per error` werden trotzdem geschrieben. Eine Leitung, die über mehrere Logs,
+Tests und Einstellungen immer wieder auftaucht, ist eine Hardware-Schwachstelle,
+kein Timing.
 
-Hinweise: `DQn` ist die Bitposition aus Sicht des Speichercontrollers; die
-Leitungsführung auf dem Board vertauscht Leitungen innerhalb einer Byte-Lane,
-es ist also nicht die Pin-Nummer am Speicherchip. Dass der ungerade Beat die
-fallende Strobe-Flanke ist, ist wahrscheinlich, aber nicht verifiziert. Mit
-aktivem Data Scrambling im Speichercontroller verliert die Statistik in
-`Prior beat` ihre Aussage. Fehler aus ProdCons und CCDCross bleiben außen vor:
-ihr Erwartungswert wird aus dem gelesenen Wert rekonstruiert und sagt daher
-nichts darüber, welche Bits gekippt sind.
+Hinweise: `DQn` ist die Bitposition aus Sicht des Speichercontrollers, nicht die
+Pin-Nummer am Speicherchip (die Leitungsführung vertauscht Leitungen innerhalb
+einer Byte-Lane). Mit aktivem Data Scrambling verliert `Prior beat` seine
+Aussage. Fehler aus ProdCons und CCDCross bleiben außen vor: ihr Erwartungswert
+wird aus dem gelesenen Wert rekonstruiert und sagt nichts darüber, welche Bits
+gekippt sind.
 
 ## Exit-Codes
 
@@ -443,33 +334,48 @@ nichts darüber, welche Bits gekippt sind.
 
 ## Hinweise
 
-- Root ist nicht zwingend erforderlich, wird aber empfohlen (größerer Testpuffer)
-- Alle anderen speicherintensiven Anwendungen vorher schließen
-- **Programmsprache:** die sichtbare Ausgabe des Programms selbst (Menü,
-  Fortschrittsanzeige, `[FAIL]`-Block) ist seit v0.5.7 durchgehend Englisch,
-  unabhängig davon, welche Sprache dieses README verwendet
-- Reihenfolge: jeder Pass läuft Test 0–29 komplett durch, bevor der nächste
-  beginnt — spätere Passes laufen auf warmen DIMMs
+- Reihenfolge: jeder Pass läuft die gewählten Tests komplett durch, bevor der
+  nächste beginnt — spätere Passes laufen auf warmen DIMMs
 - **Fixe Stress-Fenster:** ActStorm, HammerStorm, BankConfl, RowCross und
   WrWrStr arbeiten in einem festen Fenster statt den kompletten Puffer zu
   sweepen — 64 MiB (RefreshStr: 4 MiB; WrWrStr: 256 MiB, weil der Test vom
-  ABSTAND seiner vier Regionen zueinander lebt und dafür mehr Platz
-  braucht) — die Wiederholrate auf denselben physischen Zellen ist es, die
-  Retention-/Timing-Marginal-Fehler überhaupt sichtbar macht; Coverage über
-  den gesamten Puffer entsteht stattdessen über verschiedene Passes (neuer
-  Seed → neues Fenster) oder mit `[10]` Full coverage innerhalb eines Passes. Niedrige GB/s-Werte bei diesen Tests sind dadurch
-  normal, kein Bug. RowCycle hat bewusst kein Fenster (seit v0.9.1): seine
-  Wiederholrate kommt aus 3072 Runden auf demselben gemessenen Bank-Set, ein
-  Fenster hätte ihn nur Rows gekostet.
-- **Windows:** das Programm fordert automatisch per UAC-Prompt
-  Administratorrechte an (größerer nutzbarer Puffer). Ohne
-  Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-Annahme
-  (`DRAM_ROW`), auf die BankConfl/RowCross setzen,
-  nicht so zuverlässig wie unter Linux — Testtiefe ist ansonsten
-  identisch. RowCycle (11), ActStorm (23) und HammerStorm (25) sind davon
-  nicht betroffen: sie nehmen kein Adress-Mapping an, sondern messen, welche
-  Adressen tatsächlich dieselbe Bank treffen (Row-Conflict-Latenzkanal),
-  und arbeiten auf beiden Plattformen gleich.
+  ABSTAND seiner vier Regionen lebt). Die Wiederholrate auf denselben
+  physischen Zellen macht Retention-/Timing-Marginal-Fehler sichtbar; Coverage
+  über den gesamten Puffer entsteht über verschiedene Passes (neuer Seed →
+  neues Fenster) oder mit `[10]` Full coverage. Niedrige GB/s-Werte bei diesen
+  Tests sind normal. RowCycle hat kein Fenster: er wiederholt stattdessen 3072
+  Runden auf demselben gemessenen Bank-Set.
+- **Windows:** ohne Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-
+  Annahme (`DRAM_ROW`), auf die BankConfl/RowCross setzen, nicht so
+  zuverlässig wie unter Linux — Testtiefe ist ansonsten identisch. RowCycle
+  (11), ActStorm (23) und HammerStorm (25) sind davon nicht betroffen: sie
+  messen, welche Adressen tatsächlich dieselbe Bank treffen
+  (Row-Conflict-Latenzkanal), und arbeiten auf beiden Plattformen gleich.
+
+## Build
+
+Nur nötig, wenn man die fertigen Binaries aus den Releases nicht nutzen will.
+
+```bash
+make            # Entwicklungsbuild ./rampage (-march=native, an diese Maschine gebunden)
+make dist       # rampage_<version>_linux + rampage_<version>_windows.exe
+make install    # ~/.local: Binary, Icon, .desktop-Starter (kein root); make uninstall entfernt sie
+```
+
+`make dist` baut voll statische, gestrippte Einzeldateien mit
+`-march=x86-64-v3` (AVX2/FMA/BMI) — nie `-march=native` (würde auf anderen CPUs
+per `SIGILL` sterben). Einen AVX-512-Build gibt es bewusst nicht: der gesamte
+DRAM-Verkehr läuft über SSE2-Intrinsics, die auf jedem ISA-Level identisch
+compilieren, und über alle 30 Tests war ein AVX-512-Build nicht zu
+unterscheiden.
+
+Die Windows-`.exe` wird mit MinGW-w64 cross-compiliert (`sudo apt install
+gcc-mingw-w64-x86-64`); native Builds über MSYS2/MinGW-w64 funktionieren genauso.
+Ohne `make`:
+```bash
+x86_64-w64-mingw32-windres rampage.rc -O coff -o rampage_res.o
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -s -march=x86-64-v3 -o rampage_windows.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
+```
 
 ---
 
