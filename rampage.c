@@ -1140,7 +1140,7 @@ static int ram_build_l3_map(RamL3Map *m)
  * ram_enable_ansi_console()), so no extra platform code is needed. */
 #define COL_HIDE_CURSOR "\033[?25l"
 #define COL_SHOW_CURSOR "\033[?25h"
-/* v5.11: erase-to-end-of-line. User report (colleague, CachyOS): when
+/* v5.11: erase-to-end-of-line. User report (tester, CachyOS): when
  * started via "sudo ./rampage", several snapshots appeared side by side in
  * the \r-updated live progress line instead of cleanly overwriting each
  * other. print_progress() itself is correctly serialized via g_mutex (the
@@ -1303,7 +1303,7 @@ static volatile uint64_t g_iter_total = 0;
  * raw data is of no use to the average user (the cause/fix diagnosis stays
  * visible regardless). Does NOT affect the log file - that always stays
  * complete, since it is only opened on demand anyway (e.g. to pass it on to
- * colleagues) and, as a forensic artifact, should not lose data just
+ * testers) and, as a forensic artifact, should not lose data just
  * because expert mode was off during the run itself. Runtime-only, not
  * persisted between program starts. */
 static int g_expert_mode = 0;
@@ -2169,7 +2169,7 @@ static void log_error(int tid, const char *name, uint64_t off,
  *   - everything in one byte lane, mostly on one bit -> one pin or one
  *     device is marginal; timings will not fix it.
  *   - spread over all four lanes -> a genuine timing/voltage marginal.
- * Evaluated over 53 colleague logs: 96% of all errors (ProdCons excluded)
+ * Evaluated over 53 tester logs: 96% of all errors (ProdCons excluded)
  * stayed inside a single byte lane, and one machine put 37 of 37 errors on
  * bit 28/60 -- i.e. on one pin, across four runs, three days and ten
  * different tests.
@@ -2185,13 +2185,13 @@ static void log_error(int tid, const char *name, uint64_t off,
  * relative to a 64-byte aligned base (ctx->buf, a DRAM_ROW aligned window, a
  * line-aligned shared region), so bits 3-5 are the word in the line. Over the
  * corpus that separated three things the pin alone does not:
- *   - beat parity: on colleague 3's 8700F DQ1 failed 0 times on an even and
+ *   - beat parity: on a tester's 8700F DQ1 failed 0 times on an even and
  *     47 times on an odd beat, across 21 tests -- one edge of one pin.
  *   - level on the beat before: for an odd beat that is the same pin in the
  *     low half of the same word, so it is in the expected value. Same
  *     machine: DQ1 failed after the pin changed level (42/47), DQ31 while it
  *     held it (33/35, data toggles it 44%) -- slow edge vs crosstalk/Vref.
- *   - burst position: colleague 1's v0.8.7 logs put 59 of 106 errors on
+ *   - burst position: one tester's v0.8.7 logs put 59 of 106 errors on
  *     word 0, the start of the burst.
  * The parity holds for any burst that starts on an even beat; the word
  * position assumes the line is fetched in address order, and which DQS edge
@@ -2415,7 +2415,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
      * its eight bits are 0 and marks that in a flag bit; if the flag is
      * misread, the receiver inverts a byte that was meant to stay as it
      * is -- eight flips at once, all in one lane, and not a crosstalk or
-     * timing shape. Measured on the 8700F of colleague 3 on 07.09.2026:
+     * timing shape. Measured on a tester's 8700F on 07.09.2026:
      * one of eight errors, and it appeared under SSOStorm, whose patterns
      * sit on exactly that decision threshold (four 1s per byte) since
      * v0.8.16. Only reported when it occurs; a random byte hits 0xFF with
@@ -2425,7 +2425,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
                       " (write-DBI decode)\n", dbi_inv, used);
 
     /* How many different tests found the strongest pin. On the measuring
-     * machine ten tests all found DQ28, on colleague 3's 21 tests found the
+     * machine ten tests all found DQ28, on a tester's machine 21 tests found the
      * same x8 device -- the list of failed tests reads like ten problems
      * and is one. */
     unsigned fam_all = 0, fam_top = 0, err_top = 0;
@@ -2594,7 +2594,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
  *
  * Only the newest log in ERRORLOG_DIR is considered, and "newest" comes from
  * the timestamp in the file name, not from the mtime: a copied or touched old
- * log must not jump the queue. Colleague logs in subfolders are not listed at
+ * log must not jump the queue. Tester logs in subfolders are not listed at
  * all. A log is left alone when it contains RESULT: (the run finished and
  * printed its own analysis) or the marker line below (already recovered).
  * Known gap: a second instance started while a first one is still running
@@ -2852,7 +2852,7 @@ static void print_progress(int pass, int total_passes, const char *test,
  *     the argument that foreign load only ever lengthens a measurement. It
  *     does -- but the minimum is precisely the case in which the controller
  *     reordered the conflict away, so it hides the very signal being looked
- *     for. Measured for research/row_span_probe.c: minimum 329 against 329
+ *     for. Measured in a row-span probe: minimum 329 against 329
  *     ticks (no separation at all), median 376 against 564.
  *   - Two stages: a cheap median over few samples ranks all candidates, and
  *     only the shortlist is measured again with many samples. That keeps the
@@ -3029,7 +3029,7 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
     /* The threshold is halfway between bulk and tail, but at least +12.5 %.
      *   - The floor: the measured distribution is discrete, in steps of
      *     about 47 ticks on the 9800X3D (bulk 423-470, conflict tail 517-564
-     *     -- the same level research/row_span_probe.c measures for a verified
+     *     -- the same level a row-span probe measures for a verified
      *     row conflict). One step is about 10 % of the bulk, so +12.5 % means
      *     "at least two steps above the bulk" and separates the tail from the
      *     bulk's own jitter. Deliberately not +25 %: measured, that cuts away
@@ -3144,7 +3144,7 @@ random_done:;
  *
  * Why the test was rebuilt: until v0.9.2 this was a row hammer -- aggressors
  * at r and r+2, victim at r+1, all derived from DRAM_ROW. That geometry was
- * measured on 03.09.2026 (research/row_span_probe.c) and does not hold: ~95 % of
+ * measured on 03.09.2026 (row-span probe) and does not hold: ~95 % of
  * the victim area sits in a DIFFERENT bank than the aggressors, and the
  * remaining 3.3-4.4 % match the base rate of arbitrary offsets exactly -- no
  * enrichment at all. The aggressors could not physically act on the victim
@@ -3154,7 +3154,7 @@ random_done:;
  * A real double-sided hammer would need the victim in the row BETWEEN the two
  * aggressors. The latency channel cannot deliver that -- it separates "other
  * bank" from "same bank, other row", but says nothing about the ORDER of
- * rows. Measured on 07.09.2026 (research/row_neighbor_probe.c): reconstructing
+ * rows. Measured on 07.09.2026 (row-neighbour probe): reconstructing
  * row adjacency from addresses inside a huge page gives inconsistent results
  * (one base shows the expected distance profile, others show none at all).
  * On top of that, DDR5 has on-die ECC and TRR/RFM, so even a perfect hammer
@@ -3715,7 +3715,7 @@ twolane_done:;
  * v0.9.2: the aggressor pair is MEASURED (bankset_discover()) instead of
  * taken from the guessed distance r / r+2. Reason: on 03.09.2026 the
  * DRAM_ROW assumption was measured through the row conflict latency channel
- * (research/row_span_probe.c, numbers in RAMpage_status.md). Result: a distance
+ * (row-span probe). Result: a distance
  * of one or two DRAM_ROW carries no information at all about bank
  * neighbourhood -- about 95 % of the addresses reached that way sit in a
  * DIFFERENT bank, which is exactly the base rate of arbitrary offsets.
@@ -4702,7 +4702,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
             /* C-11: mid-loop deadline check, masked (0xFFFF) - with a large
              * chunk a single iteration here can take double-digit seconds,
              * exactly the main example for the overshoot risk named in the
-             * plan (Verbesserung.md). */
+             * hardening plan. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -4856,9 +4856,9 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
          * fewer than four iterations per call, phases 1..3 (ADD, AND/OR,
          * double XOR) were then never verified in ANY pass. That is not
          * hypothetical: measured on a 6-core with 31.5 GiB (Ryzen 5 8400F,
-         * colleague logs), RMWStorm gets through about 1.2 iterations per
-         * 120 s call, so only the XOR phase ever ran. status.md lists this
-         * as criterion K2 (iterations >= cycle length of the iter-driven
+         * tester logs), RMWStorm gets through about 1.2 iterations per
+         * 120 s call, so only the XOR phase ever ran. This violates
+         * criterion K2 (iterations >= cycle length of the iter-driven
          * variants, RMWStorm 4); the machine misses it by a factor of 3.
          *
          * Deliberately a plain rotation by the pass instead of a seed-derived
@@ -4883,7 +4883,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
         uint64_t s = seed;
         for (i = 0; i < n; i++) {
             /* C-11: mid-loop deadline check, masked (0xFFFF) - RMWStorm is
-             * named explicitly in the plan (Verbesserung.md) as one of the
+             * named explicitly in the hardening plan as one of the
              * two main examples for the overshoot risk.
              * v0.8.15: `break` instead of the former `goto rmwstorm_done`,
              * so that the work done so far still reaches the verification
@@ -4974,7 +4974,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
          * completion -- every deadline check above jumped straight past it.
          * An iteration cut short therefore produced load and detected
          * nothing at all. That is the normal case as soon as T_iter comes
-         * anywhere near test_secs: on the 8400F of the colleague logs
+         * anywhere near test_secs: on the 8400F of the tester logs
          * RMWStorm manages about 1.2 iterations per 120 s call, so roughly
          * every run ended in an unverified iteration, and the test found one
          * single error in twelve runs.
@@ -5006,7 +5006,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
         }
 
         /* Only a complete iteration counts as one -- g_iter_done is the basis
-         * for the T_iter measurements in status.md. */
+         * for the T_iter measurements. */
         if (!aborted) {
             iter++;
             __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
@@ -5602,7 +5602,7 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
          * complete page is still covered across several iterations. Huge
          * page hints (madvise) are of secondary importance (C-15 point 2)
          * and deliberately left open: with the current one-word pattern the
-         * effect only really takes hold, see Verbesserung.md. */
+         * effect only really takes hold. */
         uint64_t permkey  = seed ^ 0x7157B0FE7157B0FEULL;
         size_t   word_off = (size_t)((seed >> 16) % page_words);
         for (size_t i = 0; i < n_pages && !g_stop; i++) {
@@ -6852,7 +6852,7 @@ static inline uint64_t pc_payload(uint64_t seq, uint64_t idx, uint64_t key)
  * the producer overwrites it again -- roughly one producer traversal. Within
  * that window each of the N consumers passes the slot exactly once, so ONE
  * physical event produced N identical log lines and was counted N times.
- * Seen in the colleague logs (0.8.4, 16 threads): eight ERROR lines with a
+ * Seen in the tester logs (0.8.4, 16 threads): eight ERROR lines with a
  * byte-identical (offset, exp, got) triple, 21 of 83 error lines in one
  * session were such duplicates. The first reporter also sets g_stop, so the
  * other seven arrived in the short window before their next loop check --
@@ -7932,8 +7932,7 @@ static const struct {
      * (1 / number of tests attacking the same mechanism).
      *
      * The order up to v0.8.1 correlated with the measured load at a
-     * Spearman rho of -0.08, so practically not at all. Measured values,
-     * method and derivation are in RAMpage_status.md.
+     * Spearman rho of -0.08, so practically not at all.
      *
      * Two positions deliberately do NOT sit at their measured place:
      * - DepChain/PtrChase at 3/4 instead of 18/13. Their value lies in
@@ -8354,7 +8353,7 @@ static int parse_menu_choice(const char *line, int *out)
  * RAM frequency/tREFI of [7] (a property of the current BIOS setup, not of
  * the test), the toggles [9]/[10] (independent of the preset by design) and
  * the name of a hidden preset. One plain-text file per profile in
- * PROFILE_DIR, "key=value" per line, so it can be handed to a colleague and
+ * PROFILE_DIR, "key=value" per line, so it can be handed to a tester and
  * read or edited by hand. Unknown keys are ignored on load. */
 #define PROFILE_DIR   "Profiles"
 #define PROFILE_EXT   ".profile"
@@ -8686,7 +8685,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * one; RowCycle itself is NOT part of the preset (one hit in
                  * 33 full-suite passes is too thin). Two
                  * swaps, both from the errorlog evaluation over 62 runs on
-                 * five machines (debug/Verbesserung.txt points 2 and 4):
+                 * five machines (points 2 and 4 of that evaluation):
                  *   TLBStress (5)  -> WriteStorm (21)
                  *   ProdCons  (15) -> LLCThrash  (26)
                  * TLBStress produced 0 errors in 85 passes across every
@@ -8728,7 +8727,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * 2 passes of 120 s and NOT 1 pass of 240 s -- both give
                  * exactly 60 minutes, so it is decided by coverage.
                  * Measured (9800X3D, buffers of 19.3 and 7.3 GiB, extrapolated
-                 * from those to 55 GiB, see RAMpage_status.md):
+                 * from those to 55 GiB):
                  * - Full sweep tests cover the chunk completely per iteration
                  *   anyway, ShareStorm works in a fixed arena.
                  * - The window tests (MaskWr, FAWStorm, RefreshStr, WrWrStr)
@@ -8756,7 +8755,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
              *
              * SSOStorm's 14 % is a LOWER BOUND, measured before v0.8.16 when
              * DBI neutralised its patterns. Counter-measurement of 07.09.2026
-             * (8700F of colleague 3, 3 x 150 s against WriteStorm): an error
+             * (a tester's 8700F, 3 x 150 s against WriteStorm): an error
              * in 3 of 3 passes, on a profile where SSOStorm stood at 0/9 with
              * the old patterns. Three passes on one machine are not a rate,
              * so the position stays until the corpus carries it -- but do not
@@ -9658,13 +9657,13 @@ int main(int argc, char **argv)
              * stay distinguishable. */
             if (stopped_early && g_error_sound) ram_sound_alert(2);
 
-            /* The per-test block into the log, by user/colleague request:
+            /* The per-test block into the log, by user/tester request:
              * previously the log held ONLY the STATUS table (filled only on
              * errors) plus the closing RESULT line -- the GB/s reached per
              * test went into the file nowhere, neither on Linux nor on
              * Windows (not a Windows-specific bug, the logging was always
              * platform-neutral and knew no bandwidth). The format follows a
-             * colleague's suggestion so that the log can be processed
+             * tester's suggestion so that the log can be processed
              * directly in spreadsheets.*/
             if (g_logfile) {
                 fprintf(g_logfile,
