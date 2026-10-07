@@ -10,6 +10,11 @@ Testtiefe ab mit abhängigen Zugriffsmustern, FFT-Patterns, IMC-Stress
 und Infinity-Fabric-spezifischen Tests (FCLK). Läuft nativ unter Linux
 und Windows (identische Test-Logik, gleiche Ergebnisse).
 
+RAMpage ist primär für **Ryzen**-CPUs entwickelt. Intel-CPUs werden für den
+Test der DRAM-Timings ebenfalls unterstützt, die FCLK-Tests (ShareStorm,
+ProdCons, CCDCross, FabricFld, LLCThrash, FabChain) zielen aber auf den AMD
+Infinity Fabric und sagen auf Intel nicht dasselbe aus wie auf Ryzen.
+
 ## Verwendung
 
 Das Binary für die eigene Plattform aus den Releases laden — je eine Datei,
@@ -30,6 +35,13 @@ was unter der hier typischen Last die Live-Fortschrittszeile verunstalten kann.
 Unter Windows fordert das Programm per UAC-Prompt Administratorrechte an
 (größerer nutzbarer Puffer). Alle anderen speicherintensiven Anwendungen vorher
 schließen.
+
+Die Windows-`.exe` ist **nicht code-signiert** (ein Zertifikat kostet Geld).
+Windows SmartScreen kann deshalb beim ersten Start warnen („Weitere
+Informationen“ → „Trotzdem ausführen“), und Virenscanner können sie fälschlich
+melden — ein statisch gelinktes Speicher-Stresstool, das Administratorrechte
+anfordert, sieht für Heuristiken verdächtig aus. Der komplette Quellcode liegt
+in diesem Repository; das Binary lässt sich selbst bauen (siehe *Build*).
 
 Die RAM-Frequenz wird nicht automatisch erkannt (die SMBIOS-/DMI-Reader
 lieferten auf manchen Systemen falsche Werte). Über `[7]` lässt sie sich
@@ -81,7 +93,9 @@ Thread-Puffer, jede Kachel bekommt denselben Anteil von Time/Test, ein
 einziger Pass deckt damit 100 % ab — auf Kosten von weniger Wiederholungen je
 Row. Die Ergebnistabelle bekommt eine Spalte *Coverage* (schlechtester Pass je
 Test); unter 100 % heißt: Iterationen länger als der Anteil je Kachel —
-Time/Test erhöhen. HammerStorm zeigt immer 75 % (Aggressor-Zone unverifiziert).
+Time/Test erhöhen — oder ein Aufruf, der am ersten Fehler abgebrochen wurde
+(in derselben Zeile steht dann ein Fehler, der Wert sagt nichts über
+Time/Test). HammerStorm zeigt immer 75 % (Aggressor-Zone unverifiziert).
 
 `[11]` speichert die aktuelle Testkonfiguration (RAM %, Time/Test, Iterations,
 Testauswahl und Reihenfolge) als benanntes Profil, `[12]` lädt eines wieder.
@@ -242,7 +256,7 @@ Errors     : 0
 | 6  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tCL +2 / tRCD +2; gegen die Activate-Rate tRRD_S/tRRD_L +2, tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V | CAD-Bus-Drive-Strength prüfen (AddrCmd/Cs/Cke, board-spezifisch) |
 | 7  | SSOStorm    | Signalintegrität — Schaltstrom, Übersprechen oder Write-DBI-Schwelle (das Log nennt das Muster: SSOSolid / SSOSolidInv / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | ProcODT / RTT_WR / RTT_PARK und DQ Drive Strength prüfen (board-spezifisch) |
 | 8  | RMWStorm    | Read-Modify-Write auf derselben Line — Turnaround und Write-Recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
-| 9  | TwoLane     | Sub-Channel-Synchronisationsfehler (DDR5 2×32-bit-IMC) | tCL +2 / tRCD +2; bei 4 DIMMs (_DD) oder Dual Rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen; ProcODT/RTT_WR prüfen (board-spezifisch) |
+| 9  | TwoLane     | Sub-Channel-Synchronisationsfehler (DDR5 2×32-bit-IMC) (das Log nennt Hälfte und Phase: TwoLaneLo / TwoLaneHi = untere / obere Pufferhälfte, TwoLaneSwLo / TwoLaneSwHi = dasselbe, nachdem die Hälften ihre Muster getauscht haben) | tCL +2 / tRCD +2; bei 4 DIMMs (_DD) oder Dual Rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen; ProcODT/RTT_WR prüfen (board-spezifisch) |
 | 10 | WrWrStr     | Bus-Kollision bei dicht aufeinanderfolgenden Writes (Sub-Channel-/Rank-Wechsel) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4 | - | - |
 | 11 | RowCycle    | Row-Zyklus innerhalb einer Bank zu kurz — Precharge/Activate auf gemessenen Same-Bank-Adressen | tRP +2, tRAS +2 (tRC folgt), tRCD +2 | VDD +0.02V, VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 12 | FAWStorm    | Row-Aktivierungsrate zu hoch — Activate-Fenster verletzt | tFAW +8, tRRD_S/tRRD_L +2, tRC +1 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
@@ -261,7 +275,7 @@ Errors     : 0
 | 25 | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +2 und tFAW +8 | - | RAM-Temperatur senken (Airflow) |
 | 26 | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 | 27 | BusTurn     | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - |
-| 28 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über | tRFC +15 | - | - |
+| 28 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über (das Log nennt SeqStormInv für die Phase mit invertiertem Muster) | tRFC +15 | - | - |
 | 29 | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 
 ## DQ-Analyse
@@ -373,9 +387,18 @@ Die Windows-`.exe` wird mit MinGW-w64 cross-compiliert (`sudo apt install
 gcc-mingw-w64-x86-64`); native Builds über MSYS2/MinGW-w64 funktionieren genauso.
 Ohne `make`:
 ```bash
-x86_64-w64-mingw32-windres rampage.rc -O coff -o rampage_res.o
+x86_64-w64-mingw32-windres assets/rampage.rc -O coff -o rampage_res.o
 x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -s -march=x86-64-v3 -o rampage_windows.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
 ```
+
+## Feedback
+
+Fehlerberichte, Testergebnisse und Fragen gerne als
+[GitHub Issues](https://github.com/Jaffech/RAMpage/issues). Bei einem
+fehlgeschlagenen Lauf bitte die `errorlog_*.log` (und die passende `.csv`) aus
+`Errorlogs/` anhängen: Der Kopf enthält bereits RAMpage-Version, Plattform,
+CPU/RAM und die Lauf-Konfiguration. Dazu das RAM-Kit und die getesteten
+Timings/Spannungen nennen.
 
 ---
 
