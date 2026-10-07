@@ -38,8 +38,12 @@ RES      = rampage_res.o
 # verteilbaren Binaries tragen Version und Plattform im Namen, damit ein
 # heruntergeladenes Release eindeutig bleibt.
 VERSION   = $(shell sed -n 's/.*RAMPAGE_VERSION "\([0-9.]*\)".*/\1/p' $(SRC) | head -1)
-LINUX_BIN = rampage_$(VERSION)_linux
-WIN_BIN   = rampage_$(VERSION)_windows.exe
+# Experimental-Build (Branch reread-experiment): RAMPAGE_BUILD_TAG aus
+# rampage.c wandert in den Dateinamen, damit die Test-Binaries nie mit den
+# regulaeren der gleichen Version verwechselt werden.
+BUILDTAG  = $(shell sed -n 's/.*RAMPAGE_BUILD_TAG "\([a-z0-9]*\)".*/\1/p' $(SRC) | head -1)
+LINUX_BIN = rampage_$(VERSION)_$(BUILDTAG)_linux
+WIN_BIN   = rampage_$(VERSION)_$(BUILDTAG)_windows.exe
 
 # User-lokale Desktop-Integration (kein root). PREFIX ueberschreibbar.
 PREFIX  ?= $(HOME)/.local
