@@ -3,6 +3,18 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.3  -  Diagnose ohne Widerstandshinweise
+--------------------------------------------------------------------------------
+  - Diagnose: die Hinweise auf ProcODT, RTT_WR/RTT_PARK und DQ-/CAD-Drive-
+    Strength bei SSOStorm, TwoLane und BitReversal sind entfernt - zu board-
+    und IC-abhaengig fuer eine pauschale Empfehlung. TwoLane verweist weiter
+    auf die DQ-Analyse.
+  - README neu geordnet: Verwendung nach vorn, Build ans Ende. Neu sind die
+    Hinweise zu Intel (FCLK-Tests dort nicht gleichwertig) und zur
+    unsignierten Windows-.exe, der Abschnitt Feedback und die Erklaerung der
+    Log-Teilnamen (TwoLaneLo/Hi/SwLo/SwHi, SeqStormInv).
+  - Der Ordner Profiles/ wird leer mitgeliefert.
+--------------------------------------------------------------------------------
 v0.10.2  -  Testprofile
 --------------------------------------------------------------------------------
   - Neue Menuepunkte [11] Speichern und [12] Laden: RAM %, Time/Test,

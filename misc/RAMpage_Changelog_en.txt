@@ -3,6 +3,18 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.3  -  Diagnosis without resistance hints
+--------------------------------------------------------------------------------
+  - Diagnosis: the hints at ProcODT, RTT_WR/RTT_PARK and DQ/CAD drive
+    strength for SSOStorm, TwoLane and BitReversal are gone - too board and
+    IC dependent for a blanket recommendation. TwoLane still points to the
+    DQ analysis.
+  - README reordered: usage first, build last. New: the notes on Intel
+    (FCLK tests are not equivalent there) and on the unsigned Windows .exe,
+    the Feedback section and the explanation of the partial names in the
+    log (TwoLaneLo/Hi/SwLo/SwHi, SeqStormInv).
+  - The Profiles/ folder ships empty.
+--------------------------------------------------------------------------------
 v0.10.2  -  Test profiles
 --------------------------------------------------------------------------------
   - New menu items [11] Save and [12] Load: the current RAM %, Time/Test,
