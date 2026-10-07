@@ -240,10 +240,10 @@ Errors     : 0
 | 3  | DepChain    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 4  | PtrChase    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 5  | TLBStress   | General data corruption under combined page-walk + data access | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
-| 6  | BitReversal | Address-bit error, dual-channel interleave issue | tCL +2 / tRCD +2; against the activate rate tRRD_S/tRRD_L +2, tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V | Check CAD bus drive strength (AddrCmd/Cs/Cke, board-specific) |
-| 7  | SSOStorm    | Signal integrity — switching current, crosstalk or write-DBI threshold (the log names the pattern: SSOSolid / SSOSolidInv / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | Check ProcODT / RTT_WR / RTT_PARK and DQ drive strength (board-specific) |
+| 6  | BitReversal | Address-bit error, dual-channel interleave issue | tCL +2 / tRCD +2; against the activate rate tRRD_S/tRRD_L +2, tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V | - |
+| 7  | SSOStorm    | Signal integrity — switching current, crosstalk or write-DBI threshold (the log names the pattern: SSOSolid / SSOSolidInv / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
 | 8  | RMWStorm    | Read-modify-write on the same line — turnaround and write recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
-| 9  | TwoLane     | Sub-channel synchronization error (DDR5 2×32-bit IMC) (the log names the half and phase: TwoLaneLo / TwoLaneHi = lower / upper buffer half, TwoLaneSwLo / TwoLaneSwHi = the same after the halves swap their patterns) | tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log; check ProcODT/RTT_WR (board-specific) |
+| 9  | TwoLane     | Sub-channel synchronization error (DDR5 2×32-bit IMC) (the log names the half and phase: TwoLaneLo / TwoLaneHi = lower / upper buffer half, TwoLaneSwLo / TwoLaneSwHi = the same after the halves swap their patterns) | tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log |
 | 10 | WrWrStr     | Bus collision on tightly consecutive writes (sub-channel/rank switch) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4 | - | - |
 | 11 | RowCycle    | Row cycle within one bank too short — precharge/activate on measured same-bank addresses | tRP +2, tRAS +2 (tRC follows), tRCD +2 | VDD +0.02V, VPP +0.02V | Lower RAM temperature (airflow) |
 | 12 | FAWStorm    | Row-activate rate too high — activate window violated | tFAW +8, tRRD_S/tRRD_L +2, tRC +1 | VPP +0.02V | Lower RAM temperature (airflow) |
