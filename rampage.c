@@ -466,18 +466,91 @@ static void ram_pcspk_tone(unsigned hz, unsigned ms)
     g_inp_out32(0x61, (short)(p & 0xFC));
 }
 
-static void ram_sound_alert(int count)
+/* "brrr": a 300 Hz carrier gated on and off at ~42 Hz (12 ms / 12 ms), which
+ * a piezo buzzer renders as a rasp, clearly apart from the plain beep. The
+ * gate toggles need timing finer than Sleep()'s ~15 ms granularity, hence
+ * the QueryPerformanceCounter spin (the driver thread has nothing else to do
+ * here). */
+static void ram_spin_us(unsigned us)
+{
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    do {
+        QueryPerformanceCounter(&b);
+    } while ((unsigned long long)(b.QuadPart - a.QuadPart) * 1000000ull /
+             (unsigned long long)f.QuadPart < us);
+}
+
+static void ram_pcspk_buzz(unsigned ms)
+{
+    unsigned div = 1193182u / 300u;
+    g_inp_out32(0x43, 0xB6);
+    g_inp_out32(0x42, (short)(div & 0xFF));
+    g_inp_out32(0x42, (short)(div >> 8));
+    short p = g_inp_inp32(0x61);
+    for (unsigned t = 0; t + 24 <= ms; t += 24) {
+        g_inp_out32(0x61, (short)(p | 3));
+        ram_spin_us(12000);
+        g_inp_out32(0x61, (short)(p & 0xFC));
+        ram_spin_us(12000);
+    }
+}
+
+/* Event sounds. PC speaker: failed test = 2 x 0.5 s "brrr"; run done and
+ * clean = 3 x plain beep; run done with errors = 3 x 1 s "brrr". Without the
+ * speaker the system sounds stand in (error sound x2 / x3, one "complete"
+ * sound for a clean run). */
+static void ram_sound_sys_error(int count)
+{
+    for (int k = 0; k < count; k++) {
+        MessageBeep(MB_ICONHAND);
+        if (k + 1 < count) Sleep(700);  /* async, let it finish first */
+    }
+}
+
+static void ram_sound_test_fail(void)
 {
     ram_sound_probe();
-    for (int k = 0; k < count; k++) {
-        if (g_sound_pcspk == 1) {
-            ram_pcspk_tone(1000, 200);
-            if (k + 1 < count) Sleep(150);
-        } else {
-            MessageBeep(MB_ICONHAND);
-            if (k + 1 < count) Sleep(700);  /* async, let it finish first */
-        }
+    if (g_sound_pcspk != 1) { ram_sound_sys_error(2); return; }
+    for (int k = 0; k < 2; k++) {
+        ram_pcspk_buzz(500);
+        if (k == 0) Sleep(150);
     }
+}
+
+static void ram_sound_run_fail(void)
+{
+    ram_sound_probe();
+    if (g_sound_pcspk != 1) { ram_sound_sys_error(3); return; }
+    for (int k = 0; k < 3; k++) {
+        ram_pcspk_buzz(1000);
+        if (k < 2) Sleep(200);
+    }
+}
+
+static void ram_sound_run_ok(void)
+{
+    ram_sound_probe();
+    if (g_sound_pcspk != 1) { MessageBeep(MB_ICONASTERISK); return; }
+    for (int k = 0; k < 3; k++) {
+        ram_pcspk_tone(1000, 200);
+        if (k < 2) Sleep(150);
+    }
+}
+
+/* Toggle feedback: one of each kind, so both are audible right away. */
+static void ram_sound_test(void)
+{
+    ram_sound_probe();
+    if (g_sound_pcspk != 1) {
+        ram_sound_sys_error(1);
+        MessageBeep(MB_ICONASTERISK);
+        return;
+    }
+    ram_pcspk_buzz(500);
+    Sleep(300);
+    ram_pcspk_tone(1000, 200);
 }
 
 #else /* Linux / POSIX */
@@ -855,6 +928,7 @@ static int ram_ensure_dir(const char *path)
  * the test buffer. */
 #define PCSPKR_DEV   "/dev/input/by-path/platform-pcspkr-event-spkr"
 #define ERROR_SOUND  "/usr/share/sounds/freedesktop/stereo/dialog-error.oga"
+#define OK_SOUND     "/usr/share/sounds/freedesktop/stereo/complete.oga"
 
 static int         g_sound_pcspk = -1;  /* -1 = not probed yet */
 static int         g_spkr_fd     = -1;
@@ -888,11 +962,11 @@ static void ram_pcspk_tone(unsigned hz, unsigned ms)
     if (write(g_spkr_fd, &ev, sizeof(ev)) < 0) return;
 }
 
-static void ram_play_system_sound(void)
+static void ram_play_system_sound(const char *file)
 {
     fputs("\a", stdout);
     fflush(stdout);
-    if (access(ERROR_SOUND, R_OK) != 0) return;
+    if (access(file, R_OK) != 0) return;
 
     while (waitpid(-1, NULL, WNOHANG) > 0) {}   /* reap earlier players */
 
@@ -902,25 +976,86 @@ static void ram_play_system_sound(void)
     posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     static const char *players[] = { "pw-play", "paplay" };
     for (size_t i = 0; i < sizeof(players) / sizeof(players[0]); i++) {
-        char *argv[] = { (char *)players[i], (char *)ERROR_SOUND, NULL };
+        char *argv[] = { (char *)players[i], (char *)file, NULL };
         pid_t pid;
         if (posix_spawnp(&pid, players[i], &fa, NULL, argv, environ) == 0) break;
     }
     posix_spawn_file_actions_destroy(&fa);
 }
 
-static void ram_sound_alert(int count)
+/* "brrr": a 300 Hz carrier gated on and off at ~42 Hz (12 ms / 12 ms), which
+ * a piezo buzzer renders as a rasp, clearly apart from the plain beep. */
+static void ram_pcspk_buzz(unsigned ms)
+{
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = EV_SND;
+    ev.code = SND_TONE;
+    for (unsigned t = 0; t + 24 <= ms; t += 24) {
+        ev.value = 300;
+        if (write(g_spkr_fd, &ev, sizeof(ev)) < 0) return;
+        usleep(12000);
+        ev.value = 0;
+        if (write(g_spkr_fd, &ev, sizeof(ev)) < 0) return;
+        usleep(12000);
+    }
+}
+
+/* Event sounds. PC speaker: failed test = 2 x 0.5 s "brrr"; run done and
+ * clean = 3 x plain beep; run done with errors = 3 x 1 s "brrr". Without the
+ * speaker the system sounds stand in (error sound x2 / x3, one "complete"
+ * sound for a clean run). */
+static void ram_sound_sys_error(int count)
+{
+    for (int k = 0; k < count; k++) {
+        ram_play_system_sound(ERROR_SOUND);
+        if (k + 1 < count) usleep(700000);
+    }
+}
+
+static void ram_sound_test_fail(void)
 {
     ram_sound_probe();
-    for (int k = 0; k < count; k++) {
-        if (g_sound_pcspk == 1) {
-            ram_pcspk_tone(1000, 200);
-            if (k + 1 < count) usleep(150000);
-        } else {
-            ram_play_system_sound();
-            if (k + 1 < count) usleep(700000);
-        }
+    if (g_sound_pcspk != 1) { ram_sound_sys_error(2); return; }
+    for (int k = 0; k < 2; k++) {
+        ram_pcspk_buzz(500);
+        if (k == 0) usleep(150000);
     }
+}
+
+static void ram_sound_run_fail(void)
+{
+    ram_sound_probe();
+    if (g_sound_pcspk != 1) { ram_sound_sys_error(3); return; }
+    for (int k = 0; k < 3; k++) {
+        ram_pcspk_buzz(1000);
+        if (k < 2) usleep(200000);
+    }
+}
+
+static void ram_sound_run_ok(void)
+{
+    ram_sound_probe();
+    if (g_sound_pcspk != 1) { ram_play_system_sound(OK_SOUND); return; }
+    for (int k = 0; k < 3; k++) {
+        ram_pcspk_tone(1000, 200);
+        if (k < 2) usleep(150000);
+    }
+}
+
+/* Toggle feedback: one of each kind, so both are audible right away. */
+static void ram_sound_test(void)
+{
+    ram_sound_probe();
+    if (g_sound_pcspk != 1) {
+        ram_sound_sys_error(1);
+        usleep(700000);
+        ram_play_system_sound(OK_SOUND);
+        return;
+    }
+    ram_pcspk_buzz(500);
+    usleep(300000);
+    ram_pcspk_tone(1000, 200);
 }
 
 #endif
@@ -1308,12 +1443,13 @@ static volatile uint64_t g_iter_total = 0;
  * persisted between program starts. */
 static int g_expert_mode = 0;
 
-/* v0.9.7: error sound, toggled via [9] in the menu (see ram_sound_alert()).
+/* v0.9.7: sound alerts, toggled via [9] in the menu (see ram_sound_test_fail(),
+ * ram_sound_run_fail(), ram_sound_run_ok()).
  * Played by the driver thread after the aborted test has been joined, never
  * from log_error() -- that runs in the workers under g_mutex, and a blocking
  * tone there would stall every thread reporting an error. Runtime-only, off
  * by default (nobody wants a beeping box overnight unasked). */
-static int g_error_sound = 0;
+static int g_sound_alerts = 0;
 
 /* v0.10.0: full coverage mode, toggled via [10] in the menu. The windowed
  * tests normally sit on ONE window per invocation (see STRESS_WINDOW_BYTES)
@@ -8651,10 +8787,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf("  [6] List available tests\n");
         printf("  [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)\n");
         printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
-        if (g_error_sound)
-            printf("  [9] Error sound: ON (%s)\n", g_sound_desc);
+        if (g_sound_alerts)
+            printf("  [9] Sound: ON (%s)\n", g_sound_desc);
         else
-            printf("  [9] Error sound: OFF\n");
+            printf("  [9] Sound: OFF\n");
         printf("  [10] Full coverage: %s\n",
                g_full_coverage ? "ON (windows walk the whole buffer)" : "OFF");
         printf("  [11] Save current test profile\n");
@@ -9024,8 +9160,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             return 1;
         case 9: /* v0.9.7: error sound on/off. Replaces the former
                  * [9] Exit -- the window is closed via its X anyway. */
-            g_error_sound = !g_error_sound;
-            if (g_error_sound) ram_sound_alert(1);  /* test tone: audible right away */
+            g_sound_alerts = !g_sound_alerts;
+            if (g_sound_alerts) {  /* test tones: audible right away */
+                ram_sound_test();
+            }
             continue;
         case 10: /* v0.10.0: full coverage mode on/off, see g_full_coverage.
                   * Independent of the preset, like [9]. */
@@ -9650,12 +9788,11 @@ int main(int argc, char **argv)
              * regular case, otherwise there would be an extra empty line. */
             if (!stopped_early) printf("\n");
 
-            /* v0.9.7: tones per failed test, see g_error_sound. The
+            /* v0.9.7: sound per failed test, see g_sound_alerts. The
              * workers are joined, the next test's clock has not started.
-             * v0.10.1: two instead of one -- a single tone was easy to take
-             * for a stray system sound. The three at the end of the run
-             * stay distinguishable. */
-            if (stopped_early && g_error_sound) ram_sound_alert(2);
+             * Two long "brrr" instead of plain beeps: easy to tell from
+             * a stray system sound, and from the clean-run beeps. */
+            if (stopped_early && g_sound_alerts) ram_sound_test_fail();
 
             /* The per-test block into the log, by user/tester request:
              * previously the log held ONLY the STATUS table (filled only on
@@ -9713,9 +9850,12 @@ int main(int argc, char **argv)
     printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
            COL_RESET);
     fflush(stdout);
-    /* v0.9.7: three tones at the end of a failed run, for whoever was not
-     * at the machine when the per-test tone went off. */
-    if (g_errors > 0 && g_error_sound) ram_sound_alert(3);
+    /* v0.9.7: three long "brrr" at the end of a failed run, for whoever was
+     * not at the machine when the per-test sound went off. */
+    if (g_errors > 0 && g_sound_alerts) ram_sound_run_fail();
+    /* Clean and complete run: three beeps. An aborted run is not a pass,
+     * even with 0 errors. */
+    if (g_errors == 0 && !g_abort_logged && g_sound_alerts) ram_sound_run_ok();
 
     /* v0.8.6: the same RESULTS box + per-test table additionally at the end
      * of the log file -- previously only the terse RESULT: PASS/FAIL line

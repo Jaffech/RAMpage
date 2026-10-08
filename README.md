@@ -66,18 +66,23 @@ Actual Testsettings
 [6] List available tests
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
-[9] Error sound: OFF
+[9] Sound: OFF
 [10] Full coverage: OFF
 [11] Save current test profile
 [12] Load test profile
 [0] Start Test
 ```
 
-`[9]` toggles an error sound (off by default): two tones per failed test, three
-at the end of a failed run. On Windows it drives the mainboard buzzer when
+`[9]` toggles sound alerts (off by default): a 0.5 s "brrr" twice per failed
+test, a 1 s "brrr" three times at the end of a failed run, and three plain beeps
+at the end of a complete run with 0 errors (not after an abort). Without the
+mainboard buzzer the system sounds play instead (error sound twice per failed
+test, three times at the end of a failed run, one "complete" sound for a clean
+run). On Windows it drives the mainboard buzzer when
 `inpoutx64.dll` sits next to the `.exe` (not shipped; needs admin rights and
-Memory Integrity off), otherwise it plays the Windows error sound. On Linux it
-uses `pcspkr` if writable (root or `input` group), otherwise the terminal bell.
+Memory Integrity off), otherwise it plays the Windows system sounds. On Linux it
+uses `pcspkr` if writable (root or `input` group), otherwise the terminal bell
+and the freedesktop sounds if installed.
 The menu line shows which path is active.
 
 `[10]` toggles full coverage mode (off by default, works with any preset).

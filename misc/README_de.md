@@ -69,19 +69,24 @@ Actual Testsettings
 [6] List available tests
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
-[9] Error sound: OFF
+[9] Sound: OFF
 [10] Full coverage: OFF
 [11] Save current test profile
 [12] Load test profile
 [0] Start Test
 ```
 
-`[9]` schaltet einen Fehlerton ein (standardmäßig aus): zwei Töne je fehlgeschlagenem
-Test, drei am Ende eines fehlgeschlagenen Laufs. Unter Windows piept der
+`[9]` schaltet Signaltöne ein (standardmäßig aus): ein 0,5 s langes „brrr" zweimal
+je fehlgeschlagenem Test, ein 1 s langes „brrr" dreimal am Ende eines
+fehlgeschlagenen Laufs und drei einfache Piepser am Ende eines vollständigen
+Laufs mit 0 Fehlern (nicht nach Abbruch). Ohne Mainboard-Buzzer spielen
+stattdessen die Systemsounds (Fehlersound zweimal je fehlgeschlagenem Test,
+dreimal am Ende eines fehlgeschlagenen Laufs, ein „complete"-Sound bei
+sauberem Lauf). Unter Windows piept der
 Mainboard-Buzzer, wenn `inpoutx64.dll` neben der `.exe` liegt (nicht
 mitgeliefert; braucht Adminrechte und deaktivierte Speicher-Integrität), sonst
-spielt der Windows-Fehlersound. Unter Linux wird `pcspkr` genutzt, falls
-schreibbar (root oder Gruppe `input`), sonst die Terminal-Bell. Die Menüzeile
+spielt Windows die Systemsounds. Unter Linux wird `pcspkr` genutzt, falls
+schreibbar (root oder Gruppe `input`), sonst die Terminal-Bell und, falls installiert, die freedesktop-Sounds. Die Menüzeile
 zeigt, welcher Weg aktiv ist.
 
 `[10]` schaltet den Full-Coverage-Modus ein (standardmäßig aus, mit jedem
