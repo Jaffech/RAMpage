@@ -70,16 +70,16 @@ Actual Testsettings
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Sound: OFF
-[10] Full coverage: OFF
+[10] Full coverage: OFF (check README for details)
 [11] Save current test profile
 [12] Load test profile
 [0] Start Test
 ```
 
-`[9]` schaltet Signaltöne ein (standardmäßig aus): ein 0,5 s langes „brrr" zweimal
-je fehlgeschlagenem Test, ein 1 s langes „brrr" dreimal am Ende eines
-fehlgeschlagenen Laufs und drei einfache Piepser am Ende eines vollständigen
-Laufs mit 0 Fehlern (nicht nach Abbruch). Ohne Mainboard-Buzzer spielen
+`[9]` schaltet Signaltöne ein (standardmäßig aus): zwei kurze hohe Piepser je
+fehlgeschlagenem Test, eine Melodie hoch-hoch-tief-hoch-hoch dreimal am Ende
+eines fehlgeschlagenen Laufs und ein aufsteigendes C-E-G-C-Arpeggio am Ende
+eines vollständigen Laufs mit 0 Fehlern (nicht nach Abbruch). Ohne Mainboard-Buzzer spielen
 stattdessen die Systemsounds (Fehlersound zweimal je fehlgeschlagenem Test,
 dreimal am Ende eines fehlgeschlagenen Laufs, ein „complete"-Sound bei
 sauberem Lauf). Unter Windows piept der
@@ -90,13 +90,31 @@ schreibbar (root oder Gruppe `input`), sonst die Terminal-Bell und, falls instal
 zeigt, welcher Weg aktiv ist.
 
 `[10]` schaltet den Full-Coverage-Modus ein (standardmäßig aus, mit jedem
-Preset kombinierbar). Normalerweise bleibt jeder gefensterte Test (siehe
-*Fixe Stress-Fenster* unten) je Aufruf auf einer Fensterlage und erreicht den
-Rest des Puffers nur über weitere Passes — nach einem Overnight-Lauf rund
-10 % je Test. Mit dem Modus wandert das Fenster kachelweise durch den ganzen
-Thread-Puffer, jede Kachel bekommt denselben Anteil von Time/Test, ein
-einziger Pass deckt damit 100 % ab — auf Kosten von weniger Wiederholungen je
-Row. Die Ergebnistabelle bekommt eine Spalte *Coverage* (schlechtester Pass je
+Preset kombinierbar). Zwölf Tests arbeiten je Aufruf nur auf einem Fenster
+ihres Puffers (64 MiB; RefreshStr 4 MiB, WrWrStr 256 MiB, DepChain und
+PtrChase 384 MiB, BitReversal der größte passende Zweierpotenz-Block, 2 GiB bei
+3,4 GiB je Thread): ActStorm, RowCross, RefreshStr, BankConfl, FAWStorm,
+LoadStep, MaskWr, WrWrStr, DepChain, PtrChase, BitReversal und HammerStorm
+(siehe *Fixe Stress-Fenster* unten). Normalerweise bleibt so ein Test je
+Aufruf auf einer Fensterlage und erreicht den Rest des Puffers nur über
+weitere Passes — nach einem Overnight-Lauf rund 10 % je 64-MiB-Test. Mit dem
+Modus wandert das Fenster kachelweise durch den ganzen Thread-Puffer, jede
+Kachel bekommt denselben Anteil von Time/Test, ein einziger Pass deckt damit
+100 % ab — auf Kosten von weniger Wiederholungen je Row. Alle übrigen Tests
+fassen ohnehin in jeder Iteration 100 % des Puffers an; für sie ändert der
+Schalter nichts.
+
+Die Gesamtdauer ändert sich nicht, Time/Test wird nur aufgeteilt. Beispiel:
+2×32 GiB bei 90 % RAM und 16 Threads sind rund 3,4 GiB je Thread, ein
+64-MiB-Test läuft damit über etwa 55 Kacheln; bei 150 s Time/Test sind das
+etwa 2,7 s je Kachel statt 150 s auf einem Fenster.
+
+Faustregel: einschalten, wenn ortsgebundene Defekte irgendwo im Puffer gefunden
+werden sollen (dann Time/Test großzügig wählen); aus lassen, wenn es um
+möglichst viele Wiederholungen auf denselben Zellen geht — das macht
+Timing- und Retention-Grenzfehler sichtbar.
+
+Die Ergebnistabelle bekommt eine Spalte *Coverage* (schlechtester Pass je
 Test); unter 100 % heißt: Iterationen länger als der Anteil je Kachel —
 Time/Test erhöhen — oder ein Aufruf, der am ersten Fehler abgebrochen wurde
 (in derselben Zeile steht dann ein Fehler, der Wert sagt nichts über
@@ -355,11 +373,13 @@ gekippt sind.
 
 - Reihenfolge: jeder Pass läuft die gewählten Tests komplett durch, bevor der
   nächste beginnt — spätere Passes laufen auf warmen DIMMs
-- **Fixe Stress-Fenster:** ActStorm, HammerStorm, BankConfl, RowCross und
-  WrWrStr arbeiten in einem festen Fenster statt den kompletten Puffer zu
-  sweepen — 64 MiB (RefreshStr: 4 MiB; WrWrStr: 256 MiB, weil der Test vom
-  ABSTAND seiner vier Regionen lebt). Die Wiederholrate auf denselben
-  physischen Zellen macht Retention-/Timing-Marginal-Fehler sichtbar; Coverage
+- **Fixe Stress-Fenster:** ActStorm, HammerStorm, BankConfl, RowCross,
+  FAWStorm, LoadStep, MaskWr und WrWrStr arbeiten in einem festen Fenster
+  statt den kompletten Puffer zu sweepen — 64 MiB (RefreshStr: 4 MiB;
+  WrWrStr: 256 MiB, weil der Test vom ABSTAND seiner vier Regionen lebt).
+  DepChain, PtrChase (384 MiB) und BitReversal (größter Zweierpotenz-Block)
+  schieben ihr Fenster von Iteration zu Iteration durch den Puffer. Die
+  Wiederholrate auf denselben physischen Zellen macht Retention-/Timing-Marginal-Fehler sichtbar; Coverage
   über den gesamten Puffer entsteht über verschiedene Passes (neuer Seed →
   neues Fenster) oder mit `[10]` Full coverage. Niedrige GB/s-Werte bei diesen
   Tests sind normal. RowCycle hat kein Fenster: er wiederholt stattdessen 3072

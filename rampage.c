@@ -53,7 +53,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.10.3"
+#define RAMPAGE_VERSION "0.10.4"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -112,6 +112,25 @@ typedef struct {
     int n[RAM_MAX_L3];                 /* count of those per domain          */
     int ndomains;                      /* number of L3 domains found         */
 } RamL3Map;
+
+/* v0.10.4: event melodies for the mainboard buzzer ([9] Sound), shared by the
+ * Windows and the Linux player below. {Hz, ms}, Hz 0 = pause. Test failed:
+ * two short high beeps. Run failed: high-high-LOW-high-high (played three
+ * times). Run clean: rising C-E-G-C arpeggio. */
+typedef struct { unsigned hz, ms; } RamNote;
+
+static const RamNote MELODY_TEST_FAIL[] = {
+    {1200, 130}, {0, 60}, {1200, 130},
+};
+static const RamNote MELODY_RUN_FAIL[] = {
+    {1200, 130}, {0, 60}, {1200, 130}, {0, 80}, {400, 250}, {0, 80},
+    {1200, 130}, {0, 60}, {1200, 130},
+};
+static const RamNote MELODY_RUN_OK[] = {
+    {523, 180}, {0, 40}, {659, 180}, {0, 40}, {784, 180}, {0, 40},
+    {1047, 350},
+};
+#define RAM_NOTES(m) (sizeof(m) / sizeof((m)[0]))
 
 #ifdef _WIN32
 
@@ -466,40 +485,17 @@ static void ram_pcspk_tone(unsigned hz, unsigned ms)
     g_inp_out32(0x61, (short)(p & 0xFC));
 }
 
-/* "brrr": a 300 Hz carrier gated on and off at ~42 Hz (12 ms / 12 ms), which
- * a piezo buzzer renders as a rasp, clearly apart from the plain beep. The
- * gate toggles need timing finer than Sleep()'s ~15 ms granularity, hence
- * the QueryPerformanceCounter spin (the driver thread has nothing else to do
- * here). */
-static void ram_spin_us(unsigned us)
+static void ram_pcspk_melody(const RamNote *n, size_t cnt)
 {
-    LARGE_INTEGER f, a, b;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&a);
-    do {
-        QueryPerformanceCounter(&b);
-    } while ((unsigned long long)(b.QuadPart - a.QuadPart) * 1000000ull /
-             (unsigned long long)f.QuadPart < us);
-}
-
-static void ram_pcspk_buzz(unsigned ms)
-{
-    unsigned div = 1193182u / 300u;
-    g_inp_out32(0x43, 0xB6);
-    g_inp_out32(0x42, (short)(div & 0xFF));
-    g_inp_out32(0x42, (short)(div >> 8));
-    short p = g_inp_inp32(0x61);
-    for (unsigned t = 0; t + 24 <= ms; t += 24) {
-        g_inp_out32(0x61, (short)(p | 3));
-        ram_spin_us(12000);
-        g_inp_out32(0x61, (short)(p & 0xFC));
-        ram_spin_us(12000);
+    for (size_t i = 0; i < cnt; i++) {
+        if (n[i].hz) ram_pcspk_tone(n[i].hz, n[i].ms);
+        else         Sleep(n[i].ms);
     }
 }
 
-/* Event sounds. PC speaker: failed test = 2 x 0.5 s "brrr"; run done and
- * clean = 3 x plain beep; run done with errors = 3 x 1 s "brrr". Without the
- * speaker the system sounds stand in (error sound x2 / x3, one "complete"
+/* Event sounds. PC speaker: failed test = MELODY_TEST_FAIL; run done with
+ * errors = MELODY_RUN_FAIL x 3; run done and clean = MELODY_RUN_OK. Without
+ * the speaker the system sounds stand in (error sound x2 / x3, one "complete"
  * sound for a clean run). */
 static void ram_sound_sys_error(int count)
 {
@@ -513,10 +509,7 @@ static void ram_sound_test_fail(void)
 {
     ram_sound_probe();
     if (g_sound_pcspk != 1) { ram_sound_sys_error(2); return; }
-    for (int k = 0; k < 2; k++) {
-        ram_pcspk_buzz(500);
-        if (k == 0) Sleep(150);
-    }
+    ram_pcspk_melody(MELODY_TEST_FAIL, RAM_NOTES(MELODY_TEST_FAIL));
 }
 
 static void ram_sound_run_fail(void)
@@ -524,7 +517,7 @@ static void ram_sound_run_fail(void)
     ram_sound_probe();
     if (g_sound_pcspk != 1) { ram_sound_sys_error(3); return; }
     for (int k = 0; k < 3; k++) {
-        ram_pcspk_buzz(1000);
+        ram_pcspk_melody(MELODY_RUN_FAIL, RAM_NOTES(MELODY_RUN_FAIL));
         if (k < 2) Sleep(200);
     }
 }
@@ -533,10 +526,7 @@ static void ram_sound_run_ok(void)
 {
     ram_sound_probe();
     if (g_sound_pcspk != 1) { MessageBeep(MB_ICONASTERISK); return; }
-    for (int k = 0; k < 3; k++) {
-        ram_pcspk_tone(1000, 200);
-        if (k < 2) Sleep(150);
-    }
+    ram_pcspk_melody(MELODY_RUN_OK, RAM_NOTES(MELODY_RUN_OK));
 }
 
 /* Toggle feedback: one of each kind, so both are audible right away. */
@@ -548,9 +538,9 @@ static void ram_sound_test(void)
         MessageBeep(MB_ICONASTERISK);
         return;
     }
-    ram_pcspk_buzz(500);
+    ram_pcspk_melody(MELODY_TEST_FAIL, RAM_NOTES(MELODY_TEST_FAIL));
     Sleep(300);
-    ram_pcspk_tone(1000, 200);
+    ram_pcspk_melody(MELODY_RUN_OK, RAM_NOTES(MELODY_RUN_OK));
 }
 
 #else /* Linux / POSIX */
@@ -983,27 +973,17 @@ static void ram_play_system_sound(const char *file)
     posix_spawn_file_actions_destroy(&fa);
 }
 
-/* "brrr": a 300 Hz carrier gated on and off at ~42 Hz (12 ms / 12 ms), which
- * a piezo buzzer renders as a rasp, clearly apart from the plain beep. */
-static void ram_pcspk_buzz(unsigned ms)
+static void ram_pcspk_melody(const RamNote *n, size_t cnt)
 {
-    struct input_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.type = EV_SND;
-    ev.code = SND_TONE;
-    for (unsigned t = 0; t + 24 <= ms; t += 24) {
-        ev.value = 300;
-        if (write(g_spkr_fd, &ev, sizeof(ev)) < 0) return;
-        usleep(12000);
-        ev.value = 0;
-        if (write(g_spkr_fd, &ev, sizeof(ev)) < 0) return;
-        usleep(12000);
+    for (size_t i = 0; i < cnt; i++) {
+        if (n[i].hz) ram_pcspk_tone(n[i].hz, n[i].ms);
+        else         usleep(n[i].ms * 1000);
     }
 }
 
-/* Event sounds. PC speaker: failed test = 2 x 0.5 s "brrr"; run done and
- * clean = 3 x plain beep; run done with errors = 3 x 1 s "brrr". Without the
- * speaker the system sounds stand in (error sound x2 / x3, one "complete"
+/* Event sounds. PC speaker: failed test = MELODY_TEST_FAIL; run done with
+ * errors = MELODY_RUN_FAIL x 3; run done and clean = MELODY_RUN_OK. Without
+ * the speaker the system sounds stand in (error sound x2 / x3, one "complete"
  * sound for a clean run). */
 static void ram_sound_sys_error(int count)
 {
@@ -1017,10 +997,7 @@ static void ram_sound_test_fail(void)
 {
     ram_sound_probe();
     if (g_sound_pcspk != 1) { ram_sound_sys_error(2); return; }
-    for (int k = 0; k < 2; k++) {
-        ram_pcspk_buzz(500);
-        if (k == 0) usleep(150000);
-    }
+    ram_pcspk_melody(MELODY_TEST_FAIL, RAM_NOTES(MELODY_TEST_FAIL));
 }
 
 static void ram_sound_run_fail(void)
@@ -1028,7 +1005,7 @@ static void ram_sound_run_fail(void)
     ram_sound_probe();
     if (g_sound_pcspk != 1) { ram_sound_sys_error(3); return; }
     for (int k = 0; k < 3; k++) {
-        ram_pcspk_buzz(1000);
+        ram_pcspk_melody(MELODY_RUN_FAIL, RAM_NOTES(MELODY_RUN_FAIL));
         if (k < 2) usleep(200000);
     }
 }
@@ -1037,10 +1014,7 @@ static void ram_sound_run_ok(void)
 {
     ram_sound_probe();
     if (g_sound_pcspk != 1) { ram_play_system_sound(OK_SOUND); return; }
-    for (int k = 0; k < 3; k++) {
-        ram_pcspk_tone(1000, 200);
-        if (k < 2) usleep(150000);
-    }
+    ram_pcspk_melody(MELODY_RUN_OK, RAM_NOTES(MELODY_RUN_OK));
 }
 
 /* Toggle feedback: one of each kind, so both are audible right away. */
@@ -1053,9 +1027,9 @@ static void ram_sound_test(void)
         ram_play_system_sound(OK_SOUND);
         return;
     }
-    ram_pcspk_buzz(500);
+    ram_pcspk_melody(MELODY_TEST_FAIL, RAM_NOTES(MELODY_TEST_FAIL));
     usleep(300000);
-    ram_pcspk_tone(1000, 200);
+    ram_pcspk_melody(MELODY_RUN_OK, RAM_NOTES(MELODY_RUN_OK));
 }
 
 #endif
@@ -8791,7 +8765,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             printf("  [9] Sound: ON (%s)\n", g_sound_desc);
         else
             printf("  [9] Sound: OFF\n");
-        printf("  [10] Full coverage: %s\n",
+        printf("  [10] Full coverage: %s (check README for details)\n",
                g_full_coverage ? "ON (windows walk the whole buffer)" : "OFF");
         printf("  [11] Save current test profile\n");
         printf("  [12] Load test profile\n\n");
@@ -9790,8 +9764,7 @@ int main(int argc, char **argv)
 
             /* v0.9.7: sound per failed test, see g_sound_alerts. The
              * workers are joined, the next test's clock has not started.
-             * Two long "brrr" instead of plain beeps: easy to tell from
-             * a stray system sound, and from the clean-run beeps. */
+             * A short two-beep melody, distinct from the run-end ones. */
             if (stopped_early && g_sound_alerts) ram_sound_test_fail();
 
             /* The per-test block into the log, by user/tester request:
@@ -9850,10 +9823,10 @@ int main(int argc, char **argv)
     printf(COL_BOLD "═══════════════════════════════════════════════════════\n"
            COL_RESET);
     fflush(stdout);
-    /* v0.9.7: three long "brrr" at the end of a failed run, for whoever was
-     * not at the machine when the per-test sound went off. */
+    /* v0.9.7: the failure melody three times at the end of a failed run, for
+     * whoever was not at the machine when the per-test sound went off. */
     if (g_errors > 0 && g_sound_alerts) ram_sound_run_fail();
-    /* Clean and complete run: three beeps. An aborted run is not a pass,
+    /* Clean and complete run: rising arpeggio. An aborted run is not a pass,
      * even with 0 errors. */
     if (g_errors == 0 && !g_abort_logged && g_sound_alerts) ram_sound_run_ok();
 

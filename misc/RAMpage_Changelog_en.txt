@@ -3,6 +3,16 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.4  -  Sound melodies
+--------------------------------------------------------------------------------
+  - Sound [9] on the mainboard buzzer plays melodies instead of "brrr" and
+    plain beeps: failed test = two short high beeps, failed run = high-high-
+    low-high-high three times, clean run = rising C-E-G-C arpeggio. Same
+    tables on Windows and Linux; system-sound fallback unchanged.
+  - Menu [10] Full coverage: "(check README for details)". The README now
+    lists the twelve tests the mode affects, states that the total run time
+    stays the same and adds an example and a rule of thumb.
+--------------------------------------------------------------------------------
 v0.10.3  -  Diagnosis without resistance hints
 --------------------------------------------------------------------------------
   - Diagnosis: the hints at ProcODT, RTT_WR/RTT_PARK and DQ/CAD drive

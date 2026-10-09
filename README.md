@@ -67,15 +67,16 @@ Actual Testsettings
 [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Sound: OFF
-[10] Full coverage: OFF
+[10] Full coverage: OFF (check README for details)
 [11] Save current test profile
 [12] Load test profile
 [0] Start Test
 ```
 
-`[9]` toggles sound alerts (off by default): a 0.5 s "brrr" twice per failed
-test, a 1 s "brrr" three times at the end of a failed run, and three plain beeps
-at the end of a complete run with 0 errors (not after an abort). Without the
+`[9]` toggles sound alerts (off by default): two short high beeps per failed
+test, a high-high-low-high-high melody three times at the end of a failed run,
+and a rising C-E-G-C arpeggio at the end of a complete run with 0 errors (not
+after an abort). Without the
 mainboard buzzer the system sounds play instead (error sound twice per failed
 test, three times at the end of a failed run, one "complete" sound for a clean
 run). On Windows it drives the mainboard buzzer when
@@ -86,16 +87,34 @@ and the freedesktop sounds if installed.
 The menu line shows which path is active.
 
 `[10]` toggles full coverage mode (off by default, works with any preset).
-Normally each windowed test (see *Fixed stress windows* below) stays on one
-window per invocation and reaches the rest of the buffer only through further
-passes — about 10 % per test after an Overnight run. With the mode on, the
-window walks through the whole thread buffer tile by tile, each tile getting an
+Twelve tests only work on one window of their buffer per invocation (64 MiB;
+RefreshStr 4 MiB, WrWrStr 256 MiB, DepChain and PtrChase 384 MiB, BitReversal
+the largest power-of-two block that fits, 2 GiB at 3.4 GiB per thread):
+ActStorm, RowCross, RefreshStr, BankConfl, FAWStorm, LoadStep,
+MaskWr, WrWrStr, DepChain, PtrChase, BitReversal and HammerStorm (see *Fixed
+stress windows* below). Normally such a test stays on one window per
+invocation and reaches the rest of the buffer only through further passes —
+about 10 % per 64 MiB test after an Overnight run. With the mode on, the window
+walks through the whole thread buffer tile by tile, each tile getting an
 equal share of Time/Test, so a single pass covers 100 % at the cost of fewer
-repetitions per row. The result table gets a *Coverage* column (worst pass per
-test); below 100 % means iterations longer than the share per tile — raise
-Time/Test — or an invocation that stopped at its first error (the same row
-then shows an error, and the value says nothing about Time/Test). HammerStorm
-always shows 75 % (aggressor zone not verified).
+repetitions per row. All other tests already touch 100 % of the buffer in
+every iteration; the switch changes nothing for them.
+
+The total run time does not change, Time/Test is only split up. Example: 2×32
+GiB at 90 % RAM and 16 threads is about 3.4 GiB per thread, so a 64 MiB test
+walks roughly 55 tiles; at 150 s Time/Test that is about 2.7 s per tile
+instead of 150 s on one window.
+
+Rule of thumb: turn it on when the goal is to find defects tied to a location
+anywhere in the buffer (and give it a generous Time/Test); leave it off when
+the goal is the most repetitions on the same cells, which is what exposes
+marginal timing and retention errors.
+
+The result table gets a *Coverage* column (worst pass per test); below 100 %
+means iterations longer than the share per tile — raise Time/Test — or an
+invocation that stopped at its first error (the same row then shows an error,
+and the value says nothing about Time/Test). HammerStorm always shows 75 %
+(aggressor zone not verified).
 
 `[11]` saves the current configuration (RAM %, Time/Test, Iterations, test
 selection and order) as a named profile, `[12]` loads one. Profiles are plain
@@ -338,14 +357,17 @@ value read, so it says nothing about which bits flipped.
 
 - Order: each pass runs through the selected tests completely before the next
   pass begins — later passes run on warmed-up DIMMs
-- **Fixed stress windows:** ActStorm, HammerStorm, BankConfl, RowCross, and
-  WrWrStr work in a fixed window instead of sweeping the whole buffer — 64
-  MiB (RefreshStr: 4 MiB; WrWrStr: 256 MiB, since it lives off the *distance*
-  between its four regions). Repeated hits on the same physical cells is what
-  makes retention/timing-marginal errors visible; full-buffer coverage happens
-  across passes (new seed → new window) or with `[10]` Full coverage. Low GB/s
-  values for these tests are expected. RowCycle has no window: it repeats 3072
-  rounds on the same measured bank set instead.
+- **Fixed stress windows:** ActStorm, HammerStorm, BankConfl, RowCross,
+  FAWStorm, LoadStep, MaskWr and WrWrStr work in a fixed window instead of
+  sweeping the whole buffer — 64 MiB (RefreshStr: 4 MiB; WrWrStr: 256 MiB,
+  since it lives off the *distance* between its four regions). DepChain,
+  PtrChase (384 MiB) and BitReversal (largest power-of-two block) slide
+  their window through the buffer from iteration to iteration. Repeated hits
+  on the same physical cells is what makes retention/timing-marginal errors
+  visible; full-buffer coverage happens across passes (new seed → new window)
+  or with `[10]` Full coverage. Low GB/s values for these tests are
+  expected. RowCycle has no window: it repeats 3072 rounds on the same
+  measured bank set instead.
 - **Windows:** without Linux-style huge pages, the row/bank adjacency
   assumption (`DRAM_ROW`) that BankConfl/RowCross rely on doesn't hold as
   reliably as on Linux — test depth is otherwise identical. RowCycle (11),
