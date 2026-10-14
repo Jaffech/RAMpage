@@ -55,7 +55,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.10.5"
+#define RAMPAGE_VERSION "0.10.6"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1295,6 +1295,14 @@ typedef struct {
      * which bits really flipped. The DQ analysis in the results box skips
      * these entries, and the log marks them as `exp~=`. */
     int         exp_reconstructed;
+    /* v0.10.6: result of the RR_READS flushed re-reads of the failing word
+     * (see reread_word()). rr_n == 0 means "no re-read taken" (ProdCons/
+     * CCDCross, or a log line of a version before 0.10.6). The reads that
+     * returned neither the expected nor the first wrong value are
+     * rr_n - rr_ok - rr_same. */
+    uint8_t     rr_n;
+    uint8_t     rr_ok;
+    uint8_t     rr_same;
 } Error;
 
 typedef struct {
@@ -2166,9 +2174,82 @@ static void format_speed_de_csv(double gbps, char *out, size_t outsz)
  * comment on Error.exp_reconstructed). Everything else is unchanged --
  * log_error() below keeps the old five-argument signature that all other
  * ~40 call sites use. */
-static void log_error_ex(int tid, const char *name, uint64_t off,
-                         uint64_t exp, uint64_t got, int recon)
+/* Re-read of the failing word. v0.10.6, from the reread-experiment test
+ * build of 07.10.2026.
+ *
+ * A failing compare only says that the word read differs from the word
+ * written -- not whether it went wrong on the way into the DRAM or on the way
+ * out. reread_word() answers that for the one word at hand: it throws the
+ * line out of the cache (clflush + mfence) and fetches it from the DRAM
+ * again, RR_READS times, and counts what comes back.
+ *   all reads correct  -> the DRAM holds the right value, the first read was
+ *                         wrong: read path.
+ *   mixed              -> the read path is marginal for exactly this data.
+ *   all the same wrong -> the wrong value is stored. That is a write-path
+ *                         error or a cell -- OR a read error that got baked
+ *                         in: a test that stores into only part of a line
+ *                         first fetches the line (RFO), and a flip in the
+ *                         part it does not overwrite is written back later.
+ *                         So only the first two outcomes are unambiguous.
+ * The re-read does not repeat the test's access pattern (the other threads
+ * keep up their load, see below); that does not matter for the question
+ * asked, since a stored error stays stored whatever the bus does.
+ *
+ * Partial-line writes known so far: MaskWr, RMWStorm, ShareStorm, and
+ * WrWrStr (8-byte cacheable stores). On a tester's 8700F the same fault came
+ * out of WrWrStr once as 8/0/0 and once as 0/8/0 -- the RFO bake-in seen on
+ * real hardware. CacheEvict writes whole lines, its "same wrong" is a stored
+ * error. The other tests are not audited for this, so the result stays a
+ * count and carries no verdict.
+ *
+ * It runs in the worker before g_mutex is taken and before g_stop is set, so
+ * the other threads keep up their load meanwhile. The test stops at its first
+ * error anyway, hence nothing before that error behaves differently from a
+ * build without the re-read. Callers pass the address only where no other thread can
+ * write the word (ShareStorm: every thread owns its lane; FabChain: the
+ * shared pattern is fixed for the process lifetime). ProdCons and CCDCross
+ * pass none -- their expected value is reconstructed and another thread
+ * keeps producing into the slot. */
+#define RR_READS 8
+
+typedef struct {
+    uint8_t n, ok, same;
+} Reread;
+
+static void reread_word(const volatile uint64_t *addr, uint64_t exp,
+                        uint64_t got, Reread *rr)
 {
+    rr->n = rr->ok = rr->same = 0;
+    for (int k = 0; k < RR_READS; k++) {
+        _mm_clflush((const void *)addr);
+        _mm_mfence();
+        uint64_t v = *addr;
+        rr->n++;
+        if (v == exp)      rr->ok++;
+        else if (v == got) rr->same++;
+    }
+}
+
+/* "  rr=<correct>/<same wrong>/<other wrong>", empty without a re-read. The
+ * field is appended at the END of the ERROR line: the log recovery and
+ * misc/dq_analysis.py only match the start of the line. */
+static const char *rr_field(const Reread *rr, char *buf, size_t sz)
+{
+    if (!rr || !rr->n)
+        buf[0] = '\0';
+    else
+        snprintf(buf, sz, "  rr=%u/%u/%u", (unsigned)rr->ok,
+                 (unsigned)rr->same, (unsigned)(rr->n - rr->ok - rr->same));
+    return buf;
+}
+
+static void log_error_core(int tid, const char *name, uint64_t off,
+                           uint64_t exp, uint64_t got, int recon,
+                           const Reread *rr)
+{
+    char rrbuf[32];
+
+    rr_field(rr, rrbuf, sizeof(rrbuf));
     pthread_mutex_lock(&g_mutex);
     g_errors++;
 
@@ -2179,14 +2260,17 @@ static void log_error_ex(int tid, const char *name, uint64_t off,
         g_errlog[g_errlog_idx].test_name         = name;
         g_errlog[g_errlog_idx].thread_id         = tid;
         g_errlog[g_errlog_idx].exp_reconstructed = recon;
+        g_errlog[g_errlog_idx].rr_n              = rr ? rr->n    : 0;
+        g_errlog[g_errlog_idx].rr_ok             = rr ? rr->ok   : 0;
+        g_errlog[g_errlog_idx].rr_same           = rr ? rr->same : 0;
         g_errlog_idx++;
     }
 
     if (g_logfile) {
         fprintf(g_logfile,
                 "ERROR  T%-2d  %-12s  offset=0x%016" PRIx64
-                "  exp%s=0x%016" PRIx64 "  got=0x%016" PRIx64 "\n",
-                tid, name, off, recon ? "~" : "", exp, got);
+                "  exp%s=0x%016" PRIx64 "  got=0x%016" PRIx64 "%s\n",
+                tid, name, off, recon ? "~" : "", exp, got, rrbuf);
         fflush(g_logfile);
     }
 
@@ -2227,6 +2311,13 @@ static void log_error_ex(int tid, const char *name, uint64_t off,
                     "       Expect  : 0x%016" PRIx64 "%s\n"
                     "       Got     : 0x%016" PRIx64 "\n",
                     off, exp, recon ? "  (reconstructed)" : "", got);
+            if (rr && rr->n)
+                fprintf(stderr,
+                        "       Re-read : %u correct, %u same wrong, %u other"
+                        "  (of %u flushed reads)\n",
+                        (unsigned)rr->ok, (unsigned)rr->same,
+                        (unsigned)(rr->n - rr->ok - rr->same),
+                        (unsigned)rr->n);
         }
         fprintf(stderr,
                 "       Cause   : %s\n"
@@ -2242,14 +2333,14 @@ static void log_error_ex(int tid, const char *name, uint64_t off,
         if (g_logfile) {
             fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
                     "  exp%s=0x%016" PRIx64 "  got=0x%016" PRIx64
-                    "  time=%s\n"
+                    "%s  time=%s\n"
                     "       Suspected cause: %s\n"
                     "       Possible fix:\n"
                     "         Timings   : %s\n"
                     "         Voltages  : %s\n"
                     "         Misc      : %s\n",
-                    tid, name, off, recon ? "~" : "", exp, got, ts, cause,
-                    timings, voltages, misc);
+                    tid, name, off, recon ? "~" : "", exp, got, rrbuf, ts,
+                    cause, timings, voltages, misc);
             fflush(g_logfile);
         }
         g_stop = 1;
@@ -2258,10 +2349,22 @@ static void log_error_ex(int tid, const char *name, uint64_t off,
     pthread_mutex_unlock(&g_mutex);
 }
 
-static void log_error(int tid, const char *name, uint64_t off,
-                      uint64_t exp, uint64_t got)
+static void log_error_ex(int tid, const char *name, uint64_t off,
+                         uint64_t exp, uint64_t got, int recon)
 {
-    log_error_ex(tid, name, off, exp, got, 0);
+    log_error_core(tid, name, off, exp, got, recon, NULL);
+}
+
+/* `addr` is the word the caller just read as `got`; it is re-read here (see
+ * reread_word()). */
+static void log_error(int tid, const char *name, uint64_t off,
+                      uint64_t exp, uint64_t got,
+                      const volatile uint64_t *addr)
+{
+    Reread rr;
+
+    reread_word(addr, exp, got, &rr);
+    log_error_core(tid, name, off, exp, got, 0, &rr);
 }
 
 /* -------------------------------------------------------------------------
@@ -2566,6 +2669,26 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
                           " hit DQ%d\n", fam_all, fam_top, order[0]);
     }
 
+    /* v0.10.6: plain counts, deliberately no verdict -- "same wrong" is
+     * ambiguous for tests with partial-line writes (see reread_word()). */
+    {
+        unsigned rr_all = 0, rr_clean = 0, rr_stored = 0;
+
+        for (unsigned i = 0; i < n; i++) {
+            const Error *e = &errs[i];
+
+            if (!dq_usable(e) || !e->rr_n) continue;
+            rr_all++;
+            if (e->rr_ok == e->rr_n)        rr_clean++;
+            else if (e->rr_same == e->rr_n) rr_stored++;
+        }
+        if (rr_all)
+            dq_print(log, "    Re-read     :  %u correct on every re-read, %u"
+                          " mixed, %u same wrong value every time (of %u)\n",
+                          rr_clean, rr_all - rr_clean - rr_stored, rr_stored,
+                          rr_all);
+    }
+
     /* Few errors: no verdict, but each one on its own line. */
     if (used <= DQ_LIST_MAX) {
         unsigned listed = 0;
@@ -2576,9 +2699,14 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
             unsigned     w = (unsigned)((e->address_offset >> 3) & 7);
             unsigned     flips = 0;
             char         row[192];
+            char         rrtxt[40] = "";
             size_t       pos = 0;
 
             if (!dq_usable(e)) continue;
+            if (e->rr_n)
+                snprintf(rrtxt, sizeof(rrtxt), "  [re-read %u/%u/%u]",
+                         (unsigned)e->rr_ok, (unsigned)e->rr_same,
+                         (unsigned)(e->rr_n - e->rr_ok - e->rr_same));
             for (unsigned b = 0; b < 64; b++) {
                 if (!((x >> b) & 1ULL)) continue;
                 if (++flips > 3) continue;
@@ -2592,9 +2720,9 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
             }
             if (flips > 3)
                 snprintf(row + pos, sizeof(row) - pos, ", +%u more", flips - 3);
-            dq_print(log, "    %s  %-12s  %s\n",
+            dq_print(log, "    %s  %-12s  %s%s\n",
                           listed++ ? "             " : "Per error   :",
-                          e->test_name ? e->test_name : "?", row);
+                          e->test_name ? e->test_name : "?", row, rrtxt);
         }
     }
 
@@ -2831,6 +2959,20 @@ static void recover_dq_analysis(void)
         errs[n].expected          = strtoull(pe + 3, NULL, 16);
         errs[n].actual            = strtoull(pg + 8, NULL, 16);
         errs[n].exp_reconstructed = recon;
+        /* v0.10.6: the field is optional, logs before 0.10.6 and
+         * ProdCons/CCDCross lines do not carry it. */
+        errs[n].rr_n = errs[n].rr_ok = errs[n].rr_same = 0;
+        {
+            const char *pr = strstr(pg, "  rr=");
+            unsigned    a, b, c;
+
+            if (pr && sscanf(pr, "  rr=%u/%u/%u", &a, &b, &c) == 3 &&
+                a + b + c <= 255) {
+                errs[n].rr_n    = (uint8_t)(a + b + c);
+                errs[n].rr_ok   = (uint8_t)a;
+                errs[n].rr_same = (uint8_t)b;
+            }
+        }
         usable += (unsigned)dq_usable(&errs[n]);
         n++;
     }
@@ -3246,7 +3388,7 @@ static uint64_t test_random(ThreadCtx *ctx)
             }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
-                log_error(ctx->thread_id, "Random", i*8, exp, p[i]);
+                log_error(ctx->thread_id, "Random", i*8, exp, p[i], &p[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -3440,7 +3582,8 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
                     if (got != vict_pat) {
                         log_error(ctx->thread_id, "ActStorm",
                                   (uint64_t)(set[k] - ctx->buf) + w * 8,
-                                  vict_pat, got);
+                                  vict_pat, got,
+                                  &line[w]);
                         err++;
                     }
                 }
@@ -3596,7 +3739,8 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
                         if (wr[w] != exp) {
                             log_error(ctx->thread_id, "RowCross",
                                       (uint64_t)((uint8_t*)(wr + w) - ctx->buf),
-                                      exp, wr[w]);
+                                      exp, wr[w],
+                                      &wr[w]);
                             err++;
                         }
                     }
@@ -3667,7 +3811,7 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
             }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
-                log_error(ctx->thread_id, "SeqStorm", i*8, exp, p[i]);
+                log_error(ctx->thread_id, "SeqStorm", i*8, exp, p[i], &p[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -3698,7 +3842,7 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
                 }
                 uint64_t exp = ~xorshift64(&s);
                 if (p[i] != exp) {
-                    log_error(ctx->thread_id, "SeqStormInv", i*8, exp, p[i]);
+                    log_error(ctx->thread_id, "SeqStormInv", i*8, exp, p[i], &p[i]);
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -3764,12 +3908,14 @@ static uint64_t test_twolane(ThreadCtx *ctx)
             uint64_t exp_hi = xorshift64(&sh);
             if (lo[i] != exp_lo) {
                 log_error(ctx->thread_id, "TwoLaneLo",
-                          (uint64_t)i*8, exp_lo, lo[i]);
+                          (uint64_t)i*8, exp_lo, lo[i],
+                          &lo[i]);
                 err++;
             }
             if (hi[i] != exp_hi) {
                 log_error(ctx->thread_id, "TwoLaneHi",
-                          (uint64_t)(half + i*8), exp_hi, hi[i]);
+                          (uint64_t)(half + i*8), exp_hi, hi[i],
+                          &hi[i]);
                 err++;
             }
             bytes_iter += 2 * sizeof(uint64_t);
@@ -3801,12 +3947,14 @@ static uint64_t test_twolane(ThreadCtx *ctx)
                 uint64_t exp_hi = xorshift64(&sh);
                 if (lo[i] != exp_lo) {
                     log_error(ctx->thread_id, "TwoLaneSwLo",
-                              (uint64_t)i*8, exp_lo, lo[i]);
+                              (uint64_t)i*8, exp_lo, lo[i],
+                              &lo[i]);
                     err++;
                 }
                 if (hi[i] != exp_hi) {
                     log_error(ctx->thread_id, "TwoLaneSwHi",
-                              (uint64_t)(half + i*8), exp_hi, hi[i]);
+                              (uint64_t)(half + i*8), exp_hi, hi[i],
+                              &hi[i]);
                     err++;
                 }
                 bytes_iter += 2 * sizeof(uint64_t);
@@ -4075,7 +4223,8 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
                 log_error(ctx->thread_id, "HammerStorm",
-                          (uint64_t)i * 8, exp, p[i]);
+                          (uint64_t)i * 8, exp, p[i],
+                          &p[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -4175,7 +4324,8 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
             uint64_t exp = xorshift64(&s);
             if (winA[i] != exp) {
                 log_error(ctx->thread_id, "CacheEvict",
-                          (uint64_t)i * 8, exp, winA[i]);
+                          (uint64_t)i * 8, exp, winA[i],
+                          &winA[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -4207,7 +4357,8 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
                 uint64_t exp = xorshift64(&s);
                 if (winB[i] != exp) {
                     log_error(ctx->thread_id, "CacheEvict",
-                              (uint64_t)(half + i) * 8, exp, winB[i]);
+                              (uint64_t)(half + i) * 8, exp, winB[i],
+                              &winB[i]);
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -4315,7 +4466,8 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
             }
             if (p[i] != 0x0000000000000000ULL) {
                 log_error(ctx->thread_id, "RefreshStr",
-                          (uint64_t)((uint8_t*)(p + i) - ctx->buf), 0ULL, p[i]);
+                          (uint64_t)((uint8_t*)(p + i) - ctx->buf), 0ULL, p[i],
+                          &p[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -4349,7 +4501,8 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
                 uint64_t exp = xorshift64(&s);
                 if (p[i] != exp) {
                     log_error(ctx->thread_id, "RefreshStr",
-                              (uint64_t)((uint8_t*)(p + i) - ctx->buf), exp, p[i]);
+                              (uint64_t)((uint8_t*)(p + i) - ctx->buf), exp, p[i],
+                              &p[i]);
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -4474,7 +4627,8 @@ static uint64_t test_soakretain(ThreadCtx *ctx)
                 }
                 if (p[i] != val) {
                     log_error(ctx->thread_id, "SoakRetain",
-                              (uint64_t)i * sizeof(uint64_t), val, p[i]);
+                              (uint64_t)i * sizeof(uint64_t), val, p[i],
+                              &p[i]);
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -4634,7 +4788,8 @@ static uint64_t test_depchain(ThreadCtx *ctx)
             if (actual != expected) {
                 log_error(ctx->thread_id, "DepChain",
                           (uint64_t)(window_start + pos) * 8,
-                          (uint64_t)expected ^ key, raw);
+                          (uint64_t)expected ^ key, raw,
+                          (const volatile uint64_t *)(wp + pos));
                 err++;
                 break;
             }
@@ -4734,7 +4889,8 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
             uint64_t got = *(volatile uint64_t *)(wp + idx);
             if (got != exp) {
                 log_error(ctx->thread_id, "PtrChase",
-                          (uint64_t)(window_start + idx) * 8, exp, got);
+                          (uint64_t)(window_start + idx) * 8, exp, got,
+                          (const volatile uint64_t *)(wp + idx));
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -4854,7 +5010,8 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
             uint64_t got = *(volatile uint64_t *)(q + rev);
             if (got != exp) {
                 log_error(ctx->thread_id, "BitReversal",
-                          (uint64_t)(window_start + rev) * 8, exp, got);
+                          (uint64_t)(window_start + rev) * 8, exp, got,
+                          (const volatile uint64_t *)(q + rev));
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -4886,7 +5043,8 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
                 uint64_t got = *(volatile uint64_t *)(q + rev);
                 if (got != exp) {
                     log_error(ctx->thread_id, "BitReversal",
-                              (uint64_t)(window_start + rev) * 8, exp, got);
+                              (uint64_t)(window_start + rev) * 8, exp, got,
+                              (const volatile uint64_t *)(q + rev));
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -5122,7 +5280,8 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
                                               i, init, key);
             if (p[i] != exp) {
                 log_error(ctx->thread_id, "RMWStorm",
-                          (uint64_t)i * 8, exp, p[i]);
+                          (uint64_t)i * 8, exp, p[i],
+                          &p[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -5292,7 +5451,8 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
                     if (got != exp) {
                         log_error(ctx->thread_id, "RowCycle",
                                   (uint64_t)(set[k] - ctx->buf) + w * 8,
-                                  exp, got);
+                                  exp, got,
+                                  &line[w]);
                         err++;
                     }
                 }
@@ -5321,7 +5481,8 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
                 if (got != exp) {
                     log_error(ctx->thread_id, "RowCycle",
                               (uint64_t)(set[k] - ctx->buf) + w * 8,
-                              exp, got);
+                              exp, got,
+                              &line[w]);
                     err++;
                 }
             }
@@ -5495,14 +5656,16 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
                         if (rowA[w] != expA) {
                             log_error(ctx->thread_id, "BankConfl",
                                       (uint64_t)((uint8_t*)(rowA + w) - ctx->buf),
-                                      expA, rowA[w]);
+                                      expA, rowA[w],
+                                      &rowA[w]);
                             err++;
                         }
                         uint64_t expB = ~expA;
                         if (rowB[w] != expB) {
                             log_error(ctx->thread_id, "BankConfl",
                                       (uint64_t)((uint8_t*)(rowB + w) - ctx->buf),
-                                      expB, rowB[w]);
+                                      expB, rowB[w],
+                                      &rowB[w]);
                             err++;
                         }
                     }
@@ -5645,7 +5808,8 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
                     if (got != exp) {
                         log_error(ctx->thread_id, "FAWStorm",
                                   (uint64_t)(win_off + r * DRAM_ROW + col + w * 8),
-                                  exp, got);
+                                  exp, got,
+                                  &line[w]);
                         err++;
                     }
                 }
@@ -5743,7 +5907,8 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
             uint64_t got = *(volatile uint64_t *)(page_ptr + word_off);
             if (got != exp) {
                 log_error(ctx->thread_id, "TLBStress",
-                          (uint64_t)(tgt * page_words + word_off) * 8, exp, got);
+                          (uint64_t)(tgt * page_words + word_off) * 8, exp, got,
+                          (const volatile uint64_t *)(page_ptr + word_off));
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -5822,7 +5987,8 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
             uint64_t got = *(volatile uint64_t *)(p + i);
             if (got != exp) {
                 log_error(ctx->thread_id, "WriteStorm",
-                          (uint64_t)i * 8, exp, got);
+                          (uint64_t)i * 8, exp, got,
+                          (const volatile uint64_t *)(p + i));
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -5855,7 +6021,8 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
                     log_error(ctx->thread_id, "WriteStorm",
-                              (uint64_t)i * 8, exp, got);
+                              (uint64_t)i * 8, exp, got,
+                              (const volatile uint64_t *)(p + i));
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -6060,7 +6227,8 @@ static uint64_t test_ssostorm(ThreadCtx *ctx)
                      * DIAGNOSIS[] entries - same approach as with
                      * TwoLaneHi/Lo and SeqStormInv. */
                     log_error(ctx->thread_id, sso_phase_name(phase),
-                              (uint64_t)i * 8, exp, got);
+                              (uint64_t)i * 8, exp, got,
+                              (const volatile uint64_t *)(p + i));
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -6208,7 +6376,8 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
             uint64_t got = *(volatile uint64_t *)(p + i);
             if (got != exp) {
                 log_error(ctx->thread_id, "LoadStep",
-                          (uint64_t)(win_off + i * 8), exp, got);
+                          (uint64_t)(win_off + i * 8), exp, got,
+                          (const volatile uint64_t *)(p + i));
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -6410,7 +6579,8 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
                 if (got != exp) {
                     log_error(ctx->thread_id, "MaskWr",
                               (uint64_t)(win_off + (l * CL_WORDS + w) * 8),
-                              exp, got);
+                              exp, got,
+                              (const volatile uint64_t *)(line + w));
                     err++;
                 }
             }
@@ -6511,7 +6681,8 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
                 uint64_t got = *(volatile uint64_t *)(prev + w);
                 if (got != exp) {
                     log_error(ctx->thread_id, "BusTurn",
-                              (uint64_t)((l - 1) * CL_WORDS + w) * 8, exp, got);
+                              (uint64_t)((l - 1) * CL_WORDS + w) * 8, exp, got,
+                              (const volatile uint64_t *)(prev + w));
                     err++;
                 }
             }
@@ -6533,7 +6704,8 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
                 uint64_t got = *(volatile uint64_t *)(lp + w);
                 if (got != exp) {
                     log_error(ctx->thread_id, "BusTurn",
-                              (uint64_t)(last * CL_WORDS + w) * 8, exp, got);
+                              (uint64_t)(last * CL_WORDS + w) * 8, exp, got,
+                              (const volatile uint64_t *)(lp + w));
                     err++;
                 }
             }
@@ -6636,10 +6808,10 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
             uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
             uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)idx*8, e0, g0); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region+idx)*8, e1, g1); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*2+idx)*8, e2, g2); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*3+idx)*8, e3, g3); err++; }
+            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)idx*8, e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region+idx)*8, e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*2+idx)*8, e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*3+idx)*8, e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
             bytes_iter += 4 * sizeof(uint64_t);
         }
 
@@ -6746,10 +6918,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
             uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3); err++; }
+            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
             bytes_iter += 4 * sizeof(uint64_t);
         }
 
@@ -6791,10 +6963,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
                 uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0); err++; }
-                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1); err++; }
-                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2); err++; }
-                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3); err++; }
+                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
                 bytes_iter += 4 * sizeof(uint64_t);
             }
         }
@@ -6878,7 +7050,8 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
                 uint64_t got = *(volatile uint64_t *)(p + base + w);
                 if (got != exp) {
                     log_error(ctx->thread_id, "FabricFld",
-                              (uint64_t)(base + w) * 8, exp, got);
+                              (uint64_t)(base + w) * 8, exp, got,
+                              (const volatile uint64_t *)(p + base + w));
                     err++;
                 }
             }
@@ -7667,7 +7840,8 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
             if (actual != expected) {
                 log_error(ctx->thread_id, "FabChain",
                           (uint64_t)pos * 8,
-                          (uint64_t)expected ^ key, raw);
+                          (uint64_t)expected ^ key, raw,
+                          (const volatile uint64_t *)(shared + pos));
                 err++;
                 break;
             }
@@ -7737,7 +7911,8 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
                     log_error(ctx->thread_id, "LLCThrash",
-                              (uint64_t)i * 8, exp, got);
+                              (uint64_t)i * 8, exp, got,
+                              (const volatile uint64_t *)(p + i));
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -7783,7 +7958,8 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                 uint64_t got = *(volatile uint64_t *)(p + idx);
                 if (got != exp) {
                     log_error(ctx->thread_id, "LLCThrash",
-                              (uint64_t)idx * 8, exp, got);
+                              (uint64_t)idx * 8, exp, got,
+                              (const volatile uint64_t *)(p + idx));
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -8007,7 +8183,8 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
                 log_error(ctx->thread_id, "ShareStorm",
                           (uint64_t)(group * group_bytes + l * CACHE_LINE
                                      + lane * sizeof(uint64_t)),
-                          exp, got);
+                          exp, got,
+                          (const volatile uint64_t *)(line + lane));
                 err++;
             }
             bytes_iter += sizeof(uint64_t);

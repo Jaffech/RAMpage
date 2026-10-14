@@ -334,7 +334,8 @@ Example:
 | Confinement | Errors that stay inside one byte lane |
 | DBI inverts | A complete byte came back inverted — the write-DBI flag was misread (only shown when it occurs) |
 | Tests | How many different tests hit the strongest line |
-| Per error | With up to 8 errors: each error with test, line, beat and direction |
+| Re-read | How the failing words read back on re-reading (see below) |
+| Per error | With up to 8 errors: each error with test, line, beat and direction, plus `[re-read correct/same/other]` |
 
 **Verdicts (`=>` lines).** From 8 errors on. All errors on one line → a weak
 chip or pin rather than a timing; spread over all four lanes → a genuine timing
@@ -345,6 +346,18 @@ strobe edge: duty cycle / edge skew), right after a level change (slow edge,
 inter-symbol interference) or while holding its level (crosstalk, Vref offset),
 errors bunched in the first or last word of the burst (preamble/DQS gating,
 postamble/turnaround).
+
+**Re-read.** On every error RAMpage flushes the failing word from the cache
+and reads it from the DRAM again, eight times. The log line ends in
+`rr=<correct>/<same wrong>/<other wrong>`, e.g. `rr=8/0/0`. Always correct
+means the DRAM holds the right value and the first read went wrong (read path:
+DRAM drive strength, ProcODT). Mixed means the read path is marginal for
+exactly this data. The same wrong value every time means it is stored wrong:
+write path (controller drive, RTT_WR/RTT_PARK) or a cell, but also a read error
+that got written back, because tests that store only part of a cache line
+(MaskWr, RMWStorm, ShareStorm, WrWrStr) first fetch the whole line. The
+analysis therefore only counts and gives no verdict on it. ProdCons and
+CCDCross have no re-read.
 
 **Few errors.** One or two errors allow no verdict, but `DQ pins` and `Per
 error` are still written. A line that keeps showing up across several logs,

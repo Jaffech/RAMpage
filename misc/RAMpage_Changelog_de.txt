@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.6  -  Re-read der fehlerhaften Zelle
+--------------------------------------------------------------------------------
+  - Bei jedem Fehler wird das betroffene Wort achtmal aus dem Cache geworfen
+    und neu aus dem DRAM gelesen. Die ERROR-Zeile endet auf rr=<korrekt>/
+    <gleich falsch>/<anders falsch>; immer korrekt = Lesepfad, immer gleich
+    falsch = Wert steht falsch im Speicher.
+  - DQ-Analyse mit Zeile "Re-read" und den Werten je Fehler, auch in der aus
+    einem Absturz-Log wiederhergestellten Analyse. Nur Zaehlung, kein Urteil:
+    bei Tests mit Teil-Line-Schreibzugriffen (MaskWr, RMWStorm, ShareStorm,
+    WrWrStr) kann ein Lesefehler zurueckgeschrieben werden.
+  - Expert Mode zeigt das Re-read auch im [FAIL]-Block. ProdCons und
+    CCDCross ohne Re-read (Sollwert rekonstruiert, fremder Schreiber).
+--------------------------------------------------------------------------------
 v0.10.5  -  Stopp-Taste und Rueckkehr ins Menue
 --------------------------------------------------------------------------------
   - Q bricht waehrend eines Laufs alle Tests ab, gleichwertig zu Strg+C

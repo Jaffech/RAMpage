@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.6  -  Re-read of the failing cell
+--------------------------------------------------------------------------------
+  - On every error the failing word is flushed from the cache and read from
+    the DRAM again, eight times. The ERROR line ends in rr=<correct>/
+    <same wrong>/<other wrong>; always correct = read path, always the same
+    wrong value = the value is stored wrong.
+  - DQ analysis with a "Re-read" line and the values per error, also in the
+    analysis recovered from a crash log. Counts only, no verdict: tests with
+    partial-line writes (MaskWr, RMWStorm, ShareStorm, WrWrStr) can write a
+    read error back.
+  - Expert mode also shows the re-read in the [FAIL] block. ProdCons and
+    CCDCross have no re-read (expected value reconstructed, other writer).
+--------------------------------------------------------------------------------
 v0.10.5  -  Stop key and return to menu
 --------------------------------------------------------------------------------
   - Q stops all tests during a run, equivalent to Ctrl+C (ABORTED line,

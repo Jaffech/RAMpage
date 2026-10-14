@@ -348,7 +348,8 @@ Beispiel:
 | Confinement | Fehler, die innerhalb einer Byte-Lane bleiben |
 | DBI inverts | Ein komplettes Byte kam invertiert zurück — das Write-DBI-Flag wurde falsch gelesen (nur angezeigt, wenn es vorkommt) |
 | Tests | Wie viele verschiedene Tests die stärkste Leitung getroffen haben |
-| Per error | Bei bis zu 8 Fehlern: jeder Fehler mit Test, Leitung, Beat und Richtung |
+| Re-read | Wie die fehlerhaften Wörter beim erneuten Lesen zurückkamen (siehe unten) |
+| Per error | Bei bis zu 8 Fehlern: jeder Fehler mit Test, Leitung, Beat und Richtung, dazu `[re-read korrekt/gleich/anders]` |
 
 **Urteile (`=>`-Zeilen).** Ab 8 Fehlern. Alle Fehler auf einer Leitung →
 schwacher Chip oder Pin statt Timing; über alle vier Lanes verteilt → echtes
@@ -360,6 +361,18 @@ Cycle / Flankenversatz), direkt nach einem Pegelwechsel (langsame Flanke,
 Intersymbolinterferenz) oder während sie ihren Pegel hält (Übersprechen,
 Vref-Versatz), Fehler gehäuft im ersten oder letzten Wort des Bursts
 (Preamble/DQS-Gating, Postamble/Richtungswechsel).
+
+**Re-read.** Bei jedem Fehler wirft RAMpage das fehlerhafte Wort aus dem
+Cache und liest es achtmal neu aus dem DRAM. Die Logzeile endet auf
+`rr=<korrekt>/<gleich falsch>/<anders falsch>`, z. B. `rr=8/0/0`. Immer korrekt
+heißt: Im DRAM steht der richtige Wert, der erste Lesevorgang ging schief
+(Lesepfad: DRAM-Drive-Strength, ProcODT). Gemischt heißt: Der Lesepfad ist für
+genau diese Daten knapp. Jedes Mal derselbe falsche Wert heißt: Er steht falsch
+im Speicher, also Schreibpfad (Controller-Drive, RTT_WR/RTT_PARK) oder eine
+Zelle, aber auch ein zurückgeschriebener Lesefehler, denn Tests, die nur einen
+Teil einer Cacheline schreiben (MaskWr, RMWStorm, ShareStorm, WrWrStr), holen
+vorher die ganze Line. Die Analyse zählt deshalb nur und urteilt darüber
+nicht. ProdCons und CCDCross haben kein Re-read.
 
 **Wenige Fehler.** Ein oder zwei Fehler erlauben kein Urteil, `DQ pins` und
 `Per error` werden trotzdem geschrieben. Eine Leitung, die über mehrere Logs,
