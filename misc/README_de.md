@@ -242,8 +242,10 @@ Test macht den Lauf früher fertig.
 
 ## Fehlerverhalten
 
-Das Programm bricht beim **ersten Fehler sofort ab** — kein unkontrolliertes
-Weiterschreiben bei instabilem RAM. Bei einem Fehler:
+Beim ersten Fehler bricht das Programm **den betroffenen Test sofort ab** und
+macht mit dem nächsten weiter. Ein Fehler entscheidet diesen Test; der Rest
+des Laufs zeigt, welche weiteren Tests mit derselben Einstellung scheitern.
+**Q** beendet den ganzen Lauf. Bei einem Fehler:
 - Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem/tatsächlichem Wert, vermuteter Ursache und Lösungsvorschlag (Timings/Voltages/Misc)
 - Eine zeitgestempelte `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (automatisch angelegt; sofort geflusht, überlebt Systemabsturz)
 - Eine dazu passende `errorlog_DDMMYY_HHMM.csv` (`;`-getrennt, `,` als Dezimaltrennzeichen, CRLF) mit der Pro-Test-Zusammenfassung (`Test;Errors;Speed`), einmal am Laufende geschrieben, unabhängig von PASS/FAIL

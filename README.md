@@ -229,8 +229,10 @@ configured test count/duration, so a skipped test makes the finish earlier.
 
 ## Error Behavior
 
-The program stops **immediately on the first error** — no uncontrolled
-continued writing on unstable RAM. On an error:
+On the first error the program **stops the affected test immediately** and
+moves on to the next one. One error settles that test; the rest of the run
+shows which other tests fail on the same settings. **Q** ends the whole run.
+On an error:
 - A red `[FAIL]` block in the terminal with timestamp, test, thread, offset, expected/actual value, suspected cause, and a fix suggestion (Timings/Voltages/Misc)
 - A timestamped `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (created automatically; flushed immediately, survives a crash)
 - A matching `errorlog_DDMMYY_HHMM.csv` (`;`-separated, `,` decimal mark, CRLF) with the per-test summary (`Test;Errors;Speed`), written once at the end of the run regardless of pass/fail
