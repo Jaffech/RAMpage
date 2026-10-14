@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.5  -  Stopp-Taste und Rueckkehr ins Menue
+--------------------------------------------------------------------------------
+  - Q bricht waehrend eines Laufs alle Tests ab, gleichwertig zu Strg+C
+    (ABORTED-Zeile, RESULTS "Aborted"). Hinweis im Startbanner und je Pass.
+    Nur mit Tastatur am Terminal aktiv, F2/Bild-ab loesen nicht aus.
+  - Nach jedem Lauf "Return to menu [y/n]?": y fuehrt mit den Einstellungen
+    des Laufs zurueck ins Menue, n beendet das Programm. Ersetzt unter Windows
+    das stille Warten auf Enter.
+  - Ein weiterer Lauf in derselben Minute schreibt errorlog_..._2.log/.csv
+    statt das erste Log zu ueberschreiben; die Nachanalyse kennt den Suffix.
+  - Ein Abbruch spielt mit Sound [9] keine Fehlermelodie mehr, die kommt nur
+    noch bei einem Test mit geloggtem Fehler.
+--------------------------------------------------------------------------------
 v0.10.4  -  Sound-Melodien
 --------------------------------------------------------------------------------
   - Sound [9] spielt am Mainboard-Buzzer Melodien statt "brrr" und

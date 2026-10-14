@@ -207,6 +207,14 @@ Test ist der echte Durchschnitt über die komplette Laufzeit (Gesamt-Bytes ÷
 Gesamt-Zeit) und steht auch im Log unter `Throughput` — für Vergleiche
 zwischen Läufen ist er belastbarer als die live springende Anzeige.
 
+Mit **Q** lassen sich alle Tests abbrechen (Strg+C geht ebenso). Der Lauf endet
+dann mit den RESULTS aller bis dahin gelaufenen Tests und wird im Log als
+abgebrochen vermerkt.
+
+Nach jedem Lauf, ob fertig oder abgebrochen, fragt das Programm `Return to menu
+[y/n]?`: `y` führt mit den Einstellungen dieses Laufs zurück ins Menü, `n`
+beendet es (und schließt das Fenster, wenn es per Doppelklick geöffnet wurde).
+
 **Das ist keine Speicherbandbreite und nicht mit AIDA64 & Co. vergleichbar.**
 Es ist die Datenmenge, die der Testcode angefordert hat (Lesen + Schreiben, alle
 Threads), geteilt durch die Wanduhrzeit — inklusive Setup, Verifikation, Flushes
@@ -239,6 +247,7 @@ Weiterschreiben bei instabilem RAM. Bei einem Fehler:
 - Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem/tatsächlichem Wert, vermuteter Ursache und Lösungsvorschlag (Timings/Voltages/Misc)
 - Eine zeitgestempelte `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (automatisch angelegt; sofort geflusht, überlebt Systemabsturz)
 - Eine dazu passende `errorlog_DDMMYY_HHMM.csv` (`;`-getrennt, `,` als Dezimaltrennzeichen, CRLF) mit der Pro-Test-Zusammenfassung (`Test;Errors;Speed`), einmal am Laufende geschrieben, unabhängig von PASS/FAIL
+- Ein weiterer Lauf in derselben Minute bekommt `_2`, `_3`, … angehängt (`errorlog_DDMMYY_HHMM_2.log`), statt den ersten zu überschreiben
 
 Beide Dateien beginnen mit einem Kopf aus RAMpage-Version, Plattform,
 CPU/RAM/Cache, der DRAM-Angabe aus `[7]` und der kompletten Laufkonfiguration
@@ -246,7 +255,7 @@ CPU/RAM/Cache, der DRAM-Angabe aus `[7]` und der kompletten Laufkonfiguration
 Versionen zuordenbar bleiben. Die Timestamps ermöglichen den Abgleich mit
 externer Logging-Software (z.B. Temperatur-Logger).
 
-Ein manueller Abbruch (Strg+C, Schließen des Fensters) schreibt eine
+Ein manueller Abbruch (Q, Strg+C, Schließen des Fensters) schreibt eine
 `ABORTED:`-Zeile mit Auslöser, Pass, Test und Laufzeit; die `RESULT:`-Zeile
 endet dann auf `aborted`. Erreicht ein Lauf sein Ende nicht (Freeze, Reboot,
 BSOD), bricht das Log ohne `RESULT:`-Zeile und DQ-Analyse ab. Der nächste Start

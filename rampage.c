@@ -32,8 +32,10 @@
 #ifdef _WIN32
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
+  #include <conio.h>
 #else
   #include <sched.h>
+  #include <termios.h>
   #include <sys/mman.h>
   #include <sys/sysinfo.h>
   #include <sys/stat.h>
@@ -53,7 +55,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.10.4"
+#define RAMPAGE_VERSION "0.10.5"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -2711,17 +2713,28 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
  * takes the live log for a crashed one. */
 #define DQ_RECOVERED_MARK "DQ analysis recovered from this log"
 
-/* errorlog_DDMMYY_HHMM.log -> YYMMDDHHMM as a sortable key, 0 = no match. */
+/* errorlog_DDMMYY_HHMM.log -> YYMMDDHHMM as a sortable key, 0 = no match.
+ * v0.10.5: also errorlog_DDMMYY_HHMM_N.log (N = 2..99, a further run in the
+ * same minute, see run_tests()); N is the last two digits of the key. */
 static uint64_t errorlog_name_key(const char *name)
 {
-    unsigned dd, mo, yy, hh, mi;
-    int      end = 0;
+    unsigned      dd, mo, yy, hh, mi;
+    unsigned long n   = 1;
+    int           end = 0;
 
-    if (sscanf(name, "errorlog_%2u%2u%2u_%2u%2u.log%n",
-               &dd, &mo, &yy, &hh, &mi, &end) != 5 ||
-        end == 0 || name[end] != '\0')
+    if (sscanf(name, "errorlog_%2u%2u%2u_%2u%2u%n",
+               &dd, &mo, &yy, &hh, &mi, &end) != 5 || end == 0)
         return 0;
-    return ((((uint64_t)yy * 100 + mo) * 100 + dd) * 100 + hh) * 100 + mi;
+    const char *p = name + end;
+    if (*p == '_') {
+        char *q;
+        n = strtoul(p + 1, &q, 10);
+        if (q == p + 1 || n < 2 || n > 99) return 0;
+        p = q;
+    }
+    if (strcmp(p, ".log") != 0) return 0;
+    return (((((uint64_t)yy * 100 + mo) * 100 + dd) * 100 + hh) * 100 + mi)
+           * 100 + n;
 }
 
 /* Newest errorlog_*.log directly in ERRORLOG_DIR, as a path for fopen().
@@ -8317,6 +8330,107 @@ static BOOL WINAPI console_ctrl_handler(DWORD type)
 #endif
 
 /* =========================================================================
+ * Stop key
+ * ========================================================================= */
+/* Q during a run stops all tests, the same way Ctrl+C does -- for users who
+ * do not know Ctrl+C. main() polls it every 500 ms while a test runs and
+ * once before each test; the abort then takes the same path as a signal
+ * (ABORTED line, RESULTS "Aborted"). Only active when stdin is a terminal:
+ * the regression runs pipe their menu input in, there is no keyboard behind
+ * a pipe.
+ * Linux puts the terminal into non-canonical mode without echo for the run
+ * (ISIG stays, so Ctrl+C keeps working) and restores it afterwards; main()
+ * does that after every run, atexit() covers exit(). A Q inside an escape sequence (F2 is
+ * ESC O Q in xterm) or a Windows extended key (PageDown is 0xE0 'Q') must
+ * not count, so those are skipped. */
+#ifdef _WIN32
+static int g_stop_key_on = 0;
+
+static void stop_key_begin(void)
+{
+    DWORD mode;
+    g_stop_key_on = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+}
+
+/* keys pressed after the last poll must not answer the question after the
+ * run, see ask_return_to_menu() */
+static void stop_key_end(void)
+{
+    if (!g_stop_key_on) return;
+    FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+    g_stop_key_on = 0;
+}
+
+static int stop_key_pressed(void)
+{
+    int hit = 0;
+    if (!g_stop_key_on) return 0;
+    while (_kbhit()) {
+        int c = _getch();
+        if (c == 0 || c == 0xE0) { _getch(); continue; }
+        if (c == 'q' || c == 'Q') hit = 1;
+    }
+    return hit;
+}
+#else
+static struct termios g_tty_saved;
+static int            g_stop_key_on = 0;
+
+static void stop_key_end(void)
+{
+    if (!g_stop_key_on) return;
+    /* TCSAFLUSH: keys pressed after the last poll must not answer the
+     * question after the run, see ask_return_to_menu() */
+    tcsetattr(STDIN_FILENO, TCSAFLUSH, &g_tty_saved);
+    g_stop_key_on = 0;
+}
+
+static void stop_key_begin(void)
+{
+    static int hooked = 0;
+    struct termios t;
+
+    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &g_tty_saved) != 0)
+        return;
+    t = g_tty_saved;
+    t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    t.c_cc[VMIN]  = 0;   /* read() returns at once, also with nothing */
+    t.c_cc[VTIME] = 0;
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &t) != 0) return;
+    g_stop_key_on = 1;
+    if (!hooked) { atexit(stop_key_end); hooked = 1; }
+}
+
+static int stop_key_pressed(void)
+{
+    unsigned char b[64];
+    ssize_t       n;
+    int           hit = 0;
+
+    if (!g_stop_key_on) return 0;
+    while ((n = read(STDIN_FILENO, b, sizeof(b))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (b[i] == 0x1b) break;   /* rest of the chunk is a sequence */
+            if (b[i] == 'q' || b[i] == 'Q') hit = 1;
+        }
+    }
+    return hit;
+}
+#endif
+
+static void stop_key_poll(void)
+{
+    if (g_interrupted || !stop_key_pressed()) return;
+    if (!g_abort_reason) g_abort_reason = "the stop key (Q)";
+    g_stop        = 1;
+    g_interrupted = 1;
+    pthread_mutex_lock(&g_mutex);
+    printf("\n" COL_YELLOW "[!] Stopped by user – finalising…" COL_RESET "\n");
+    fflush(stdout);
+    pthread_mutex_unlock(&g_mutex);
+}
+
+/* =========================================================================
  * Help / main
  * ========================================================================= */
 /* The CLI flags (-m/-t/-p/-d/-T/-l/-h) were dropped in 4.5 -- everything now
@@ -8660,22 +8774,28 @@ static int run_interactive_menu(int *mem_pct, int *passes,
      * fixed value regardless of the real setting). ram_speed_mts is therefore
      * set exclusively via [7] Edit RAM Frequency, 0 = not set -> the caller
      * falls back to the 3-speed hedge (see compute_refresh_intervals()). */
-    int ram_speed_mts = 0;
+    static int ram_speed_mts = 0;
     /* v0.7.3: the real tREFI value programmed in the BIOS (nCK), optionally
      * enterable via [7]. 0 = not entered -> compute_refresh_intervals() falls
      * back to the previous 5-point ladder (see there). There is deliberately
      * no detection for it -- manual entry only. */
-    int ram_trefi = 0;
+    static int ram_trefi = 0;
 
     /* Start configuration = the "Standard Test" preset (default behavior,
-     * identical to the previous program start without a menu). */
-    *mem_pct   = DEFAULT_MEM_PERCENT;
-    *passes    = DEFAULT_PASSES;
-    *test_secs = DEFAULT_TEST_SECS;
-    for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
-    set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
-    const char *active_preset = "Standard Test";
-    int show_recovered = 1;   /* v0.9.4: first menu only, see recover_dq_analysis() */
+     * identical to the previous program start without a menu).
+     * v0.10.5: only on the first call. Back from a run, the menu keeps the
+     * settings of that run (main() holds them, the rest is static here). */
+    static const char *active_preset  = "Standard Test";
+    static int         show_recovered = 1;   /* v0.9.4: first menu only, see recover_dq_analysis() */
+    static int         first_call     = 1;
+    if (first_call) {
+        *mem_pct   = DEFAULT_MEM_PERCENT;
+        *passes    = DEFAULT_PASSES;
+        *test_secs = DEFAULT_TEST_SECS;
+        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+        set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+        first_call = 0;
+    }
 
     for (;;) {
         int ntests = 0;
@@ -8781,6 +8901,10 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         if (!fgets(line, sizeof(line), stdin)) return 0;
         int choice;
         if (!parse_menu_choice(line, &choice)) choice = -1; /* -1 = invalid */
+        /* v0.10.5: the timing note belongs to the Timing Sweep and must not
+         * outlive it into a later run of another preset ([8] keeps it, a
+         * sweep with edited settings is still a sweep). */
+        if (choice >= 1 && choice <= 5) g_timing_note[0] = '\0';
 
         switch (choice) {
         case 1: /* Quick & Dirty: 15 tests, 120 s, 2 passes = exactly 60 minutes.
@@ -9212,6 +9336,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                 snprintf(profile_label, sizeof(profile_label), "Profile: %s",
                          name);
                 active_preset = profile_label;
+                g_timing_note[0] = '\0';   /* see above the switch */
                 printf("\n  Loaded profile '%s'.\n\n", name);
             }
             continue;
@@ -9223,35 +9348,52 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     }
 }
 
-int main(int argc, char **argv)
+/* v0.10.5: asked after every run, finished, failed or stopped. y goes back
+ * to the menu with the settings of that run, n (or a closed stdin) ends the
+ * program, which also closes a window opened by a double click. Replaces
+ * the silent wait for Enter that kept that window open on Windows. */
+static int ask_return_to_menu(void)
 {
-    (void)argc;
-    (void)argv;
-    ram_enable_ansi_console();
+    char line[64];
 
-    int mem_pct       = DEFAULT_MEM_PERCENT;
-    int nthreads      = DEFAULT_THREADS;
-    int passes        = DEFAULT_PASSES;
-    int test_secs     = DEFAULT_TEST_SECS;
-    int ram_speed_mts = 0; /* 0 = unknown, otherwise edited manually in
-                               run_interactive_menu() ([7]) */
-    int ram_trefi     = 0; /* 0 = not entered, otherwise the real tREFI value
-                               (nCK) from run_interactive_menu() ([7]) */
-    int test_mask[NUM_TESTS];
-    const char *active_preset = "Standard Test"; /* v0.7.5: for the log header,
-                                                      see the assignment below */
-
-    for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
-    set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
-
-    /* The CLI flags were dropped in 4.5 -- the configuration now runs
-     * exclusively through the interactive menu, and even an invocation
-     * without terminal interaction (e.g. started from a shortcut/a double
-     * click) ends up here. */
-    if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
-                               &ram_speed_mts, &ram_trefi, &active_preset)) {
-        return 0;
+    for (;;) {
+        printf("\n  Return to menu [y/n]? ");
+        fflush(stdout);
+        if (!fgets(line, sizeof(line), stdin)) return 0;
+        const char *a = trim_line(line);
+        if (a[0] == 'y' || a[0] == 'Y') return 1;
+        if (a[0] == 'n' || a[0] == 'N') return 0;
     }
+}
+
+static int file_exists(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+/* v0.10.5: one run, from the settings the menu returned to the RESULTS --
+ * split out of main() so the program can go back to the menu afterwards.
+ * Returns the run's exit code. Everything a run accumulates is reset at the
+ * top. The FabChain chain is deliberately NOT reset: it is fixed for the
+ * whole process lifetime (see fabchain_ensure_shared()). */
+static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
+                     int *test_mask, int ram_speed_mts, int ram_trefi,
+                     const char *active_preset)
+{
+    g_stop         = 0;
+    g_interrupted  = 0;
+    g_errors       = 0;
+    g_errlog_idx   = 0;
+    g_abort_reason = NULL;
+    g_abort_logged = 0;
+    g_run_active   = 0;
+    g_run_done     = 0;
+    g_cur_pass     = 0;
+    g_cur_test     = -1;
+    memset(g_summary, 0, sizeof(g_summary));
 
     /* v0.6.2: compute RefreshStr's tREFI probe points once before the test
      * threads start -- ram_speed_mts may be 0 (neither detected nor edited),
@@ -9307,17 +9449,26 @@ int main(int argc, char **argv)
              * g_logfile header block below, "Timing:" line). The normal
              * errorlog_*.log/.csv naming and content stay untouched for
              * every other preset. */
-            if (strcmp(active_preset, "Timing Sweep") == 0) {
-                if (errorlog_dir_ok)
-                    snprintf(g_logpath, sizeof(g_logpath), ERRORLOG_DIR "/timing_%s.log", stamp);
-                else
-                    snprintf(g_logpath, sizeof(g_logpath), "timing_%s.log", stamp);
-            } else if (errorlog_dir_ok) {
-                snprintf(g_logpath, sizeof(g_logpath), ERRORLOG_DIR "/errorlog_%s.log", stamp);
-                snprintf(g_csvpath, sizeof(g_csvpath), ERRORLOG_DIR "/errorlog_%s.csv", stamp);
-            } else {
-                snprintf(g_logpath, sizeof(g_logpath), "errorlog_%s.log", stamp);
-                snprintf(g_csvpath, sizeof(g_csvpath), "errorlog_%s.csv", stamp);
+            const int   timing = strcmp(active_preset, "Timing Sweep") == 0;
+            const char *dir    = errorlog_dir_ok ? ERRORLOG_DIR "/" : "";
+            /* v0.10.5: with the way back to the menu, a second run within
+             * the same minute is easy, and it would truncate the first
+             * run's files. It gets "_2", "_3", ... instead
+             * (errorlog_name_key() knows the suffix). */
+            for (int n = 1; n < 100; n++) {
+                char sfx[8] = "";
+                if (n > 1) snprintf(sfx, sizeof(sfx), "_%d", n);
+                if (timing) {
+                    snprintf(g_logpath, sizeof(g_logpath), "%stiming_%s%s.log",
+                             dir, stamp, sfx);
+                } else {
+                    snprintf(g_logpath, sizeof(g_logpath), "%serrorlog_%s%s.log",
+                             dir, stamp, sfx);
+                    snprintf(g_csvpath, sizeof(g_csvpath), "%serrorlog_%s%s.csv",
+                             dir, stamp, sfx);
+                }
+                if (!file_exists(g_logpath) && (timing || !file_exists(g_csvpath)))
+                    break;
             }
         }
     }
@@ -9535,7 +9686,12 @@ int main(int argc, char **argv)
         const int i = g_run_order_n ? g_run_order[oi] : oi;
         if (test_mask[i]) printf("%s ", TESTS[i].name);
     }
-    printf("\n\n");
+    printf("\n");
+    stop_key_begin();
+    if (g_stop_key_on)
+        printf("\n\n  Stop       : press " COL_BOLD "Q" COL_RESET
+               " to stop all tests\n");
+    printf("\n");
 
     uint8_t *buf = ram_alloc_buffer(bufsize);
     if (!buf) { perror("alloc"); return 1; }
@@ -9580,7 +9736,8 @@ int main(int argc, char **argv)
             char remain_buf[16], eta_buf[8];
             format_duration_hm(planned_remaining, remain_buf, sizeof(remain_buf));
             format_clock_eta(planned_remaining, eta_buf, sizeof(eta_buf));
-            printf("  Remaining        : %s  (ETA %s)\n", remain_buf, eta_buf);
+            printf("  Remaining        : %s  (ETA %s)%s\n", remain_buf, eta_buf,
+                   g_stop_key_on ? "   [Q] stop all tests" : "");
         }
 
         /* v0.9.0: iterate over the run order instead of the raw index. With
@@ -9590,6 +9747,9 @@ int main(int argc, char **argv)
         for (int oi = 0; oi < order_n && !g_interrupted; oi++) {
             const int ti = g_run_order_n ? g_run_order[oi] : oi;
             if (!test_mask[ti]) continue;
+            /* a Q pressed during the previous join must not start this test */
+            stop_key_poll();
+            if (g_interrupted) break;
             g_cur_test = ti;
 
             /* v5.4: reset g_stop before EVERY test -- an error in the previous
@@ -9676,6 +9836,8 @@ int main(int argc, char **argv)
 
             while (!g_stop) {
                 usleep(500000);
+                stop_key_poll();
+                if (g_stop) break;
                 double elapsed = now_secs() - t0;
                 if (elapsed >= run_secs) break;
 
@@ -9765,7 +9927,10 @@ int main(int argc, char **argv)
             /* v0.9.7: sound per failed test, see g_sound_alerts. The
              * workers are joined, the next test's clock has not started.
              * A short two-beep melody, distinct from the run-end ones. */
-            if (stopped_early && g_sound_alerts) ram_sound_test_fail();
+            /* Only for a test that actually logged an error: a user abort
+             * also leaves g_stop set and is not a failed test. */
+            if (stopped_early && g_errors > errors_before_test && g_sound_alerts)
+                ram_sound_test_fail();
 
             /* The per-test block into the log, by user/tester request:
              * previously the log held ONLY the STATUS table (filled only on
@@ -9796,6 +9961,7 @@ int main(int argc, char **argv)
     /* an abort between two tests never reached the line above */
     if (g_interrupted) log_abort_line();
     g_run_active = 0;
+    stop_key_end();
 
     printf(COL_SHOW_CURSOR);
     fflush(stdout);
@@ -9961,20 +10127,60 @@ int main(int argc, char **argv)
     ram_free_buffer(buf, bufsize);
     free(ctxs); free(tids); free(works);
 
-#ifdef _WIN32
-    /* When started by a double click (no cmd/PowerShell window already
-     * open), Windows closes the console immediately when the process ends --
-     * the RESULTS just printed (in particular the FAIL error table) would
-     * thereby no longer be readable. Linux terminals stay open after the
-     * process ends anyway (the shell prompt returns), so this is only needed
-     * on Windows. v0.8.6: the visible "Press Enter to exit..." hint is gone
-     * (Enter was the only key that actually did anything -- every other one
-     * was silently swallowed by getchar() until the next '\n', so it looked
-     * like "reacts to nothing"). The waiting itself stays: without it the
-     * window would disappear immediately. */
-    fflush(stdout);
-    int c; while ((c = getchar()) != '\n' && c != EOF) {}
-#endif
-
     return (g_errors > 0) ? 2 : 0;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    ram_enable_ansi_console();
+
+    int mem_pct       = DEFAULT_MEM_PERCENT;
+    int nthreads      = DEFAULT_THREADS;
+    int passes        = DEFAULT_PASSES;
+    int test_secs     = DEFAULT_TEST_SECS;
+    int ram_speed_mts = 0; /* 0 = unknown, otherwise edited manually in
+                               run_interactive_menu() ([7]) */
+    int ram_trefi     = 0; /* 0 = not entered, otherwise the real tREFI value
+                               (nCK) from run_interactive_menu() ([7]) */
+    int test_mask[NUM_TESTS];
+    const char *active_preset = "Standard Test"; /* v0.7.5: for the log header,
+                                                      see the assignment below */
+
+    for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+    set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+
+    int rc = 0;
+    for (;;) {
+        /* The CLI flags were dropped in 4.5 -- the configuration now runs
+         * exclusively through the interactive menu, and even an invocation
+         * without terminal interaction (e.g. started from a shortcut/a
+         * double click) ends up here. */
+        if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
+                                   &ram_speed_mts, &ram_trefi, &active_preset))
+            return rc;
+
+        rc = run_tests(mem_pct, nthreads, passes, test_secs, test_mask,
+                       ram_speed_mts, ram_trefi, active_preset);
+
+        /* Also for the early returns of run_tests() (no RAM, failed
+         * allocation): terminal back to normal, files closed, and the
+         * default signal handlers again -- Ctrl+C or closing the window at
+         * the question below or in the menu ends the program, as it did
+         * before the first run. */
+        stop_key_end();
+        if (g_csvfile) { fclose(g_csvfile); g_csvfile = NULL; }
+        if (g_logfile) { fclose(g_logfile); g_logfile = NULL; }
+        signal(SIGINT,  SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+#ifdef _WIN32
+        SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+#else
+        signal(SIGHUP,  SIG_DFL);
+#endif
+        printf(COL_SHOW_CURSOR);
+
+        if (!ask_return_to_menu()) return rc;
+    }
 }

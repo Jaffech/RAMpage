@@ -197,6 +197,13 @@ refreshed roughly every 500 ms). The final value per test is the true average
 over the whole test (total bytes ÷ total time), also written to the log's
 `Throughput` field — use that one for comparisons across runs.
 
+Press **Q** to stop all tests (Ctrl+C works as well). The run then ends with
+the RESULTS of everything tested so far and is logged as aborted.
+
+After every run, finished or stopped, the program asks `Return to menu [y/n]?`:
+`y` goes back to the menu with the settings of that run, `n` exits (and closes
+the window if it was opened by a double click).
+
 **This is not a memory bandwidth figure and is not comparable to AIDA64
 & co.** It is the data volume the test code requested (reads + writes, all
 threads) divided by wall-clock time, including setup, verification, flushes and
@@ -227,6 +234,7 @@ continued writing on unstable RAM. On an error:
 - A red `[FAIL]` block in the terminal with timestamp, test, thread, offset, expected/actual value, suspected cause, and a fix suggestion (Timings/Voltages/Misc)
 - A timestamped `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (created automatically; flushed immediately, survives a crash)
 - A matching `errorlog_DDMMYY_HHMM.csv` (`;`-separated, `,` decimal mark, CRLF) with the per-test summary (`Test;Errors;Speed`), written once at the end of the run regardless of pass/fail
+- A further run started within the same minute gets `_2`, `_3`, … appended (`errorlog_DDMMYY_HHMM_2.log`) instead of overwriting the first
 
 Both files start with a header carrying the RAMpage version, platform,
 CPU/RAM/cache, the DRAM setting from `[7]` and the complete run configuration
@@ -234,7 +242,7 @@ CPU/RAM/cache, the DRAM setting from `[7]` and the complete run configuration
 stay attributable. The timestamps allow correlation with external logging
 software (e.g. a temperature logger).
 
-A manual stop (Ctrl+C, closing the window) writes an `ABORTED:` line with
+A manual stop (Q, Ctrl+C, closing the window) writes an `ABORTED:` line with
 cause, pass, test and elapsed time; the `RESULT:` line then ends in `aborted`.
 If a run never reaches its end (freeze, reboot, BSOD), the log stops without a
 `RESULT:` line and DQ analysis. The next start rebuilds the analysis from the

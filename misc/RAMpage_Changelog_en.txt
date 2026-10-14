@@ -3,6 +3,18 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.5  -  Stop key and return to menu
+--------------------------------------------------------------------------------
+  - Q stops all tests during a run, equivalent to Ctrl+C (ABORTED line,
+    RESULTS "Aborted"). Hinted in the start banner and once per pass. Only
+    active with a keyboard on the terminal; F2/PageDown do not trigger it.
+  - After every run "Return to menu [y/n]?": y goes back to the menu with the
+    run's settings, n exits. Replaces the silent wait for Enter on Windows.
+  - A further run within the same minute writes errorlog_..._2.log/.csv
+    instead of overwriting the first log; crash recovery knows the suffix.
+  - With sound [9], an abort no longer plays the failure melody; it only
+    plays for a test that logged an error.
+--------------------------------------------------------------------------------
 v0.10.4  -  Sound melodies
 --------------------------------------------------------------------------------
   - Sound [9] on the mainboard buzzer plays melodies instead of "brrr" and
