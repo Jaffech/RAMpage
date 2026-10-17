@@ -11,8 +11,8 @@ und Infinity-Fabric-spezifischen Tests (FCLK). Läuft nativ unter Linux
 und Windows (identische Test-Logik, gleiche Ergebnisse).
 
 RAMpage ist primär für **Ryzen**-CPUs entwickelt. Intel-CPUs werden für den
-Test der DRAM-Timings ebenfalls unterstützt, die FCLK-Tests (ShareStorm,
-ProdCons, CCDCross, FabricFld, LLCThrash, FabChain) zielen aber auf den AMD
+Test der DRAM-Timings ebenfalls unterstützt, die FCLK-Tests (FalseShare,
+ProdCons, CCDCross, FabricFlood, BidirectFabric, SharedChain) zielen aber auf den AMD
 Infinity Fabric und sagen auf Intel nicht dasselbe aus wie auf Ryzen.
 
 ## Verwendung
@@ -46,7 +46,7 @@ in diesem Repository; das Binary lässt sich selbst bauen (siehe *Build*).
 Die RAM-Frequenz wird nicht automatisch erkannt (die SMBIOS-/DMI-Reader
 lieferten auf manchen Systemen falsche Werte). Über `[7]` lässt sie sich
 manuell eingeben, optional zusätzlich der im BIOS programmierte tREFI-Wert
-(nCK). Sind beide bekannt, sondiert RefreshStr genau diesen Wert; ohne sie
+(nCK). Sind beide bekannt, sondiert REFIBoundary genau diesen Wert; ohne sie
 hedged der Test über drei gängige Kombinationen.
 
 Das Menü zeigt System-Infos und die aktuellen Testeinstellungen, per
@@ -67,7 +67,7 @@ Actual Testsettings
 [4] FCLK Tests         Est. Time: 1.0h   Tests 13,15-16,22,26,29      Time/Test: 300s  Iterations: 2
 [5] Non-FCLK Tests     Est. Time: 3.0h   Tests all except FCLK        Time/Test: 150s  Iterations: 3
 [6] List available tests
-[7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)
+[7] Edit RAM frequency + tREFI (used by REFIBoundary's tREFI probing)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Sound: OFF
 [10] Full coverage: OFF (check README for details)
@@ -91,10 +91,10 @@ zeigt, welcher Weg aktiv ist.
 
 `[10]` schaltet den Full-Coverage-Modus ein (standardmäßig aus, mit jedem
 Preset kombinierbar). Zwölf Tests arbeiten je Aufruf nur auf einem Fenster
-ihres Puffers (64 MiB; RefreshStr 4 MiB, WrWrStr 256 MiB, DepChain und
-PtrChase 384 MiB, BitReversal der größte passende Zweierpotenz-Block, 2 GiB bei
-3,4 GiB je Thread): ActStorm, RowCross, RefreshStr, BankConfl, FAWStorm,
-LoadStep, MaskWr, WrWrStr, DepChain, PtrChase, BitReversal und HammerStorm
+ihres Puffers (64 MiB; REFIBoundary 4 MiB, WrWrStress 256 MiB, DependentChain und
+PointerChase 384 MiB, AddrBitReverse der größte passende Zweierpotenz-Block, 2 GiB bei
+3,4 GiB je Thread): ActBurst, RowHopping, REFIBoundary, FullRowConflict, FourActWindow,
+PMICLoadStep, PartialWrite, WrWrStress, DependentChain, PointerChase, AddrBitReverse und QueueOverflow
 (siehe *Fixe Stress-Fenster* unten). Normalerweise bleibt so ein Test je
 Aufruf auf einer Fensterlage und erreicht den Rest des Puffers nur über
 weitere Passes — nach einem Overnight-Lauf rund 10 % je 64-MiB-Test. Mit dem
@@ -118,7 +118,7 @@ Die Ergebnistabelle bekommt eine Spalte *Coverage* (schlechtester Pass je
 Test); unter 100 % heißt: Iterationen länger als der Anteil je Kachel —
 Time/Test erhöhen — oder ein Aufruf, der am ersten Fehler abgebrochen wurde
 (in derselben Zeile steht dann ein Fehler, der Wert sagt nichts über
-Time/Test). HammerStorm zeigt immer 75 % (Aggressor-Zone unverifiziert).
+Time/Test). QueueOverflow zeigt immer 75 % (Aggressor-Zone unverifiziert).
 
 `[11]` speichert die aktuelle Testkonfiguration (RAM %, Time/Test, Iterations,
 Testauswahl und Reihenfolge) als benanntes Profil, `[12]` lädt eines wieder.
@@ -132,7 +132,7 @@ ausgelegt (2×32 GiB, 16 Threads). Ab etwa 5,25 GiB je Thread besuchen die
 Fenstertests *k* Fensterlagen je Aufruf und laufen *k* × Time/Test, jede Lage
 mit der vollen Time/Test (Härte und Abdeckung je Pass bleiben die der
 Referenz). *k* ist der Puffer je Thread geteilt durch 3,5 GiB, gerundet
-(2×64 GiB mit 16 Threads: ×2). BitReversal und RdRdStr skalieren mit, weil ihre
+(2×64 GiB mit 16 Threads: ×2). AddrBitReverse und RdRdStress skalieren mit, weil ihre
 Iterationsdauer mit dem Puffer wächst. Menü, Banner und Log zeigen den Faktor,
 Est. total rechnet ihn ein.
 
@@ -141,51 +141,51 @@ Est. total rechnet ihn ein.
 Die Reihenfolge beruht auf Messung (Row-Activate-Zähler, Loaded-Latency-Sonde,
 Miss-Queue-Belegung, Store-Queue-Sättigung, Uncore-Leistung), sortiert nach
 gemessener Last, gewichtet damit, wie einzigartig ein Test seinen
-Fehlermechanismus abdeckt. Drei Tests (SSOStorm, LoadStep, ActStorm) stehen
+Fehlermechanismus abdeckt. Drei Tests (SSOToggle, PMICLoadStep, ActBurst) stehen
 höher, als ihre Zahlen allein hergeben, weil ihre Belastung für keinen
 verfügbaren Zähler sichtbar ist.
 
-| #  | Name        | Was wird getestet |
-|----|-------------|-------------------|
-| 0  | CacheEvict  | Organische LLC-Evictions ohne clflush — unkontrollierte Write-Back-Bursts |
-| 1  | MaskWr      | Partielle Line-Writes — Byte-Maskierung und der On-Die-ECC-Read-Modify-Write-Pfad |
-| 2  | RdRdStr     | Verschränkte Cross-Region-Reads — tRDRD_SC / tRDRD_SD / tRDRD_DD |
-| 3  | DepChain    | Abhängige Lesekette — Fehler propagieren, ein Bitfehler bricht die gesamte Kette |
-| 4  | PtrChase    | Zufälliges Pointer-Chasing — gestreute, unabhängige Reads mit hoher MLP, kein Prefetch möglich |
-| 5  | TLBStress   | TLB-Thrashing + Page-Walk-IMC-Last — 4K-Page-Stride mit zufälliger Lesereihenfolge |
-| 6  | BitReversal | FFT-Bit-Reversal-Zugriffsmuster — stresst Adressbits und Dual-Channel-Interleave |
-| 7  | SSOStorm    | Worst-Case-Schaltmuster auf dem DQ-Bus — gleichzeitiges Schalten, Crosstalk-Opferleitung, Write-DBI-Schwelle |
-| 8  | RMWStorm    | Read-Modify-Write Sturm (XOR/ADD/AND/OR) — Cache-Coherency und Write-Combining |
-| 9  | TwoLane     | Dual-Buffer-Interleave — DDR5 Sub-Channel-IMC (2×32 bit) |
-| 10 | WrWrStr     | Verschränkte Cross-Region-Writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
-| 11 | RowCycle    | Row-Konflikte innerhalb EINER Bank — tRP / tRAS / tRC auf **gemessenen** Same-Bank-Adressen |
-| 12 | FAWStorm    | Maximale Row-Aktivierungsrate — eine Cache-Line je Row, tFAW / tRRD und VPP-Strom |
-| 13 | ShareStorm  | False-Sharing-Storm — MESI-Invalidierungskaskade (FCLK) |
-| 14 | RefreshStr  | tREFI-Grenzbereich-Stress (Refresh-Fenster-Timing) |
-| 15 | ProdCons    | Producer/Consumer Coherency-Storm — Fabric-Invalidierungen (FCLK) |
-| 16 | CCDCross    | Coherency-Sturm über die CCD-Grenze — jeder Transfer zwangsläufig über IOD/Fabric (FCLK, nur Multi-CCD) |
-| 17 | BankConfl   | DRAM-Bank-Konflikt-Stress — tRC/tRAS/tRP unter kontinuierlicher Konflikt-Last |
-| 18 | Random      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
-| 19 | LoadStep    | Getaktete Lastsprünge (1–20 kHz Sweep) — Spannungseinbruch, wenn der Regler nicht folgen kann |
-| 20 | RowCross    | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
-| 21 | WriteStorm  | NT-Store Write-Queue-Flood — tWR unter maximalem Schreibdruck |
-| 22 | FabricFld   | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK) |
-| 23 | ActStorm    | Maximale Activate-/Precharge-Rate auf einer GEMESSENEN Bank, plus Verifikation der Zellen dieser Bank |
-| 24 | SoakRetain  | Retention-Soak über Sekunden — schwache Zellen, die erst weit nach einem tREFI-Fenster kippen |
-| 25 | HammerStorm | Row-Konflikte auf gemessenem Bank-Set + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
-| 26 | LLCThrash   | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
-| 27 | BusTurn     | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
-| 28 | SeqStorm    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
-| 29 | FabChain    | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
+| #  | Name            | Was wird getestet |
+|----|-----------------|-------------------|
+| 0  | LLCEvict        | Organische LLC-Evictions ohne clflush — unkontrollierte Write-Back-Bursts |
+| 1  | PartialWrite    | Partielle Line-Writes — Byte-Maskierung und der On-Die-ECC-Read-Modify-Write-Pfad |
+| 2  | RdRdStress      | Verschränkte Cross-Region-Reads — tRDRD_SC / tRDRD_SD / tRDRD_DD |
+| 3  | DependentChain  | Abhängige Lesekette — Fehler propagieren, ein Bitfehler bricht die gesamte Kette |
+| 4  | PointerChase    | Zufälliges Pointer-Chasing — gestreute, unabhängige Reads mit hoher MLP, kein Prefetch möglich |
+| 5  | TLBWalk         | TLB-Thrashing + Page-Walk-IMC-Last — 4K-Page-Stride mit zufälliger Lesereihenfolge |
+| 6  | AddrBitReverse  | FFT-Bit-Reversal-Zugriffsmuster — stresst Adressbits und Dual-Channel-Interleave |
+| 7  | SSOToggle       | Worst-Case-Schaltmuster auf dem DQ-Bus — gleichzeitiges Schalten, Crosstalk-Opferleitung, Write-DBI-Schwelle |
+| 8  | RMWStorm        | Read-Modify-Write Sturm (XOR/ADD/AND/OR) — Cache-Coherency und Write-Combining |
+| 9  | SubChannelPair  | Dual-Buffer-Interleave — DDR5 Sub-Channel-IMC (2×32 bit) |
+| 10 | WrWrStress      | Verschränkte Cross-Region-Writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
+| 11 | SameBankCycle   | Row-Konflikte innerhalb EINER Bank — tRP / tRAS / tRC auf **gemessenen** Same-Bank-Adressen |
+| 12 | FourActWindow   | Maximale Row-Aktivierungsrate — eine Cache-Line je Row, tFAW / tRRD und VPP-Strom |
+| 13 | FalseShare      | False-Sharing-Storm — MESI-Invalidierungskaskade (FCLK) |
+| 14 | REFIBoundary    | tREFI-Grenzbereich-Stress (Refresh-Fenster-Timing) |
+| 15 | ProdCons        | Producer/Consumer Coherency-Storm — Fabric-Invalidierungen (FCLK) |
+| 16 | CCDCross        | Coherency-Sturm über die CCD-Grenze — jeder Transfer zwangsläufig über IOD/Fabric (FCLK, nur Multi-CCD) |
+| 17 | FullRowConflict | DRAM-Bank-Konflikt-Stress — tRC/tRAS/tRP unter kontinuierlicher Konflikt-Last |
+| 18 | RandomData      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
+| 19 | PMICLoadStep    | Getaktete Lastsprünge (1–20 kHz Sweep) — Spannungseinbruch, wenn der Regler nicht folgen kann |
+| 20 | RowHopping      | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
+| 21 | WriteFlood      | NT-Store Write-Queue-Flood — tWR unter maximalem Schreibdruck |
+| 22 | FabricFlood     | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK) |
+| 23 | ActBurst        | Maximale Activate-/Precharge-Rate auf einer GEMESSENEN Bank, plus Verifikation der Zellen dieser Bank |
+| 24 | SoakRetain      | Retention-Soak über Sekunden — schwache Zellen, die erst weit nach einem tREFI-Fenster kippen |
+| 25 | QueueOverflow   | Row-Konflikte auf gemessenem Bank-Set + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
+| 26 | BidirectFabric  | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
+| 27 | BusTurnaround   | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
+| 28 | NTBurstFlush    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
+| 29 | SharedChain     | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
 
 Die 6 FCLK-Tests (13, 15, 16, 22, 26, 29) teilen sich einen Belastungsmechanismus,
 daher zieht die Einzigartigkeits-Gewichtung sie in der Reihenfolge weit
 auseinander.
 
 Quick & Dirty ist eine explizite Liste von 15 Tests — 0-4, 6-10, 12-14 plus
-WriteStorm (21) und LLCThrash (26) — und läuft nach gemessener Erkennungsrate
+WriteFlood (21) und BidirectFabric (26) — und läuft nach gemessener Erkennungsrate
 statt nach Index, damit der erste FAIL früh kommt. Enthalten sind zwei
-FCLK-Tests (ShareStorm, LLCThrash) plus der tREFI-Test RefreshStr; TLBStress
+FCLK-Tests (FalseShare, BidirectFabric) plus der tREFI-Test REFIBoundary; TLBWalk
 und ProdCons fehlen, weil sie im gesamten Errorlog-Bestand nie etwas gefunden
 haben. Alle anderen Presets laufen in Indexreihenfolge (die gemessene
 Härtesortierung).
@@ -222,13 +222,13 @@ und Wartezeiten. Die Tests sind darauf ausgelegt, den Speicher zu fordern, nicht
 schnell zu sein; niedrige Werte sind erwartet. Typische Werte auf einem 9800X3D
 mit 8 Threads bei 6000 MT/s:
 
-- Abhängige Ketten und latenzgebundene Tests (DepChain, PtrChase, FabChain,
-  BusTurn): konstruktionsbedingt rund 1 GB/s.
-- Teil-Writes, Row-Konflikte, Bank-/Row-Wechsel (MaskWr, WrWrStr, RdRdStr,
-  BitReversal, RowCycle, ActStorm, BankConfl): wenige bis etwa 10 GB/s. Bei den
+- Abhängige Ketten und latenzgebundene Tests (DependentChain, PointerChase, SharedChain,
+  BusTurnaround): konstruktionsbedingt rund 1 GB/s.
+- Teil-Writes, Row-Konflikte, Bank-/Row-Wechsel (PartialWrite, WrWrStress, RdRdStress,
+  AddrBitReverse, SameBankCycle, ActBurst, FullRowConflict): wenige bis etwa 10 GB/s. Bei den
   Row-Aktivierungs-Tests ist die Kennzahl die Aktivierungsrate.
-- Alle übrigen (CacheEvict, SSOStorm, TwoLane, WriteStorm, SeqStorm,
-  Random, ...): grob 15–60 GB/s.
+- Alle übrigen (LLCEvict, SSOToggle, SubChannelPair, WriteFlood, NTBurstFlush,
+  RandomData, ...): grob 15–60 GB/s.
 
 Der Wert hängt von der Threadzahl ab und zählt, was der Code angefasst hat,
 nicht was über den DRAM-Bus lief — Cache-Treffer blähen ihn auf. Er taugt als
@@ -268,7 +268,7 @@ Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test
 (unabhängig vom Ergebnis) einen Block ins Log:
 ```
 ==================================================
-Test       : DepChain
+Test       : DependentChain
 Duration   : 150 s
 Throughput : 42.81 GB/s
 Errors     : 0
@@ -279,38 +279,38 @@ Errors     : 0
 
 `-` bedeutet: für diesen Test kein Vorschlag in dieser Kategorie.
 
-| #  | Test        | Wahrscheinliche Ursache | Timings | Voltages | Misc |
-|----|-------------|--------------------------|---------|----------|------|
-| 0  | CacheEvict  | Write-Back-Timing-Problem | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
-| 1  | MaskWr      | Teil-Write-Pfad — Byte-Maskierung / On-Die-ECC-Read-Modify-Write | tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR2 +4 | VDD(Q) +0.02V | - |
-| 2  | RdRdStr     | Bus-Kollision bei dicht aufeinanderfolgenden Reads (Sub-Channel-/Rank-Wechsel) | tRDRD_SC/SCL/SD/DD +1, tCCDL +4 | - | - |
-| 3  | DepChain    | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
-| 4  | PtrChase    | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
-| 5  | TLBStress   | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
-| 6  | BitReversal | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tCL +2 / tRCD +2; gegen die Activate-Rate tRRD_S/tRRD_L +2, tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V | - |
-| 7  | SSOStorm    | Signalintegrität — Schaltstrom, Übersprechen oder Write-DBI-Schwelle (das Log nennt das Muster: SSOSolid / SSOSolidInv / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
-| 8  | RMWStorm    | Read-Modify-Write auf derselben Line — Turnaround und Write-Recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
-| 9  | TwoLane     | Sub-Channel-Synchronisationsfehler (DDR5 2×32-bit-IMC) (das Log nennt Hälfte und Phase: TwoLaneLo / TwoLaneHi = untere / obere Pufferhälfte, TwoLaneSwLo / TwoLaneSwHi = dasselbe, nachdem die Hälften ihre Muster getauscht haben) | tCL +2 / tRCD +2; bei 4 DIMMs (_DD) oder Dual Rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen |
-| 10 | WrWrStr     | Bus-Kollision bei dicht aufeinanderfolgenden Writes (Sub-Channel-/Rank-Wechsel) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4 | - | - |
-| 11 | RowCycle    | Row-Zyklus innerhalb einer Bank zu kurz — Precharge/Activate auf gemessenen Same-Bank-Adressen | tRP +2, tRAS +2 (tRC folgt), tRCD +2 | VDD +0.02V, VPP +0.02V | RAM-Temperatur senken (Airflow) |
-| 12 | FAWStorm    | Row-Aktivierungsrate zu hoch — Activate-Fenster verletzt | tFAW +8, tRRD_S/tRRD_L +2, tRC +1 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
-| 13 | ShareStorm  | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
-| 14 | RefreshStr  | Retention (temperaturabhängig) | tREFI -5000, tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
-| 15 | ProdCons    | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
-| 16 | CCDCross    | FCLK/IOD-Marginal — Coherency-Pfad über die CCD-Grenze instabil | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; UCLK=MCLK-Kopplung prüfen; PBO/CO zurücknehmen |
-| 17 | BankConfl   | Precharge/Activate-Zyklus zu kurz bei wiederholtem Zugriff auf dieselbe Bank | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
-| 18 | Random      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - |
-| 19 | LoadStep    | Spannungseinbruch bei Lastsprüngen — Regler kann nicht folgen | - | VDD/VDDQ +0.02V | VDDIO leicht anheben; PMIC-Spannungssperre mancher Kits beachten |
-| 20 | RowCross    | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_S/tRRD_L +2, ggf. tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
-| 21 | WriteStorm  | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6, tCCDL_WR +4 | - | - |
-| 22 | FabricFld   | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
-| 23 | ActStorm    | Row-Cycle-Marginal in einer Bank — Sense-Amp/Charge-Restore bei maximaler Activate-Rate | tRP +2, tRAS +2, tRC +2 | VPP/VDD leicht anheben | RAM-Temperatur senken (Airflow) |
-| 24 | SoakRetain  | Retention über Sekunden — tREFI zu weit gedehnt für die schwächsten Zellen | tREFI -10000 (oder zurück auf 32768), tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
-| 25 | HammerStorm | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +2 und tFAW +8 | - | RAM-Temperatur senken (Airflow) |
-| 26 | LLCThrash   | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
-| 27 | BusTurn     | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - |
-| 28 | SeqStorm    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über (das Log nennt SeqStormInv für die Phase mit invertiertem Muster) | tRFC +15 | - | - |
-| 29 | FabChain    | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| #  | Test            | Wahrscheinliche Ursache | Timings | Voltages | Misc |
+|----|-----------------|--------------------------|---------|----------|------|
+| 0  | LLCEvict        | Write-Back-Timing-Problem | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
+| 1  | PartialWrite    | Teil-Write-Pfad — Byte-Maskierung / On-Die-ECC-Read-Modify-Write | tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR2 +4 | VDD(Q) +0.02V | - |
+| 2  | RdRdStress      | Bus-Kollision bei dicht aufeinanderfolgenden Reads (Sub-Channel-/Rank-Wechsel) | tRDRD_SC/SCL/SD/DD +1, tCCDL +4 | - | - |
+| 3  | DependentChain  | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
+| 4  | PointerChase    | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
+| 5  | TLBWalk         | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
+| 6  | AddrBitReverse  | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tCL +2 / tRCD +2; gegen die Activate-Rate tRRD_S/tRRD_L +2, tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V | - |
+| 7  | SSOToggle       | Signalintegrität — Schaltstrom, Übersprechen oder Write-DBI-Schwelle (das Log nennt das Muster: SSOSolid / SSOSolidInv / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
+| 8  | RMWStorm        | Read-Modify-Write auf derselben Line — Turnaround und Write-Recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
+| 9  | SubChannelPair  | Sub-Channel-Synchronisationsfehler (DDR5 2×32-bit-IMC) (das Log nennt Hälfte und Phase: SubChPairLo / SubChPairHi = untere / obere Pufferhälfte, SubChPairSwLo / SubChPairSwHi = dasselbe, nachdem die Hälften ihre Muster getauscht haben) | tCL +2 / tRCD +2; bei 4 DIMMs (_DD) oder Dual Rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen |
+| 10 | WrWrStress      | Bus-Kollision bei dicht aufeinanderfolgenden Writes (Sub-Channel-/Rank-Wechsel) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4 | - | - |
+| 11 | SameBankCycle   | Row-Zyklus innerhalb einer Bank zu kurz — Precharge/Activate auf gemessenen Same-Bank-Adressen | tRP +2, tRAS +2 (tRC folgt), tRCD +2 | VDD +0.02V, VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 12 | FourActWindow   | Row-Aktivierungsrate zu hoch — Activate-Fenster verletzt | tFAW +8, tRRD_S/tRRD_L +2, tRC +1 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 13 | FalseShare      | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 14 | REFIBoundary    | Retention (temperaturabhängig) | tREFI -5000, tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
+| 15 | ProdCons        | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 16 | CCDCross        | FCLK/IOD-Marginal — Coherency-Pfad über die CCD-Grenze instabil | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; UCLK=MCLK-Kopplung prüfen; PBO/CO zurücknehmen |
+| 17 | FullRowConflict | Precharge/Activate-Zyklus zu kurz bei wiederholtem Zugriff auf dieselbe Bank | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 18 | RandomData      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - |
+| 19 | PMICLoadStep    | Spannungseinbruch bei Lastsprüngen — Regler kann nicht folgen | - | VDD/VDDQ +0.02V | VDDIO leicht anheben; PMIC-Spannungssperre mancher Kits beachten |
+| 20 | RowHopping      | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_S/tRRD_L +2, ggf. tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 21 | WriteFlood      | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6, tCCDL_WR +4 | - | - |
+| 22 | FabricFlood     | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 23 | ActBurst        | Row-Cycle-Marginal in einer Bank — Sense-Amp/Charge-Restore bei maximaler Activate-Rate | tRP +2, tRAS +2, tRC +2 | VPP/VDD leicht anheben | RAM-Temperatur senken (Airflow) |
+| 24 | SoakRetain      | Retention über Sekunden — tREFI zu weit gedehnt für die schwächsten Zellen | tREFI -10000 (oder zurück auf 32768), tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
+| 25 | QueueOverflow   | IMC-Command-Queue-Überlauf | tRRD_S/tRRD_L +2 und tFAW +8 | - | RAM-Temperatur senken (Airflow) |
+| 26 | BidirectFabric  | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 27 | BusTurnaround   | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - |
+| 28 | NTBurstFlush    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über (das Log nennt NTBurstFlushInv für die Phase mit invertiertem Muster) | tRFC +15 | - | - |
+| 29 | SharedChain     | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 
 ## DQ-Analyse
 
@@ -372,7 +372,7 @@ heißt: Im DRAM steht der richtige Wert, der erste Lesevorgang ging schief
 genau diese Daten knapp. Jedes Mal derselbe falsche Wert heißt: Er steht falsch
 im Speicher, also Schreibpfad (Controller-Drive, RTT_WR/RTT_PARK) oder eine
 Zelle, aber auch ein zurückgeschriebener Lesefehler, denn Tests, die nur einen
-Teil einer Cacheline schreiben (MaskWr, RMWStorm, ShareStorm, WrWrStr), holen
+Teil einer Cacheline schreiben (PartialWrite, RMWStorm, FalseShare, WrWrStress), holen
 vorher die ganze Line. Die Analyse zählt deshalb nur und urteilt darüber
 nicht. ProdCons und CCDCross haben kein Re-read.
 
@@ -397,21 +397,21 @@ gekippt sind.
 
 - Reihenfolge: jeder Pass läuft die gewählten Tests komplett durch, bevor der
   nächste beginnt — spätere Passes laufen auf warmen DIMMs
-- **Fixe Stress-Fenster:** ActStorm, HammerStorm, BankConfl, RowCross,
-  FAWStorm, LoadStep, MaskWr und WrWrStr arbeiten in einem festen Fenster
-  statt den kompletten Puffer zu sweepen — 64 MiB (RefreshStr: 4 MiB;
-  WrWrStr: 256 MiB, weil der Test vom ABSTAND seiner vier Regionen lebt).
-  DepChain, PtrChase (384 MiB) und BitReversal (größter Zweierpotenz-Block)
+- **Fixe Stress-Fenster:** ActBurst, QueueOverflow, FullRowConflict, RowHopping,
+  FourActWindow, PMICLoadStep, PartialWrite und WrWrStress arbeiten in einem festen Fenster
+  statt den kompletten Puffer zu sweepen — 64 MiB (REFIBoundary: 4 MiB;
+  WrWrStress: 256 MiB, weil der Test vom ABSTAND seiner vier Regionen lebt).
+  DependentChain, PointerChase (384 MiB) und AddrBitReverse (größter Zweierpotenz-Block)
   schieben ihr Fenster von Iteration zu Iteration durch den Puffer. Die
   Wiederholrate auf denselben physischen Zellen macht Retention-/Timing-Marginal-Fehler sichtbar; Coverage
   über den gesamten Puffer entsteht über verschiedene Passes (neuer Seed →
   neues Fenster) oder mit `[10]` Full coverage. Niedrige GB/s-Werte bei diesen
-  Tests sind normal. RowCycle hat kein Fenster: er wiederholt stattdessen 3072
+  Tests sind normal. SameBankCycle hat kein Fenster: er wiederholt stattdessen 3072
   Runden auf demselben gemessenen Bank-Set.
 - **Windows:** ohne Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-
-  Annahme (`DRAM_ROW`), auf die BankConfl/RowCross setzen, nicht so
-  zuverlässig wie unter Linux — Testtiefe ist ansonsten identisch. RowCycle
-  (11), ActStorm (23) und HammerStorm (25) sind davon nicht betroffen: sie
+  Annahme (`DRAM_ROW`), auf die FullRowConflict/RowHopping setzen, nicht so
+  zuverlässig wie unter Linux — Testtiefe ist ansonsten identisch. SameBankCycle
+  (11), ActBurst (23) und QueueOverflow (25) sind davon nicht betroffen: sie
   messen, welche Adressen tatsächlich dieselbe Bank treffen
   (Row-Conflict-Latenzkanal), und arbeiten auf beiden Plattformen gleich.
 

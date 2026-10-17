@@ -3,6 +3,26 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.7  -  Testnamen nach Mechanismus
+--------------------------------------------------------------------------------
+  - 26 von 30 Tests umbenannt, damit der Name sagt, was der Test tut: kein
+    "Storm" mehr, Abkuerzungen ausgeschrieben (RdRdStress, WrWrStress,
+    FabricFlood, aus BankConfl wurde FullRowConflict). Indizes unveraendert;
+    Log und CSV fuehren die neuen Namen, alte Logs behalten ihre.
+  - Alt -> neu: CacheEvict LLCEvict, MaskWr PartialWrite, DepChain
+    DependentChain, PtrChase PointerChase, TLBStress TLBWalk, BitReversal
+    AddrBitReverse, SSOStorm SSOToggle, TwoLane SubChannelPair, RowCycle
+    SameBankCycle, FAWStorm FourActWindow, ShareStorm FalseShare, RefreshStr
+    REFIBoundary, BankConfl FullRowConflict, Random RandomData, LoadStep
+    PMICLoadStep, RowCross RowHopping, WriteStorm WriteFlood, FabricFld
+    FabricFlood, ActStorm ActBurst, HammerStorm QueueOverflow, LLCThrash
+    BidirectFabric, BusTurn BusTurnaround, SeqStorm NTBurstFlush, FabChain
+    SharedChain. RMWStorm, ProdCons, CCDCross, SoakRetain bleiben.
+  - Log-Phasennamen: TwoLaneHi/Lo/SwHi/SwLo heissen jetzt SubChPairHi/Lo/SwHi/
+    SwLo, SeqStormInv heisst NTBurstFlushInv. Die Namensspalte aller Ausgaben
+    ist 15 Zeichen breit; dq_analysis.py ordnet die alten Namen frueherer
+    Logs zu.
+--------------------------------------------------------------------------------
 v0.10.6  -  Re-read der fehlerhaften Zelle
 --------------------------------------------------------------------------------
   - Bei jedem Fehler wird das betroffene Wort achtmal aus dem Cache geworfen

@@ -62,13 +62,34 @@ def read_log(path):
     return False, aborted, errors, logged
 
 
+# Names of logs written before the v0.10.7 renames, so that old and new logs
+# in one folder count the same test once.
+LEGACY_NAMES = {
+    "CacheEvict": "LLCEvict", "MaskWr": "PartialWrite",
+    "RdRdStr": "RdRdStress", "DepChain": "DependentChain",
+    "PtrChase": "PointerChase", "TLBStress": "TLBWalk",
+    "BitReversal": "AddrBitReverse", "WrWrStr": "WrWrStress",
+    "RowCycle": "SameBankCycle", "FAWStorm": "FourActWindow",
+    "ShareStorm": "FalseShare", "RefreshStr": "REFIBoundary",
+    "BankConfl": "FullRowConflict", "Random": "RandomData",
+    "LoadStep": "PMICLoadStep", "RowCross": "RowHopping",
+    "WriteStorm": "WriteFlood", "FabricFld": "FabricFlood",
+    "ActStorm": "ActBurst", "HammerStorm": "QueueOverflow",
+    "LLCThrash": "BidirectFabric", "BusTurn": "BusTurnaround",
+    "FabChain": "SharedChain",
+}
+
+
 def test_family(name):
     """Tests that log under a phase or variant name count as ONE test."""
-    for prefix, family in (("SSO", "SSOStorm"), ("TwoLane", "TwoLane"),
-                           ("SeqStorm", "SeqStorm")):
+    for prefix, family in (("SSO", "SSOToggle"),
+                           ("SubChPair", "SubChannelPair"),
+                           ("TwoLane", "SubChannelPair"),
+                           ("NTBurstFlush", "NTBurstFlush"),
+                           ("SeqStorm", "NTBurstFlush")):
         if name.startswith(prefix):
             return family
-    return name
+    return LEGACY_NAMES.get(name, name)
 
 
 def binom_tail(n, k, p):

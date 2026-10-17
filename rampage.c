@@ -55,7 +55,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.10.6"
+#define RAMPAGE_VERSION "0.10.7"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -144,8 +144,8 @@ static void *ram_alloc_buffer(size_t size)
      * setup) -- hence deliberately normal pages here, which work without
      * special rights. Consequence (D-07, see the comment at DRAM_ROW):
      * without huge pages virtual adjacency is not physical adjacency --
-     * affects the row/bank assumption of Hammer/HammerStorm/BankConfl/
-     * RowCross. */
+     * affects the row/bank assumption of Hammer/QueueOverflow/FullRowConflict/
+     * RowHopping. */
     void *p = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE,
                             PAGE_READWRITE);
     return p; /* NULL on failure, analogous to the mmap MAP_FAILED handling in the caller */
@@ -375,7 +375,7 @@ static void ram_set_thread_affinity(int cpu_id)
 /* v5.14: resets the affinity mask of the calling thread to ALL CPUs allowed
  * for the process. Needed for subthreads created from an already pinned
  * framework thread -- see the detailed rationale at
- * hammerstorm_aggressor(). */
+ * queueoverflow_aggressor(). */
 static void ram_clear_thread_affinity(void)
 {
     DWORD_PTR procmask = 0, sysmask = 0;
@@ -854,7 +854,7 @@ static void ram_set_thread_affinity(int cpu_id)
  * thread -- on Linux a thread created via pthread_create() inherits the
  * mask of the creating thread, so such a subthread would otherwise
  * inevitably end up on exactly the one CPU of its parent (see the rationale
- * at hammerstorm_aggressor()).
+ * at queueoverflow_aggressor()).
  * The mask is fetched from the main thread via sched_getaffinity(getpid())
  * instead of being assembled as bits 0..ncpus-1: the main thread is never
  * pinned (only the workers in thread_worker()), so it still carries the
@@ -1152,8 +1152,8 @@ static int ram_build_l3_map(RamL3Map *m)
 #define MODULO_X                20
 #define CACHE_LINE              64
 #define DRAM_ROW                4096    /* assumed DRAM row size in bytes   */
-/* D-07: DRAM_ROW-based row/bank adjacency (Hammer, HammerStorm, BankConfl,
- * RowCross) assumes that neighboring virtual addresses are also physically
+/* D-07: DRAM_ROW-based row/bank adjacency (Hammer, QueueOverflow, FullRowConflict,
+ * RowHopping) assumes that neighboring virtual addresses are also physically
  * neighboring cells. That only holds with huge pages -- requested on Linux
  * via madvise(MADV_HUGEPAGE) (see ram_alloc_buffer()), deliberately NOT set
  * on Windows (see the comment there, SeLockMemoryPrivilege). On Windows
@@ -1180,7 +1180,7 @@ static int ram_build_l3_map(RamL3Map *m)
  * but works inside that allocation with a much smaller, stable window
  * ("Testing Window Size (Mb)=1024" in both configs) and additionally varies
  * the block size there (1-512 MB depending on test type). Previously our
- * row/bank tests (Hammer, HammerStorm, BankConfl, RowCross) swept once
+ * row/bank tests (Hammer, QueueOverflow, FullRowConflict, RowHopping) swept once
  * completely through ctx->size - with a multi-GB thread buffer that means
  * every single row is only touched once for a fraction of a second before
  * the test moves on and never returns. But it is exactly the repetition
@@ -1205,7 +1205,7 @@ static int ram_build_l3_map(RamL3Map *m)
  * per individual window (which comes from spreading across passes). */
 #define STRESS_WINDOW_BYTES     (64UL * 1024 * 1024)
 
-/* RefreshStr needs a considerably smaller window than the others: the
+/* REFIBoundary needs a considerably smaller window than the others: the
  * targeted tREFI boundary waits (v0.6.2: about 10-23 us, see
  * compute_refresh_intervals() -- 32768/46707/65535 nCK converted with
  * 5600/6400 MT/s; the earlier "15-27 us" here dated from the time when
@@ -1217,7 +1217,7 @@ static int ram_build_l3_map(RamL3Map *m)
  * extra large region either. */
 #define REFRESH_WINDOW_BYTES    (4UL * 1024 * 1024)
 
-/* WrWrStr needs a larger window than the row tests: the test lives on the
+/* WrWrStress needs a larger window than the row tests: the test lives on the
  * DISTANCE between its four regions (tWRWR_SC/SD/DD differ by whether two
  * consecutive writes hit the same sub-channel, the same DIMM or different
  * ones). With STRESS_WINDOW_BYTES the four regions would only be 16 MiB
@@ -1360,8 +1360,8 @@ typedef struct {
  * resets g_stop to 0 before each new test (see the test loop further
  * below). An error therefore only stops the CURRENTLY RUNNING test, no
  * longer the entire rest of the run.
- * Background: it is precisely the leading, hardest tests (DepChain,
- * PtrChase, ...) that occasionally trigger errors which have nothing to do
+ * Background: it is precisely the leading, hardest tests (DependentChain,
+ * PointerChase, ...) that occasionally trigger errors which have nothing to do
  * with the actually faulty timings/settings -- the test that would have
  * uncovered the real cause never got its turn, because the whole run had
  * already been aborted before it.
@@ -1376,7 +1376,7 @@ static Error           g_errlog[MAX_ERRORS];
 static unsigned        g_errlog_idx = 0;
 static int             g_passes     = DEFAULT_PASSES;
 static int             g_test_secs  = DEFAULT_TEST_SECS;
-/* v0.7.3: actual worker thread count of the run. ShareStorm needs it to
+/* v0.7.3: actual worker thread count of the run. FalseShare needs it to
  * split the threads into groups of 8 lanes each (see there) -- ncpus alone
  * is not enough for that, since nthreads may differ from it. */
 static int             g_nthreads   = 0;
@@ -1385,7 +1385,7 @@ static int             g_nthreads   = 0;
  * it out of the main buffer that exists anyway instead of allocating their
  * own block -- next to a buffer that already holds ~90% of the free RAM,
  * every additional large allocation is exactly the pattern that triggered
- * the reclaim livelock freeze in DepChain/PtrChase (see the comment at
+ * the reclaim livelock freeze in DependentChain/PointerChase (see the comment at
  * feistel_permute()). The tests run strictly one after another, so the
  * region can safely be used by both. */
 static uint8_t        *g_buf        = NULL;
@@ -1453,7 +1453,7 @@ static int g_full_coverage = 0;
  * chunk on, the windowed tests visit g_size_scale window positions per
  * invocation and run g_size_scale x test_secs for it: every position keeps
  * the full test_secs of dwell (hardness per row unchanged), the coverage per
- * pass stays that of the reference. BitReversal and RdRdStr carry the scale
+ * pass stays that of the reference. AddrBitReverse and RdRdStress carry the scale
  * as well, their iteration time grows with the chunk (v0.8.4 note: 12-16 %
  * unverified time at 2x64 GiB). Everything else keeps test_secs. With
  * g_full_coverage on, the scale lengthens the walk instead, so the dwell
@@ -1483,7 +1483,7 @@ static int size_scale_for(size_t bufsize, int nthreads)
 static char g_timing_note[64] = "";
 
 /* -------------------------------------------------------------------------
- * RAM frequency detection for RefreshStr (v0.6.2)
+ * RAM frequency detection for REFIBoundary (v0.6.2)
  *
  * tREFI is programmed in hardware as nCK (memory clock cycles), not as a
  * time -- the real duration of a refresh interval therefore depends on the
@@ -1491,7 +1491,7 @@ static char g_timing_note[64] = "";
  *   tCK (ns) = 2000 / data rate(MT/s)      (MEMCLK = data rate/2, DDR is
  *                                            double pumped)
  *   time(ns) = nCK * tCK
- * Previously (up to v0.6.1) RefreshStr tested four fixed time values
+ * Previously (up to v0.6.1) REFIBoundary tested four fixed time values
  * (7.8-62.4us) that were not tied to any real nCK time axis -- the upper
  * value was thus outside what the tREFI register on AM5 (max. 65535) can
  * represent at all, the lower one fell short of the actual danger zone.
@@ -1588,7 +1588,7 @@ static int deadline_passed(const struct timespec *dl)
 }
 
 /* v0.6.2: busy wait instead of nanosleep() for the tREFI probing in
- * RefreshStr. nanosleep() is unusable for this magnitude (consistently
+ * REFIBoundary. nanosleep() is unusable for this magnitude (consistently
  * < 30us, see compute_refresh_intervals()) on both platforms: on Windows
  * winpthreads truncates to whole milliseconds (measured: a target < 1ms
  * returns after ~100ns, so effectively a no-op), on Linux the default timer
@@ -1690,10 +1690,10 @@ static inline uint64_t mix64(uint64_t x)
 /* -------------------------------------------------------------------------
  * Feistel-based bijection with cycle walking (v5.10)
  *
- * Replaces the malloc'ed Fisher-Yates perm[] array in DepChain/PtrChase (up
+ * Replaces the malloc'ed Fisher-Yates perm[] array in DependentChain/PointerChase (up
  * to 256 MiB per thread, see the v2.7 comment at MAX_WINDOW further below).
  * Root cause of a complete system freeze during an overnight run (user
- * report): DepChain/PtrChase are the only tests that need a separate heap
+ * report): DependentChain/PointerChase are the only tests that need a separate heap
  * block on top of the main buffer that already holds ~90% of the RAM --
  * with many threads (e.g. 32 on a 9950X3D) the first write access to perm[]
  * suddenly commits several GiB of fresh physical pages at once, while
@@ -1712,10 +1712,10 @@ static inline uint64_t mix64(uint64_t x)
  *
  * IMPORTANT for test hardness (see the detailed discussion with the user):
  * this changes ONLY HOW the permutation values are generated, NOT the test
- * logic itself. In DepChain the next visited address (`pos = actual`)
+ * logic itself. In DependentChain the next visited address (`pos = actual`)
  * depends exclusively on the value READ FROM MEMORY, not on this function
  * -- the hardness of the test (the address sequence lives in DRAM and is
- * unknown without a real read access) is completely unaffected. In PtrChase
+ * unknown without a real read access) is completely unaffected. In PointerChase
  * the index was a locally computable quantity anyway (perm[i], traversed
  * sequentially) -- its hardness always came purely from the scattering of
  * the addresses, not from a data dependency. What provably remains in
@@ -1795,7 +1795,7 @@ static inline int feistel_half_bits_for(uint64_t domain)
 /* Computes a fixed [offset, offset+size) subwindow inside ctx->buf/
  * ctx->size, derived once from ctx->seed (see the STRESS_WINDOW_BYTES
  * comment above). Row-aligned so that the row-based tests (Hammer,
- * BankConfl, RowCross) can compute cleanly in rows. Falls back to the
+ * FullRowConflict, RowHopping) can compute cleanly in rows. Falls back to the
  * complete buffer if that is smaller than the desired window (e.g. small
  * sandbox parameters). */
 static void compute_stress_window(const ThreadCtx *ctx, size_t window_bytes,
@@ -1930,9 +1930,9 @@ static void stress_window_begin(ThreadCtx *ctx, CoverWalk *cw,
 /* Likely cause + possible fix per test - a mirror of the README table "What
  * the test name reveals about an error", so that it no longer has to be
  * looked up manually. Exact string comparison (no prefix heuristic), since
- * e.g. "SSO" would otherwise wrongly match all four SSOStorm phases.
+ * e.g. "SSO" would otherwise wrongly match all four SSOToggle phases.
  * Sub-variants
- * (SeqStormInv, TwoLaneHi/Lo/SwHi/SwLo) are therefore listed explicitly
+ * (NTBurstFlushInv, SubChPairHi/Lo/SwHi/SwLo) are therefore listed explicitly
  * instead of derived via a prefix.
  *
  * The fix is split into 3 subcategories:
@@ -1952,16 +1952,16 @@ typedef struct {
 } DiagEntry;
 
 static const DiagEntry DIAGNOSIS[] = {
-    { "DepChain",     "Latency marginal",
+    { "DependentChain",     "Latency marginal",
                        "tCL +2 / tRCD +2",
                        "VDD(Q) +0.02V", "" },
-    { "PtrChase",     "Latency marginal",
+    { "PointerChase",     "Latency marginal",
                        "tCL +2 / tRCD +2",
                        "VDD(Q) +0.02V", "" },
-    /* v0.8.0: SSOStorm logs the name of the active pattern phase instead of
+    /* v0.8.0: SSOToggle logs the name of the active pattern phase instead of
      * the test name -- the four patterns indicate different causes
      * (switching current vs. crosstalk vs. DBI threshold). Same approach as
-     * with TwoLaneHi/Lo and SeqStormInv. */
+     * with SubChPairHi/Lo and NTBurstFlushInv. */
     { "SSOSolid",     "Signal integrity - all DQ lines switching simultaneously (SSO)",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
@@ -1978,7 +1978,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
                        "" },
-    { "LoadStep",     "Voltage droop under load transients - regulator cannot follow",
+    { "PMICLoadStep",     "Voltage droop under load transients - regulator cannot follow",
                        "",
                        "VDD/VDDQ +0.02V",
                        "Raise VDDIO slightly; note the PMIC voltage lock on some kits" },
@@ -1988,7 +1988,7 @@ static const DiagEntry DIAGNOSIS[] = {
      * order, so the CA bus and the interleave decode are what is under
      * stress; the high activate rate is a side effect and stays as the
      * secondary suggestion. */
-    { "BitReversal",  "Address-bit error, dual-channel interleave issue",
+    { "AddrBitReverse",  "Address-bit error, dual-channel interleave issue",
                        "tCL +2 / tRCD +2; against the activate rate tRRD_S/tRRD_L +2, tFAW +8",
                        "VDDIO +0.02V, VDD(Q) +0.02V",
                        "" },
@@ -2001,33 +2001,33 @@ static const DiagEntry DIAGNOSIS[] = {
     { "RMWStorm",     "Read-modify-write on the same line - turnaround and write recovery",
                        "tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2",
                        "VDD(Q) +0.02V", "" },
-    /* v0.9.3: the whole activate family (FAWStorm, BankConfl, RowCross,
-     * ActStorm, HammerStorm, RowCycle) now carries the temperature hint.
+    /* v0.9.3: the whole activate family (FourActWindow, FullRowConflict, RowHopping,
+     * ActBurst, QueueOverflow, SameBankCycle) now carries the temperature hint.
      * Charge restore and sense-amp settling are temperature dependent on all
-     * of them; previously only RowCycle said so. */
-    { "HammerStorm",  "IMC command-queue overflow",
+     * of them; previously only SameBankCycle said so. */
+    { "QueueOverflow",  "IMC command-queue overflow",
                        "tRRD_S/tRRD_L +2 and tFAW +8",
                        "", "Lower RAM temperature (airflow)" },
-    { "CacheEvict",   "Write-back timing issue",
+    { "LLCEvict",   "Write-back timing issue",
                        "tWTR_S +2 / tWTR_L +2",
                        "VDD(Q) +0.02V / VDDP +0.02V", "" },
-    { "WriteStorm",   "IMC write-queue overflow under sustained write pressure",
+    { "WriteFlood",   "IMC write-queue overflow under sustained write pressure",
                        "tWR +6, tCCDL_WR +4",
                        "", "" },
-    { "FabricFld",    "FCLK marginal - Fabric unstable/in error correction",
+    { "FabricFlood",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
     { "ProdCons",     "FCLK marginal - Fabric unstable/in error correction",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
-    { "FabChain",     "FCLK marginal - retry capacity exceeded",
+    { "SharedChain",     "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
-    { "LLCThrash",    "FCLK marginal - retry capacity exceeded",
+    { "BidirectFabric",    "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
                        "FCLK -33 MHz; reduce PBO/CO" },
-    { "ShareStorm",   "FCLK marginal - retry capacity exceeded",
+    { "FalseShare",   "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
     /* v0.8.1: CCDCross only applies to multi-CCD CPUs and exercises the
@@ -2042,17 +2042,17 @@ static const DiagEntry DIAGNOSIS[] = {
                        "",
                        "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
                        "FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO" },
-    { "FAWStorm",     "Row-activate rate too high - activate window violated",
+    { "FourActWindow",     "Row-activate rate too high - activate window violated",
                        "tFAW +8, tRRD_S/tRRD_L +2, tRC +1",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     /* v0.9.3: tCCDL_WR2 added. It is the write-to-write spacing inside one
      * bank group for the second and every further masked write -- exactly
      * the pattern this test produces, and the only one of the three
      * tCCDL_* parameters that the plain write tests do not already cover. */
-    { "MaskWr",       "Partial-write path - byte masking / on-die-ECC read-modify-write",
+    { "PartialWrite",       "Partial-write path - byte masking / on-die-ECC read-modify-write",
                        "tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR2 +4",
                        "VDD(Q) +0.02V", "" },
-    /* v0.9.3: tRFC added on both retention tests, and VDD on RefreshStr
+    /* v0.9.3: tRFC added on both retention tests, and VDD on REFIBoundary
      * (SoakRetain already had it). Too long a tREFI and too short a tRFC
      * produce the same signature -- in the first case the cell is refreshed
      * too late, in the second the refresh is cut off before the charge is
@@ -2061,38 +2061,38 @@ static const DiagEntry DIAGNOSIS[] = {
      * is charged to VDD, so a higher VDD is a larger charge packet and a
      * longer time until the sense amp can no longer tell it apart from a
      * zero. */
-    { "RefreshStr",   "Retention (temperature-dependent)",
+    { "REFIBoundary",   "Retention (temperature-dependent)",
                        "tREFI -5000, tRFC +15",
                        "VDD +0.02V", "Lower RAM temperature (airflow)" },
-    /* v0.8.1: SoakRetain hits the same axis as RefreshStr, but on the second
-     * scale. An error here with RefreshStr clean means: the refresh windows
+    /* v0.8.1: SoakRetain hits the same axis as REFIBoundary, but on the second
+     * scale. An error here with REFIBoundary clean means: the refresh windows
      * are fine, tREFI is merely stretched too far overall -- hence a
      * considerably larger tREFI step than there. */
     { "SoakRetain",   "Retention over seconds - tREFI stretched too far for weak cells",
                        "tREFI -10000 (or back to 32768), tRFC +15",
                        "VDD +0.02V", "Lower RAM temperature (airflow)" },
-    { "BusTurn",      "Bus collision on direction switch",
+    { "BusTurnaround",      "Bus collision on direction switch",
                        "tRDWR / tWRRD +2",
                        "", "" },
-    { "RdRdStr",      "Bus collision on tightly consecutive reads (sub-channel/rank switch)",
+    { "RdRdStress",      "Bus collision on tightly consecutive reads (sub-channel/rank switch)",
                        "tRDRD_SC/SCL/SD/DD +1, tCCDL +4",
                        "", "" },
-    { "WrWrStr",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
+    { "WrWrStress",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
                        "tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4",
                        "", "" },
-    { "BankConfl",    "Precharge/activate cycle too short under repeated access to the same bank",
+    { "FullRowConflict",    "Precharge/activate cycle too short under repeated access to the same bank",
                        "tRP/tRAS +1 and tRC +1/2",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
-    { "TLBStress",    "General data corruption under combined page-walk + data access",
+    { "TLBWalk",    "General data corruption under combined page-walk + data access",
                        "tCL +2, tRCD/tRP +2",
                        "VDD(Q) +0.02V", "" },
-    { "SeqStorm",     "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
+    { "NTBurstFlush",     "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
                        "tRFC +15",
                        "", "" },
-    { "SeqStormInv",  "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
+    { "NTBurstFlushInv",  "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
                        "tRFC +15",
                        "", "" },
-    { "RowCross",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
+    { "RowHopping",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
                        "tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     /* v0.9.3: the old suggestion "Align sub-channel timings" was not
@@ -2106,29 +2106,29 @@ static const DiagEntry DIAGNOSIS[] = {
      * The DQ analysis resolves the rest: everything inside one byte lane
      * means one device or one pin and no timing will fix it, spread over all
      * four lanes means a genuine timing/voltage marginal. */
-    { "TwoLaneHi",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+    { "SubChPairHi",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
-    { "TwoLaneLo",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+    { "SubChPairLo",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
-    { "TwoLaneSwHi",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+    { "SubChPairSwHi",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
-    { "TwoLaneSwLo",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
+    { "SubChPairSwLo",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
                        "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
-    { "ActStorm",     "Row cycle marginal in one bank - sense amp/charge restore under maximum activate rate",
+    { "ActBurst",     "Row cycle marginal in one bank - sense amp/charge restore under maximum activate rate",
                        "tRP +2, tRAS +2, tRC +2",
                        "Slightly raise VPP/VDD", "Lower RAM temperature (airflow)" },
-    { "Random",       "General data corruption, broad timing spectrum",
+    { "RandomData",       "General data corruption, broad timing spectrum",
                        "Loosen primary timings and retest individual tests",
                        "Slightly raise VDD/VDDQ", "" },
-    { "RowCycle",     "Row cycle within one bank too short - precharge/activate on measured same-bank addresses",
+    { "SameBankCycle",     "Row cycle within one bank too short - precharge/activate on measured same-bank addresses",
                        "tRP +2, tRAS +2 (tRC follows), tRCD +2",
                        "VDD +0.02V, VPP +0.02V", "Lower RAM temperature (airflow)" },
 };
@@ -2195,10 +2195,10 @@ static void format_speed_de_csv(double gbps, char *out, size_t outsz)
  * keep up their load, see below); that does not matter for the question
  * asked, since a stored error stays stored whatever the bus does.
  *
- * Partial-line writes known so far: MaskWr, RMWStorm, ShareStorm, and
- * WrWrStr (8-byte cacheable stores). On a tester's 8700F the same fault came
- * out of WrWrStr once as 8/0/0 and once as 0/8/0 -- the RFO bake-in seen on
- * real hardware. CacheEvict writes whole lines, its "same wrong" is a stored
+ * Partial-line writes known so far: PartialWrite, RMWStorm, FalseShare, and
+ * WrWrStress (8-byte cacheable stores). On a tester's 8700F the same fault came
+ * out of WrWrStress once as 8/0/0 and once as 0/8/0 -- the RFO bake-in seen on
+ * real hardware. LLCEvict writes whole lines, its "same wrong" is a stored
  * error. The other tests are not audited for this, so the result stays a
  * count and carries no verdict.
  *
@@ -2206,7 +2206,7 @@ static void format_speed_de_csv(double gbps, char *out, size_t outsz)
  * the other threads keep up their load meanwhile. The test stops at its first
  * error anyway, hence nothing before that error behaves differently from a
  * build without the re-read. Callers pass the address only where no other thread can
- * write the word (ShareStorm: every thread owns its lane; FabChain: the
+ * write the word (FalseShare: every thread owns its lane; SharedChain: the
  * shared pattern is fixed for the process lifetime). ProdCons and CCDCross
  * pass none -- their expected value is reconstructed and another thread
  * keeps producing into the slot. */
@@ -2268,7 +2268,7 @@ static void log_error_core(int tid, const char *name, uint64_t off,
 
     if (g_logfile) {
         fprintf(g_logfile,
-                "ERROR  T%-2d  %-12s  offset=0x%016" PRIx64
+                "ERROR  T%-2d  %-15s  offset=0x%016" PRIx64
                 "  exp%s=0x%016" PRIx64 "  got=0x%016" PRIx64 "%s\n",
                 tid, name, off, recon ? "~" : "", exp, got, rrbuf);
         fflush(g_logfile);
@@ -2331,7 +2331,7 @@ static void log_error_core(int tid, const char *name, uint64_t off,
         fflush(stderr);
 
         if (g_logfile) {
-            fprintf(g_logfile, "FAIL   T%-2d  %-12s  offset=0x%016" PRIx64
+            fprintf(g_logfile, "FAIL   T%-2d  %-15s  offset=0x%016" PRIx64
                     "  exp%s=0x%016" PRIx64 "  got=0x%016" PRIx64
                     "%s  time=%s\n"
                     "       Suspected cause: %s\n"
@@ -2444,9 +2444,11 @@ static int dq_usable(const Error *e)
 static const char *dq_test_family(const char *name)
 {
     if (!name)                             return "?";
-    if (strncmp(name, "SSO", 3) == 0)      return "SSOStorm";
-    if (strncmp(name, "TwoLane", 7) == 0)  return "TwoLane";
-    if (strncmp(name, "SeqStorm", 8) == 0) return "SeqStorm";
+    if (strncmp(name, "SSO", 3) == 0)      return "SSOToggle";
+    if (strncmp(name, "SubChPair", 9) == 0) return "SubChannelPair";
+    if (strncmp(name, "TwoLane", 7) == 0)   return "SubChannelPair";  /* pre-v0.10.7 logs */
+    if (strncmp(name, "NTBurstFlush", 12) == 0) return "NTBurstFlush";
+    if (strncmp(name, "SeqStorm", 8) == 0)  return "NTBurstFlush";   /* pre-v0.10.7 logs */
     return name;
 }
 
@@ -2631,7 +2633,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
      * misread, the receiver inverts a byte that was meant to stay as it
      * is -- eight flips at once, all in one lane, and not a crosstalk or
      * timing shape. Measured on a tester's 8700F on 07.09.2026:
-     * one of eight errors, and it appeared under SSOStorm, whose patterns
+     * one of eight errors, and it appeared under SSOToggle, whose patterns
      * sit on exactly that decision threshold (four 1s per byte) since
      * v0.8.16. Only reported when it occurs; a random byte hits 0xFF with
      * probability 1/256, so a single occurrence is a hint, not proof. */
@@ -2720,7 +2722,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
             }
             if (flips > 3)
                 snprintf(row + pos, sizeof(row) - pos, ", +%u more", flips - 3);
-            dq_print(log, "    %s  %-12s  %s%s\n",
+            dq_print(log, "    %s  %-15s  %s%s\n",
                           listed++ ? "             " : "Per error   :",
                           e->test_name ? e->test_name : "?", row, rrtxt);
         }
@@ -3067,11 +3069,11 @@ static void print_progress(int pass, int total_passes, const char *test,
     printf("\r  Pass %d/%d  [", pass, total_passes);
     for (int i = 0; i < PROGRESS_BAR_WIDTH; i++) putchar(i < bar ? '#' : '.');
     if (aborted) {
-        printf("] %s%3d%%%s  %-11s  %-8s  Errors: %s%"PRIu64"%s   Throughput: %6.1f GB/s" COL_CLEAR_EOL "\n",
+        printf("] %s%3d%%%s  %-15s  %-8s  Errors: %s%"PRIu64"%s   Throughput: %6.1f GB/s" COL_CLEAR_EOL "\n",
                COL_RED, pct, COL_RESET, test, "ABORTED",
                COL_RED, test_errors, COL_RESET, gbps);
     } else {
-        printf("] %3d%%  %-11s  %3ds left  Errors: %s%"PRIu64"%s   Throughput: %6.1f GB/s" COL_CLEAR_EOL,
+        printf("] %3d%%  %-15s  %3ds left  Errors: %s%"PRIu64"%s   Throughput: %6.1f GB/s" COL_CLEAR_EOL,
                pct, test, remaining,
                test_errors ? COL_RED : COL_GREEN, test_errors, COL_RESET, gbps);
     }
@@ -3133,7 +3135,7 @@ static void print_progress(int pass, int total_passes, const char *test,
  *     rank, about a third were real bank partners and two thirds noise.
  *   - If fewer than two candidates clear the level, the old rank-based
  *     selection is returned unchanged. Never worse than before, and callers
- *     that need at least two entries (RowCycle) keep running.
+ *     that need at least two entries (SameBankCycle) keep running.
  * If the measurement finds nothing usable (emulation, VM, extreme foreign
  * load), the selection at worst yields a random set of addresses -- which is
  * exactly what the guessed stride already yielded before. A regression is
@@ -3155,7 +3157,7 @@ static void print_progress(int pass, int total_passes, const char *test,
  * 150 s of test time.
  * Deliberately a mutex, not a barrier: a barrier waits for a participant
  * count, and exactly that has already gone wrong once (see the comment at
- * test_sharingstorm()). A mutex cannot deadlock on a miscounted thread. */
+ * test_falseshare()). A mutex cannot deadlock on a miscounted thread. */
 static pthread_mutex_t g_bankset_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Second half of the same problem: serialising alone was not enough
@@ -3166,7 +3168,7 @@ static pthread_mutex_t g_bankset_lock = PTHREAD_MUTEX_INITIALIZER;
  * right next to g_bytes_done.
  * The wait has a timeout and is NOT a pthread_barrier: a barrier blocks
  * forever on a wrong participant count, and that has already happened once
- * (see the comment at test_sharingstorm()). Here a miscount costs at most
+ * (see the comment at test_falseshare()). Here a miscount costs at most
  * BANKSET_GATE_MS, after which everyone simply carries on. */
 static volatile int g_bankset_gate = 0;
 #define BANKSET_GATE_MS  2000
@@ -3241,7 +3243,7 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
 
     /* Choose candidate pages scattered over the window (not the first ncand),
      * but GUARANTEED FREE OF DUPLICATES, via the same Feistel bijection as
-     * DepChain/PtrChase.
+     * DependentChain/PointerChase.
      *
      * A simple scattering via mix64() % pages was a real bug here and not a
      * blemish: with 768 draws from a few thousand pages, duplicates are
@@ -3351,8 +3353,8 @@ static int bankset_discover(uint8_t *win, size_t win_size, uint8_t *base,
  * TEST FUNCTIONS
  * ========================================================================= */
 
-/* --- 1. Random ------------------------------------------------------------ */
-static uint64_t test_random(ThreadCtx *ctx)
+/* --- 1. RandomData ------------------------------------------------------------ */
+static uint64_t test_randomdata(ThreadCtx *ctx)
 {
     uint64_t *p = (uint64_t *)ctx->buf;
     size_t    n = ctx->size / sizeof(uint64_t);
@@ -3388,7 +3390,7 @@ static uint64_t test_random(ThreadCtx *ctx)
             }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
-                log_error(ctx->thread_id, "Random", i*8, exp, p[i], &p[i]);
+                log_error(ctx->thread_id, "RandomData", i*8, exp, p[i], &p[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -3403,7 +3405,7 @@ random_done:;
     return err;
 }
 
-/* --- 6. ActStorm (up to v0.9.2: "Hammer") ---------------------------------
+/* --- 6. ActBurst (up to v0.9.2: "Hammer") ---------------------------------
  * Maximum activate/precharge load on ONE measured bank, plus verification of
  * the cells sitting in exactly that bank.
  *
@@ -3434,9 +3436,9 @@ random_done:;
  * pounded. Stresses tRC/tRP/tRAS at the highest repetition rate the suite
  * reaches on one bank.
  *
- * Distinction from RowCycle (11), which uses the same search: RowCycle
+ * Distinction from SameBankCycle (11), which uses the same search: SameBankCycle
  * rotates through its whole set and verifies on every round -- timing focus,
- * many rows, few pulses each. ActStorm stays on ONE row pair and drives the
+ * many rows, few pulses each. ActBurst stays on ONE row pair and drives the
  * activation rate there to the maximum, then checks the neighbours in the
  * bank. Sense-amp and charge-restore focus, one row pair, many pulses.
  *
@@ -3448,7 +3450,7 @@ random_done:;
  *
  * Bandwidth is low by construction (1.8 GB/s against 5.2 GB/s of the old
  * Hammer): the verification area is deliberately small and targeted instead
- * of large and ineffective. As with FAWStorm, RowCycle and RefreshStr the
+ * of large and ineffective. As with FourActWindow, SameBankCycle and REFIBoundary the
  * figure of merit is the activation rate, not GB/s.
  * ---------------------------------------------------------------------- */
 
@@ -3457,9 +3459,9 @@ random_done:;
  * pair per search would already keep the measurement below a tenth of the
  * time. Several pairs push it further down and, more importantly, give every
  * line of the set its turn as an aggressor and as a victim. */
-#define ACTSTORM_PAIRS   6
+#define ACTBURST_PAIRS   6
 
-static uint64_t test_actstorm(ThreadCtx *ctx)
+static uint64_t test_actburst(ThreadCtx *ctx)
 {
     /* Window kept from the old Hammer (v5.0): the search runs inside it, and
      * a smaller window means the bank sets of successive iterations lie
@@ -3520,11 +3522,11 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
          * has nothing to do -- do not spin, leave. */
         if (nset < 3) {
             __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-            goto actstorm_done;
+            goto actburst_done;
         }
 
-        for (int pair = 0; pair < ACTSTORM_PAIRS && !g_stop; pair++) {
-            int a1 = (int)((iter * ACTSTORM_PAIRS + (uint64_t)pair) % (uint64_t)nset);
+        for (int pair = 0; pair < ACTBURST_PAIRS && !g_stop; pair++) {
+            int a1 = (int)((iter * ACTBURST_PAIRS + (uint64_t)pair) % (uint64_t)nset);
             int a2 = (a1 + 1) % nset;
             volatile uint64_t *agg1 = (volatile uint64_t *)set[a1];
             volatile uint64_t *agg2 = (volatile uint64_t *)set[a2];
@@ -3562,7 +3564,7 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
                     bytes_iter += 2ULL * CACHE_LINE * (uint64_t)h;
                     __atomic_fetch_add(&g_bytes_done, bytes_iter,
                                        __ATOMIC_RELAXED);
-                    goto actstorm_done;
+                    goto actburst_done;
                 }
                 _mm_clflush((void *)agg1);
                 _mm_clflush((void *)agg2);
@@ -3580,7 +3582,7 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
                 for (size_t w = 0; w < CL_WORDS; w++) {
                     uint64_t got = line[w];
                     if (got != vict_pat) {
-                        log_error(ctx->thread_id, "ActStorm",
+                        log_error(ctx->thread_id, "ActBurst",
                                   (uint64_t)(set[k] - ctx->buf) + w * 8,
                                   vict_pat, got,
                                   &line[w]);
@@ -3595,7 +3597,7 @@ static uint64_t test_actstorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-actstorm_done:;
+actburst_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
@@ -3625,7 +3627,7 @@ actstorm_done:;
 /* phase 0-2: solid patterns, inverted depending on row parity -> adjacent
  * written rows carry the inverse of each other. phase 3: the earlier
  * address pattern. */
-static inline uint64_t rowcross_word(uint64_t seed, size_t r, size_t i,
+static inline uint64_t rowhopping_word(uint64_t seed, size_t r, size_t i,
                                      int phase)
 {
     uint64_t v;
@@ -3638,7 +3640,7 @@ static inline uint64_t rowcross_word(uint64_t seed, size_t r, size_t i,
     }
     return ((r >> 1) & 1) ? ~v : v;
 }
-static uint64_t test_rowcross(ThreadCtx *ctx)
+static uint64_t test_rowhopping(ThreadCtx *ctx)
 {
     /* v5.0: fixed window instead of a sweep through ctx->size, see the
      * STRESS_WINDOW_BYTES comment. */
@@ -3687,14 +3689,14 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
              * probe), hence unmasked as in the model. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto rowcross_done;
+                goto rowhopping_done;
             }
             uint64_t *wr = p + r       * words_per_row;
             uint64_t *rd = p + (r+gap) * words_per_row;
 
             /* Write row r */
             for (size_t i = 0; i < words_per_row; i++)
-                wr[i] = rowcross_word(seed, r, i, phase);
+                wr[i] = rowhopping_word(seed, r, i, phase);
             _mm_mfence();
             /* Evict the write row as well: without this the 4 KiB stay in the
              * cache, the row is never really closed and the following access
@@ -3713,7 +3715,7 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
 
         /* Phase 2: verify what was written -- COLUMN-WISE.
          *
-         * Same rationale as in BankConfl: reading row-wise sequentially,
+         * Same rationale as in FullRowConflict: reading row-wise sequentially,
          * only 1 out of 64 cache lines read followed an activate, the rest
          * were prefetch-covered row hits. A transient tRCD read error thus
          * had only 1/64 of the opportunities. In column order every access
@@ -3730,14 +3732,14 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
                         deadline_passed(&ctx->deadline)) {
                         __atomic_fetch_add(&g_bytes_done, bytes_iter,
                                            __ATOMIC_RELAXED);
-                        goto rowcross_done;
+                        goto rowhopping_done;
                     }
                     uint64_t *wr = p + r * words_per_row + ln * CL_WORDS;
                     for (size_t w = 0; w < CL_WORDS; w++) {
                         size_t   i   = ln * CL_WORDS + w;
-                        uint64_t exp = rowcross_word(seed, r, i, phase);
+                        uint64_t exp = rowhopping_word(seed, r, i, phase);
                         if (wr[w] != exp) {
-                            log_error(ctx->thread_id, "RowCross",
+                            log_error(ctx->thread_id, "RowHopping",
                                       (uint64_t)((uint8_t*)(wr + w) - ctx->buf),
                                       exp, wr[w],
                                       &wr[w]);
@@ -3753,7 +3755,7 @@ static uint64_t test_rowcross(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-rowcross_done:;
+rowhopping_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
@@ -3765,7 +3767,7 @@ rowcross_done:;
  * Maximum throughput pressure on the IMC - stresses tRFC, tREFI and the
  * write buffer of the IMC. NT stores force all data into DRAM immediately.
  * ---------------------------------------------------------------------- */
-static uint64_t test_seqstorm(ThreadCtx *ctx)
+static uint64_t test_ntburstflush(ThreadCtx *ctx)
 {
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t *p   = (uint64_t *)ctx->buf;
@@ -3780,11 +3782,11 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
         /* Non-temporal sequential write — bypasses cache entirely */
         for (i = 0; i < n; i++) {
             /* C-11: mid-loop deadline check, masked (0xFFFF) as in
-             * test_random - a single step is only one 8-byte word. */
+             * test_randomdata - a single step is only one 8-byte word. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto seqstorm_done;
+                goto ntburstflush_done;
             }
             uint64_t val = xorshift64(&s);
             _mm_stream_si64((long long*)(p + i), (long long)val);
@@ -3807,11 +3809,11 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto seqstorm_done;
+                goto ntburstflush_done;
             }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
-                log_error(ctx->thread_id, "SeqStorm", i*8, exp, p[i], &p[i]);
+                log_error(ctx->thread_id, "NTBurstFlush", i*8, exp, p[i], &p[i]);
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
@@ -3824,7 +3826,7 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto seqstorm_done;
+                    goto ntburstflush_done;
                 }
                 uint64_t val = ~xorshift64(&s);
                 _mm_stream_si64((long long*)(p + i), (long long)val);
@@ -3838,11 +3840,11 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto seqstorm_done;
+                    goto ntburstflush_done;
                 }
                 uint64_t exp = ~xorshift64(&s);
                 if (p[i] != exp) {
-                    log_error(ctx->thread_id, "SeqStormInv", i*8, exp, p[i], &p[i]);
+                    log_error(ctx->thread_id, "NTBurstFlushInv", i*8, exp, p[i], &p[i]);
                     err++;
                 }
                 bytes_iter += sizeof(uint64_t);
@@ -3853,7 +3855,7 @@ static uint64_t test_seqstorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-seqstorm_done:;
+ntburstflush_done:;
 
     ctx->errors += err;
     return err;
@@ -3866,7 +3868,7 @@ seqstorm_done:;
  * sub-channels). Uncovers errors that only appear under simultaneous load
  * on both channels.
  * ---------------------------------------------------------------------- */
-static uint64_t test_twolane(ThreadCtx *ctx)
+static uint64_t test_subchannelpair(ThreadCtx *ctx)
 {
     size_t    half = ctx->size / 2;
     uint64_t *lo   = (uint64_t *)ctx->buf;
@@ -3888,7 +3890,7 @@ static uint64_t test_twolane(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto twolane_done;
+                goto subchannelpair_done;
             }
             lo[i] = xorshift64(&sl);
             hi[i] = xorshift64(&sh);
@@ -3902,18 +3904,18 @@ static uint64_t test_twolane(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto twolane_done;
+                goto subchannelpair_done;
             }
             uint64_t exp_lo = xorshift64(&sl);
             uint64_t exp_hi = xorshift64(&sh);
             if (lo[i] != exp_lo) {
-                log_error(ctx->thread_id, "TwoLaneLo",
+                log_error(ctx->thread_id, "SubChPairLo",
                           (uint64_t)i*8, exp_lo, lo[i],
                           &lo[i]);
                 err++;
             }
             if (hi[i] != exp_hi) {
-                log_error(ctx->thread_id, "TwoLaneHi",
+                log_error(ctx->thread_id, "SubChPairHi",
                           (uint64_t)(half + i*8), exp_hi, hi[i],
                           &hi[i]);
                 err++;
@@ -3928,7 +3930,7 @@ static uint64_t test_twolane(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto twolane_done;
+                    goto subchannelpair_done;
                 }
                 lo[i] = xorshift64(&sl);
                 hi[i] = xorshift64(&sh);
@@ -3941,18 +3943,18 @@ static uint64_t test_twolane(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto twolane_done;
+                    goto subchannelpair_done;
                 }
                 uint64_t exp_lo = xorshift64(&sl);
                 uint64_t exp_hi = xorshift64(&sh);
                 if (lo[i] != exp_lo) {
-                    log_error(ctx->thread_id, "TwoLaneSwLo",
+                    log_error(ctx->thread_id, "SubChPairSwLo",
                               (uint64_t)i*8, exp_lo, lo[i],
                               &lo[i]);
                     err++;
                 }
                 if (hi[i] != exp_hi) {
-                    log_error(ctx->thread_id, "TwoLaneSwHi",
+                    log_error(ctx->thread_id, "SubChPairSwHi",
                               (uint64_t)(half + i*8), exp_hi, hi[i],
                               &hi[i]);
                     err++;
@@ -3965,14 +3967,14 @@ static uint64_t test_twolane(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-twolane_done:;
+subchannelpair_done:;
 
     ctx->errors += err;
     return err;
 }
 
 
-/* --- 12. HammerStorm ------------------------------------------------------
+/* --- 12. QueueOverflow ------------------------------------------------------
  * Combines row hammer with simultaneous random writes on the same buffer.
  * One subthread hammers aggressor rows, the other writes random data into
  * the rest of the buffer at the same time and verifies afterwards.
@@ -4020,7 +4022,7 @@ typedef struct {
     int       stop;          /* local stop flag for subthread              */
 } HammerSubCtx;
 
-static void *hammerstorm_aggressor(void *arg)
+static void *queueoverflow_aggressor(void *arg)
 {
     HammerSubCtx *h    = (HammerSubCtx *)arg;
     size_t        rows = h->size / DRAM_ROW;
@@ -4075,7 +4077,7 @@ static void *hammerstorm_aggressor(void *arg)
     return NULL;
 }
 
-static uint64_t test_hammerstorm(ThreadCtx *ctx)
+static uint64_t test_queueoverflow(ThreadCtx *ctx)
 {
     uint64_t *p    = (uint64_t *)ctx->buf;
     size_t    n    = ctx->size / sizeof(uint64_t);
@@ -4084,7 +4086,7 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
     /* Aggressor subthread operates on the upper quarter of our buffer.
      * v5.0: additionally capped to STRESS_WINDOW_BYTES within that
      * quarter (fixed offset for the whole call, derived from ctx->seed) -
-     * same reasoning as test_rowhammer: without the cap, HammerStorm's
+     * same reasoning as test_rowhammer: without the cap, QueueOverflow's
      * aggressor rotates through millions of rows once each instead of
      * hammering the same rows repeatedly. NOT for disturbance/bitflip
      * purposes (see header comment above, D-06) - a tight, repeated window
@@ -4175,7 +4177,7 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
     }
 
     pthread_t agg_tid;
-    pthread_create(&agg_tid, NULL, hammerstorm_aggressor, &hctx);
+    pthread_create(&agg_tid, NULL, queueoverflow_aggressor, &hctx);
 
     /* Main thread: write + verify the lower 75% while aggressor hammers */
     size_t n_victim = (ctx->size * 3 / 4) / sizeof(uint64_t);
@@ -4204,7 +4206,7 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto hammerstorm_done;
+                goto queueoverflow_done;
             }
             p[i] = xorshift64(&s);
             bytes_iter += sizeof(uint64_t);
@@ -4218,11 +4220,11 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto hammerstorm_done;
+                goto queueoverflow_done;
             }
             uint64_t exp = xorshift64(&s);
             if (p[i] != exp) {
-                log_error(ctx->thread_id, "HammerStorm",
+                log_error(ctx->thread_id, "QueueOverflow",
                           (uint64_t)i * 8, exp, p[i],
                           &p[i]);
                 err++;
@@ -4237,7 +4239,7 @@ static uint64_t test_hammerstorm(ThreadCtx *ctx)
          * iteration). */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-hammerstorm_done:
+queueoverflow_done:
 
     hctx.stop = 1;
     pthread_join(agg_tid, NULL);
@@ -4247,7 +4249,7 @@ hammerstorm_done:
     return err;
 }
 
-/* --- 13. CacheEvict --------------------------------------------------------
+/* --- 13. LLCEvict --------------------------------------------------------
  * Writes more data than the LLC can hold, without an explicit clflush.
  * The cache evicts itself by exceeding its capacity. This gives the IMC
  * organic, unpredictable write-back bursts at undefined points in time -
@@ -4264,7 +4266,7 @@ hammerstorm_done:
  * compute_stress_window() counterpart at the row-based tests for the same
  * thought.
  * ---------------------------------------------------------------------- */
-static uint64_t test_cacheevict(ThreadCtx *ctx)
+static uint64_t test_llcevict(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -4291,7 +4293,7 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto cacheevict_done;
+                goto llcevict_done;
             }
             winA[i] = xorshift64(&s);
             bytes_iter += sizeof(uint64_t);
@@ -4303,7 +4305,7 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto cacheevict_done;
+                goto llcevict_done;
             }
             winB[i] = xorshift64(&s);
             bytes_iter += sizeof(uint64_t);
@@ -4319,11 +4321,11 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto cacheevict_done;
+                goto llcevict_done;
             }
             uint64_t exp = xorshift64(&s);
             if (winA[i] != exp) {
-                log_error(ctx->thread_id, "CacheEvict",
+                log_error(ctx->thread_id, "LLCEvict",
                           (uint64_t)i * 8, exp, winA[i],
                           &winA[i]);
                 err++;
@@ -4339,7 +4341,7 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto cacheevict_done;
+                    goto llcevict_done;
                 }
                 winA[i] = xorshift64(&s);   /* evicts B back to DRAM */
                 bytes_iter += sizeof(uint64_t);
@@ -4352,11 +4354,11 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto cacheevict_done;
+                    goto llcevict_done;
                 }
                 uint64_t exp = xorshift64(&s);
                 if (winB[i] != exp) {
-                    log_error(ctx->thread_id, "CacheEvict",
+                    log_error(ctx->thread_id, "LLCEvict",
                               (uint64_t)(half + i) * 8, exp, winB[i],
                               &winB[i]);
                     err++;
@@ -4369,13 +4371,13 @@ static uint64_t test_cacheevict(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-cacheevict_done:;
+llcevict_done:;
 
     ctx->errors += err;
     return err;
 }
 
-/* --- 14. RefreshStress -----------------------------------------------------
+/* --- 14. REFIBoundary -----------------------------------------------------
  * Stresses the DRAM refresh mechanism deliberately.
  * Strategy: fill the buffer, then busy-wait at three real tREFI thresholds
  * (30000/50000/65535 nCK, converted via the detected or entered memory
@@ -4389,7 +4391,7 @@ cacheevict_done:;
  * the probability that a weak cell is caught in the wrong state when the
  * refresh fails to arrive.
  * ---------------------------------------------------------------------- */
-static uint64_t test_refreshstress(ThreadCtx *ctx)
+static uint64_t test_refiboundary(ThreadCtx *ctx)
 {
     /* v5.0: REFRESH_WINDOW_BYTES instead of ctx->size - see the comment at
      * the constant. Without the cap, memset()/inversion alone already takes
@@ -4440,7 +4442,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto refreshstress_done;
+                goto refiboundary_done;
             }
             p[i] = ~p[i];
             bytes_iter += 2 * sizeof(uint64_t); /* read + write per word */
@@ -4462,10 +4464,10 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto refreshstress_done;
+                goto refiboundary_done;
             }
             if (p[i] != 0x0000000000000000ULL) {
-                log_error(ctx->thread_id, "RefreshStr",
+                log_error(ctx->thread_id, "REFIBoundary",
                           (uint64_t)((uint8_t*)(p + i) - ctx->buf), 0ULL, p[i],
                           &p[i]);
                 err++;
@@ -4480,7 +4482,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto refreshstress_done;
+                    goto refiboundary_done;
                 }
                 p[i] = xorshift64(&s);
                 bytes_iter += sizeof(uint64_t);
@@ -4496,11 +4498,11 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto refreshstress_done;
+                    goto refiboundary_done;
                 }
                 uint64_t exp = xorshift64(&s);
                 if (p[i] != exp) {
-                    log_error(ctx->thread_id, "RefreshStr",
+                    log_error(ctx->thread_id, "REFIBoundary",
                               (uint64_t)((uint8_t*)(p + i) - ctx->buf), exp, p[i],
                               &p[i]);
                     err++;
@@ -4515,7 +4517,7 @@ static uint64_t test_refreshstress(ThreadCtx *ctx)
          * here are expected, not a bug. */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-refreshstress_done:;
+refiboundary_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
@@ -4525,7 +4527,7 @@ refreshstress_done:;
 /* --- SoakRetain (v0.8.1) ---------------------------------------------------
  * Real retention over seconds instead of microseconds.
  *
- * Distinction from RefreshStr: that one waits at real tREFI thresholds, so
+ * Distinction from REFIBoundary: that one waits at real tREFI thresholds, so
  * consistently below 30 us (see compute_refresh_intervals()). It therefore
  * measures the refresh WINDOW alignment. A cell that only loses its charge
  * after several hundred milliseconds is never caught by it -- but that is
@@ -4547,7 +4549,7 @@ refreshstress_done:;
  * heated.
  *
  * Deliberately WITHOUT a barrier between the threads (same rationale as in
- * LoadStep, see there and at test_sharingstorm()): the threads start an
+ * PMICLoadStep, see there and at test_falseshare()): the threads start an
  * iteration approximately at the same time anyway, and the soak duration is
  * a fixed wall clock value. An offset of a few milliseconds at most
  * shortens the thermal overlap -- it cannot produce a false positive, since
@@ -4676,13 +4678,13 @@ soakretain_done:;
 }
 
 
-/* --- DepChain --------------------------------------------------------------
+/* --- DependentChain --------------------------------------------------------------
  * Dependent read chain: every address read determines the next one.
  * A single bit error at position N leads to a completely wrong access
  * pattern from N+1 on - errors propagate and are detected reliably.
  * Stresses IMC latency (not throughput), uncovers tCL/tRCD marginals.
  * ---------------------------------------------------------------------- */
-static uint64_t test_depchain(ThreadCtx *ctx)
+static uint64_t test_dependentchain(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -4753,7 +4755,7 @@ static uint64_t test_depchain(ThreadCtx *ctx)
          * root cause of the reclaim livelock freeze, see the comment above).
          * Functionally identical: PERM(k) is still a true bijection on
          * [0, wn), reseeded per iteration. */
-        #define DEPCHAIN_PERM(k) feistel_permute((uint64_t)(k), permkey, half_bits, wn)
+        #define DEPENDENTCHAIN_PERM(k) feistel_permute((uint64_t)(k), permkey, half_bits, wn)
 
         /* Write linked list: wp[perm(k)] = perm((k+1)%wn) ^ key */
         for (size_t k = 0; k < wn; k++) {
@@ -4762,9 +4764,9 @@ static uint64_t test_depchain(ThreadCtx *ctx)
             if ((k & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto depchain_done;
+                goto dependentchain_done;
             }
-            wp[DEPCHAIN_PERM(k)] = DEPCHAIN_PERM((k + 1) % wn) ^ key;
+            wp[DEPENDENTCHAIN_PERM(k)] = DEPENDENTCHAIN_PERM((k + 1) % wn) ^ key;
             bytes_iter += sizeof(uint64_t);
         }
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
@@ -4772,21 +4774,21 @@ static uint64_t test_depchain(ThreadCtx *ctx)
         /* Walk the chain: start at perm(0), each read gives next index.
          * Relevant to hardness and unchanged: `pos = actual` depends
          * exclusively on the value READ FROM MEMORY, not on
-         * DEPCHAIN_PERM() - the actual pointer chase chain stays exactly as
+         * DEPENDENTCHAIN_PERM() - the actual pointer chase chain stays exactly as
          * data dependent as before. */
-        size_t pos = (size_t)DEPCHAIN_PERM(0);
+        size_t pos = (size_t)DEPENDENTCHAIN_PERM(0);
         for (size_t step = 0; step < wn && !g_stop; step++) {
             if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto depchain_done;
+                goto dependentchain_done;
             }
-            size_t   expected = (size_t)DEPCHAIN_PERM((step + 1) % wn);
+            size_t   expected = (size_t)DEPENDENTCHAIN_PERM((step + 1) % wn);
             uint64_t raw      = *(volatile uint64_t *)(wp + pos);
             size_t   actual   = (size_t)(raw ^ key);
 
             if (actual != expected) {
-                log_error(ctx->thread_id, "DepChain",
+                log_error(ctx->thread_id, "DependentChain",
                           (uint64_t)(window_start + pos) * 8,
                           (uint64_t)expected ^ key, raw,
                           (const volatile uint64_t *)(wp + pos));
@@ -4796,7 +4798,7 @@ static uint64_t test_depchain(ThreadCtx *ctx)
             pos = actual;
             bytes_iter += sizeof(uint64_t);
         }
-        #undef DEPCHAIN_PERM
+        #undef DEPENDENTCHAIN_PERM
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
@@ -4807,14 +4809,14 @@ static uint64_t test_depchain(ThreadCtx *ctx)
          * before C-11. */
         __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-depchain_done:;
+dependentchain_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
 }
 
-static uint64_t test_ptrchase(ThreadCtx *ctx)
+static uint64_t test_pointerchase(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -4823,14 +4825,14 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
     if (n < 2) { ctx->errors += err; return err; }
 
     /* Cap window to 48M entries (v0.6.1, previously 32M) - see the detailed
-     * rationale in the identical comment at test_depchain above: halves the
+     * rationale in the identical comment at test_dependentchain above: halves the
      * Feistel rejection rate from 50% to 25%. */
     static const size_t MAX_WINDOW = 48UL * 1024 * 1024; /* 48M uint64 = 384 MiB */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
     int half_bits = feistel_half_bits_for(wn);
 
-    /* Full coverage mode, see test_depchain(). */
+    /* Full coverage mode, see test_dependentchain(). */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
         ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t), 0) : 0;
@@ -4846,7 +4848,7 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
         /* Slide window each iteration so full buffer is covered over time.
          * The start point additionally comes from ctx->seed -- see the
          * detailed rationale in the identically worded comment at
-         * test_depchain(). */
+         * test_dependentchain(). */
         size_t span = n - wn + 1;
         size_t window_start =
             (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
@@ -4855,12 +4857,12 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
         uint64_t *wp = p + window_start;
 
         /* v5.10: perm(i) via the Feistel bijection instead of a Fisher-Yates
-         * array, 0 bytes of extra memory (see the test_depchain comment).
+         * array, 0 bytes of extra memory (see the test_dependentchain comment).
          * idx was a locally computable quantity traversed sequentially here
-         * even before (no data dependency chain as in DepChain) - the
+         * even before (no data dependency chain as in DependentChain) - the
          * hardness comes purely from the scattering of the addresses, which
          * is preserved identically. */
-        #define PTRCHASE_PERM(i) feistel_permute((uint64_t)(i), permkey, half_bits, wn)
+        #define POINTERCHASE_PERM(i) feistel_permute((uint64_t)(i), permkey, half_bits, wn)
 
         /* Write: wp[perm(i)] = perm(i) ^ key */
         for (size_t i = 0; i < wn; i++) {
@@ -4869,9 +4871,9 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto ptrchase_done;
+                goto pointerchase_done;
             }
-            uint64_t idx = PTRCHASE_PERM(i);
+            uint64_t idx = POINTERCHASE_PERM(i);
             wp[idx] = idx ^ key;
             bytes_iter += sizeof(uint64_t);
         }
@@ -4882,33 +4884,33 @@ static uint64_t test_ptrchase(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto ptrchase_done;
+                goto pointerchase_done;
             }
-            size_t   idx = (size_t)PTRCHASE_PERM(i);
+            size_t   idx = (size_t)POINTERCHASE_PERM(i);
             uint64_t exp = (uint64_t)idx ^ key;
             uint64_t got = *(volatile uint64_t *)(wp + idx);
             if (got != exp) {
-                log_error(ctx->thread_id, "PtrChase",
+                log_error(ctx->thread_id, "PointerChase",
                           (uint64_t)(window_start + idx) * 8, exp, got,
                           (const volatile uint64_t *)(wp + idx));
                 err++;
             }
             bytes_iter += sizeof(uint64_t);
         }
-        #undef PTRCHASE_PERM
+        #undef POINTERCHASE_PERM
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-ptrchase_done:;
+pointerchase_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
 }
 
-/* --- BitReversal -----------------------------------------------------------
+/* --- AddrBitReverse -----------------------------------------------------------
  * FFT bit reversal access pattern: the address is mirrored bit by bit.
  * Stresses exactly those address bits that are decisive for the dual-channel
  * interleave and the bank mapping. y-cruncher uses this pattern internally.
@@ -4933,7 +4935,7 @@ static inline size_t bit_reverse(size_t val, int bits)
     return (size_t)(rampage_rev64((uint64_t)val) >> (64 - bits));
 }
 
-static uint64_t test_bitreversal(ThreadCtx *ctx)
+static uint64_t test_addrbitreverse(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -4947,7 +4949,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
     if (bits < 2) { ctx->errors += err; return err; }
 
     /* Full coverage mode: two tiles of n_pow2 words (start and end of the
-     * chunk) instead of the slide below, see test_depchain(). */
+     * chunk) instead of the slide below, see test_dependentchain(). */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
         ? cover_begin(ctx, &cw, n_pow2 * sizeof(uint64_t), sizeof(uint64_t), 0)
@@ -4963,11 +4965,11 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
         /* v0.7.0 (C-05): n_pow2 is the largest power of two <= n. If n sits
          * just above a power, up to almost half of the thread chunk stayed
          * untouched for the entire runtime. The window now slides through
-         * [0, n) per iteration (same pattern as in DepChain/PtrChase), so
+         * [0, n) per iteration (same pattern as in DependentChain/PointerChase), so
          * that the complete chunk is covered across several iterations. */
         /* The start point additionally comes from ctx->seed -- see the
          * detailed rationale in the identically worded comment at
-         * test_depchain(). */
+         * test_dependentchain(). */
         size_t span = n - n_pow2 + 1;
         size_t window_start = (n > n_pow2)
                              ? (size_t)(((mix64(ctx->seed) % (uint64_t)span)
@@ -4985,7 +4987,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto bitreversal_done;
+                goto addrbitreverse_done;
             }
             q[i] = (uint64_t)i ^ key;
             bytes_iter += sizeof(uint64_t);
@@ -5003,13 +5005,13 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto bitreversal_done;
+                goto addrbitreverse_done;
             }
             size_t rev  = bit_reverse(i, bits);
             uint64_t exp = (uint64_t)rev ^ key;
             uint64_t got = *(volatile uint64_t *)(q + rev);
             if (got != exp) {
-                log_error(ctx->thread_id, "BitReversal",
+                log_error(ctx->thread_id, "AddrBitReverse",
                           (uint64_t)(window_start + rev) * 8, exp, got,
                           (const volatile uint64_t *)(q + rev));
                 err++;
@@ -5024,7 +5026,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto bitreversal_done;
+                    goto addrbitreverse_done;
                 }
                 size_t rev = bit_reverse(i, bits);
                 q[rev] = (uint64_t)i ^ key2;
@@ -5036,13 +5038,13 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto bitreversal_done;
+                    goto addrbitreverse_done;
                 }
                 size_t rev  = bit_reverse(i, bits);
                 uint64_t exp = (uint64_t)i ^ key2;
                 uint64_t got = *(volatile uint64_t *)(q + rev);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "BitReversal",
+                    log_error(ctx->thread_id, "AddrBitReverse",
                               (uint64_t)(window_start + rev) * 8, exp, got,
                               (const volatile uint64_t *)(q + rev));
                     err++;
@@ -5055,7 +5057,7 @@ static uint64_t test_bitreversal(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-bitreversal_done:;
+addrbitreverse_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
@@ -5087,7 +5089,7 @@ bitreversal_done:;
  * reproduces exactly the expectations of a completed iteration; a cut-short
  * iteration simply passes smaller values.
  *
- * Same bookkeeping idea as MaskWr's done_round/done_lines: without it the
+ * Same bookkeeping idea as PartialWrite's done_round/done_lines: without it the
  * verification cannot tell a word that was never reached from a corrupted
  * one, and every unreached word of the tail becomes a false positive. */
 static inline uint64_t rmwstorm_expected(int phase, int stage, size_t done,
@@ -5302,17 +5304,17 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
     return err;
 }
 
-/* --- RowCycle --------------------------------------------------------------
+/* --- SameBankCycle --------------------------------------------------------------
  * The test the suite did not have until v0.8.7: sustained row conflicts
  * INSIDE one bank.
  *
  * Distinction from the existing row tests:
- *   - FAWStorm drives the highest activation rate of the suite, but
+ *   - FourActWindow drives the highest activation rate of the suite, but
  *     deliberately bank-parallel (ascending scan over many pages). That is
  *     exactly right for tFAW/tRRD_S/tRRD_L and exactly wrong for
  *     tRP/tRAS/tRC: a bank is only touched again once all the others have
  *     had their turn.
- *   - BankConfl/RowCross/Hammer assume the bank conflict via a guessed
+ *   - FullRowConflict/RowHopping/Hammer assume the bank conflict via a guessed
  *     address distance (see the bankset_discover() comment for why that does
  *     not hold) and additionally write full 4 KiB rows -- 64 cache lines run
  *     over the bus per activation, so the conflict rate per unit of time
@@ -5331,8 +5333,8 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * same direction at the same time.
  *
  * The throughput is very low by construction (64 bytes per activation, plus
- * the measurement phase) -- expected and not a bug, as with FAWStorm and
- * RefreshStr.
+ * the measurement phase) -- expected and not a bug, as with FourActWindow and
+ * REFIBoundary.
  * ---------------------------------------------------------------------- */
 
 /* Read storm rounds per bank set found.
@@ -5347,12 +5349,12 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * about 84 %, and the repetition rate per row is exactly what makes
  * marginal timings visible in the first place.
  *
- * This is also the reason why RowCycle is the one test that needs no fixed
+ * This is also the reason why SameBankCycle is the one test that needs no fixed
  * window: the repetition rate comes from these rounds on the same bank set,
- * not from returning into the same region (see test_rowcycle()). */
-#define ROWCYCLE_ROUNDS  3072
+ * not from returning into the same region (see test_samebankcycle()). */
+#define SAMEBANKCYCLE_ROUNDS  3072
 
-static inline uint64_t rowcycle_pattern(int phase, int inv)
+static inline uint64_t samebankcycle_pattern(int phase, int inv)
 {
     uint64_t p;
     switch (phase & 3) {
@@ -5364,12 +5366,12 @@ static inline uint64_t rowcycle_pattern(int phase, int inv)
     return inv ? ~p : p;
 }
 
-static uint64_t test_rowcycle(ThreadCtx *ctx)
+static uint64_t test_samebankcycle(ThreadCtx *ctx)
 {
     /* v0.9.1: the WHOLE chunk, deliberately NOT compute_stress_window().
      * The reason for a fixed window elsewhere is the repetition rate on the
-     * same cells, and that reason does not apply here -- RowCycle gets its
-     * repetition rate from ROWCYCLE_ROUNDS on one bank set and never has to
+     * same cells, and that reason does not apply here -- SameBankCycle gets its
+     * repetition rate from SAMEBANKCYCLE_ROUNDS on one bank set and never has to
      * return into the same region. The window only cost row coverage:
      * 16384 pages against ~300000 in the chunk, about a factor of 18 fewer
      * different rows per bank. Bank coverage is unaffected either way, the
@@ -5418,13 +5420,13 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
              * in the middle of the search). Do not silently continue,
              * otherwise the loop spins empty. */
             __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-            goto rowcycle_done;
+            goto samebankcycle_done;
         }
 
         /* --- Setup: neighboring set entries inverse to each other ------- */
         for (int k = 0; k < nset; k++) {
             uint64_t *line = (uint64_t *)set[k];
-            uint64_t  val  = rowcycle_pattern(phase, k & 1);
+            uint64_t  val  = samebankcycle_pattern(phase, k & 1);
             for (size_t w = 0; w < CL_WORDS; w++) line[w] = val;
             bytes_iter += CACHE_LINE;
         }
@@ -5432,24 +5434,24 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
         _mm_mfence();
 
         /* --- Read storm: every access a row conflict -------------------- */
-        for (int round = 0; round < ROWCYCLE_ROUNDS && !g_stop; round++) {
+        for (int round = 0; round < SAMEBANKCYCLE_ROUNDS && !g_stop; round++) {
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto rowcycle_done;
+                goto samebankcycle_done;
             }
             /* Evict all lines first, then read -- this way the next
              * activation is not queued behind a clflush (same rationale as
-             * in FAWStorm). */
+             * in FourActWindow). */
             for (int k = 0; k < nset; k++) _mm_clflush(set[k]);
             _mm_mfence();
 
             for (int k = 0; k < nset; k++) {
                 volatile uint64_t *line = (volatile uint64_t *)set[k];
-                uint64_t exp = rowcycle_pattern(phase, k & 1);
+                uint64_t exp = samebankcycle_pattern(phase, k & 1);
                 for (size_t w = 0; w < CL_WORDS; w++) {
                     uint64_t got = line[w];
                     if (got != exp) {
-                        log_error(ctx->thread_id, "RowCycle",
+                        log_error(ctx->thread_id, "SameBankCycle",
                                   (uint64_t)(set[k] - ctx->buf) + w * 8,
                                   exp, got,
                                   &line[w]);
@@ -5465,7 +5467,7 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
          * inverse, so that every address has seen both polarities. */
         for (int k = 0; k < nset; k++) {
             uint64_t *line = (uint64_t *)set[k];
-            uint64_t  val  = rowcycle_pattern(phase, !(k & 1));
+            uint64_t  val  = samebankcycle_pattern(phase, !(k & 1));
             for (size_t w = 0; w < CL_WORDS; w++) line[w] = val;
             _mm_clflush(set[k]);
             bytes_iter += CACHE_LINE;
@@ -5475,11 +5477,11 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
         /* --- Verification after the write storm ------------------------- */
         for (int k = 0; k < nset; k++) {
             volatile uint64_t *line = (volatile uint64_t *)set[k];
-            uint64_t exp = rowcycle_pattern(phase, !(k & 1));
+            uint64_t exp = samebankcycle_pattern(phase, !(k & 1));
             for (size_t w = 0; w < CL_WORDS; w++) {
                 uint64_t got = line[w];
                 if (got != exp) {
-                    log_error(ctx->thread_id, "RowCycle",
+                    log_error(ctx->thread_id, "SameBankCycle",
                               (uint64_t)(set[k] - ctx->buf) + w * 8,
                               exp, got,
                               &line[w]);
@@ -5493,13 +5495,13 @@ static uint64_t test_rowcycle(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-rowcycle_done:;
+samebankcycle_done:;
 
     ctx->errors += err;
     return err;
 }
 
-/* --- BankConflict ----------------------------------------------------------
+/* --- FullRowConflict ----------------------------------------------------------
  * Targeted accesses to the same DRAM bank from different rows.
  * Forces maximum tRC/tRAS load: every access requires a precharge of the old
  * row + an activate of the new row in the same bank.
@@ -5510,7 +5512,7 @@ rowcycle_done:;
  * Important for context: this bank conflict is GUESSED, not measured -- why
  * the guessed distance only hits statistically without huge pages and under
  * Zen address hashing is explained in detail in the comment at
- * bankset_discover(). The measured path lives in RowCycle. BankConfl remains
+ * bankset_discover(). The measured path lives in SameBankCycle. FullRowConflict remains
  * next to it because it is the only one of the two that moves full rows and
  * therefore covers a completely different byte volume.
  *
@@ -5528,7 +5530,7 @@ rowcycle_done:;
  * the earlier address pattern so that pure addressing errors stay covered --
  * phases 0-2 are the timing worst cases (solid pair 0/1, then two stripe
  * patterns with a different bitline period). */
-static inline uint64_t bankconfl_word(uint64_t key, size_t r, size_t i,
+static inline uint64_t fullrowconflict_word(uint64_t key, size_t r, size_t i,
                                       int phase)
 {
     switch (phase & 3) {
@@ -5539,7 +5541,7 @@ static inline uint64_t bankconfl_word(uint64_t key, size_t r, size_t i,
     }
 }
 
-static uint64_t test_bankconflict(ThreadCtx *ctx)
+static uint64_t test_fullrowconflict(ThreadCtx *ctx)
 {
     /* v5.0: fixed window instead of a sweep through ctx->size, see the
      * STRESS_WINDOW_BYTES comment. */
@@ -5576,12 +5578,12 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
             /* C-11: mid-loop deadline check (pattern as in test_rowhammer) -
              * already 2 full DRAM rows of work per step, unmasked as in the
-             * model. BankConfl is named explicitly in the plan: considerably
+             * model. FullRowConflict is named explicitly in the plan: considerably
              * slower than before due to the A-16/A-18 flush fixes
              * (v0.6.0). */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto bankconflict_done;
+                goto fullrowconflict_done;
             }
             uint64_t *rowA = p + r            * (DRAM_ROW / sizeof(uint64_t));
             uint64_t *rowB = p + (r + stride_rows) * (DRAM_ROW / sizeof(uint64_t));
@@ -5589,7 +5591,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
 
             /* Write rowA */
             for (size_t i = 0; i < wpr; i++)
-                rowA[i] = bankconfl_word(key, r, i, phase);
+                rowA[i] = fullrowconflict_word(key, r, i, phase);
             /* flush_buffer instead of _mm_clflush: the latter only empties the
              * one cache line at the pointer, not the complete 4 KiB row. Of
              * 64 written cache lines, all but one therefore stayed dirty in
@@ -5600,7 +5602,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
             /* Immediately activate rowB (forces precharge+activate of same bank).
              * Inverse pattern to rowA -- see the header comment. */
             for (size_t i = 0; i < wpr; i++)
-                rowB[i] = ~bankconfl_word(key, r, i, phase);
+                rowB[i] = ~fullrowconflict_word(key, r, i, phase);
             flush_buffer((const uint8_t *)rowB, DRAM_ROW);
             _mm_mfence();
 
@@ -5645,16 +5647,16 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
                         deadline_passed(&ctx->deadline)) {
                         __atomic_fetch_add(&g_bytes_done, bytes_iter,
                                            __ATOMIC_RELAXED);
-                        goto bankconflict_done;
+                        goto fullrowconflict_done;
                     }
                     uint64_t *rowA = p + r * wpr + ln * CL_WORDS;
                     uint64_t *rowB = p + (r + stride_rows) * wpr + ln * CL_WORDS;
 
                     for (size_t w = 0; w < CL_WORDS; w++) {
                         size_t   i    = ln * CL_WORDS + w;
-                        uint64_t expA = bankconfl_word(key, r, i, phase);
+                        uint64_t expA = fullrowconflict_word(key, r, i, phase);
                         if (rowA[w] != expA) {
-                            log_error(ctx->thread_id, "BankConfl",
+                            log_error(ctx->thread_id, "FullRowConflict",
                                       (uint64_t)((uint8_t*)(rowA + w) - ctx->buf),
                                       expA, rowA[w],
                                       &rowA[w]);
@@ -5662,7 +5664,7 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
                         }
                         uint64_t expB = ~expA;
                         if (rowB[w] != expB) {
-                            log_error(ctx->thread_id, "BankConfl",
+                            log_error(ctx->thread_id, "FullRowConflict",
                                       (uint64_t)((uint8_t*)(rowB + w) - ctx->buf),
                                       expB, rowB[w],
                                       &rowB[w]);
@@ -5678,23 +5680,23 @@ static uint64_t test_bankconflict(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-bankconflict_done:;
+fullrowconflict_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
 }
 
-/* --- FAWStorm --------------------------------------------------------------
+/* --- FourActWindow --------------------------------------------------------------
  * Maximum activation rate instead of maximum data traffic.
  *
- * Distinction from the existing row tests: RowCross and BankConfl each write
+ * Distinction from the existing row tests: RowHopping and FullRowConflict each write
  * FULL 4 KiB rows. Both are therefore dominated by data traffic - 4096 bytes
  * run over the bus per row activation, the ACT rate itself stays low. Here
  * it is exactly the other way round: exactly ONE cache line is touched per
  * row (64 bytes), then it moves straight on to the next row of a different
  * bank. The ratio of ACT per transferred byte is thus a factor of 64 higher
- * than in RowCross.
+ * than in RowHopping.
  *
  * What this hits:
  *   - tFAW: the window in which at most four activations may lie. Only
@@ -5706,7 +5708,7 @@ bankconflict_done:;
  *
  * The order of the rows runs over rotating strides (1-16 rows) to hit
  * different bank/bank group combinations. As already with
- * Hammer/BankConfl/RowCross: the mapping virtual address -> bank/row is not
+ * Hammer/FullRowConflict/RowHopping: the mapping virtual address -> bank/row is not
  * known and contiguous only within a 2 MiB huge page (Linux requests them
  * via MADV_HUGEPAGE, on Windows they do not exist without a privilege). All
  * strides used therefore deliberately stay below 2 MiB; the hit accuracy is
@@ -5719,7 +5721,7 @@ bankconflict_done:;
  * clflush, and several ACTs are in flight at the same time.
  *
  * The throughput is low by construction (64 bytes per row activation) -
- * expected and not a bug, as with RefreshStr.
+ * expected and not a bug, as with REFIBoundary.
  * ---------------------------------------------------------------------- */
 
 #define FAW_ROUNDS 4   /* ACT storm repetitions per write setup */
@@ -5736,7 +5738,7 @@ static inline uint64_t faw_word(uint64_t key, size_t row, size_t word)
     return x;
 }
 
-static uint64_t test_fawstorm(ThreadCtx *ctx)
+static uint64_t test_fouractwindow(ThreadCtx *ctx)
 {
     size_t win_off, win_size;
     CoverWalk cw;
@@ -5767,7 +5769,7 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
             if ((r & 0xFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto fawstorm_done;
+                goto fouractwindow_done;
             }
             uint64_t *line = (uint64_t *)(wbuf + r * DRAM_ROW + col);
             for (size_t w = 0; w < CL_WORDS; w++)
@@ -5784,7 +5786,7 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
                 if ((r & 0xFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto fawstorm_done;
+                    goto fouractwindow_done;
                 }
                 _mm_clflush(wbuf + r * DRAM_ROW + col);
             }
@@ -5798,7 +5800,7 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
                 if ((r & 0xFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto fawstorm_done;
+                    goto fouractwindow_done;
                 }
                 volatile uint64_t *line =
                     (volatile uint64_t *)(wbuf + r * DRAM_ROW + col);
@@ -5806,7 +5808,7 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
                     uint64_t exp = faw_word(key, r, w);
                     uint64_t got = line[w];
                     if (got != exp) {
-                        log_error(ctx->thread_id, "FAWStorm",
+                        log_error(ctx->thread_id, "FourActWindow",
                                   (uint64_t)(win_off + r * DRAM_ROW + col + w * 8),
                                   exp, got,
                                   &line[w]);
@@ -5821,14 +5823,14 @@ static uint64_t test_fawstorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-fawstorm_done:;
+fouractwindow_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
 }
 
-/* --- TLBStress -------------------------------------------------------------
+/* --- TLBWalk -------------------------------------------------------------
  * Stresses the TLB through accesses to many different 4K pages.
  * With a lot of RAM the buffer exceeds the TLB capacity by far (typically
  * 1024-4096 entries = 4-16 MiB coverage).
@@ -5837,7 +5839,7 @@ fawstorm_done:;
  * page walk + data access load.
  * Access pattern: jumps through the buffer in 4K page steps.
  * ---------------------------------------------------------------------- */
-static uint64_t test_tlbstress(ThreadCtx *ctx)
+static uint64_t test_tlbwalk(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -5867,7 +5869,7 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
              * model. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto tlbstress_done;
+                goto tlbwalk_done;
             }
             uint64_t *page_ptr = p + pg * page_words;
             for (size_t w = 0; w < page_words; w++)
@@ -5880,7 +5882,7 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
          * of the pages stayed unvisited per pass) plus a complete read of
          * all 512 words per visited page - the TLB miss thereby amortized
          * over 512 accesses (measured 1.21 ns/access, hardly TLB bound).
-         * Now: a Feistel bijection over n_pages (as in DepChain/PtrChase) -
+         * Now: a Feistel bijection over n_pages (as in DependentChain/PointerChase) -
          * every page is guaranteed to be visited exactly once, the order
          * stays scattered. Only ONE word is read per visited page instead of
          * all 512, which forces a TLB miss per access (measured 79.51
@@ -5899,14 +5901,14 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto tlbstress_done;
+                goto tlbwalk_done;
             }
             size_t tgt = (size_t)feistel_permute(i, permkey, half_bits, n_pages);
             uint64_t *page_ptr = p + tgt * page_words;
             uint64_t exp = (uint64_t)(tgt * page_words + word_off) ^ key;
             uint64_t got = *(volatile uint64_t *)(page_ptr + word_off);
             if (got != exp) {
-                log_error(ctx->thread_id, "TLBStress",
+                log_error(ctx->thread_id, "TLBWalk",
                           (uint64_t)(tgt * page_words + word_off) * 8, exp, got,
                           (const volatile uint64_t *)(page_ptr + word_off));
                 err++;
@@ -5921,14 +5923,14 @@ static uint64_t test_tlbstress(ThreadCtx *ctx)
          * actually transferred, no longer the full page size. */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-tlbstress_done:;
+tlbwalk_done:;
 
     ctx->errors += err;
     (void)n;
     return err;
 }
 
-/* --- WriteStorm ------------------------------------------------------------
+/* --- WriteFlood ------------------------------------------------------------
  * NT store flood: every thread floods its own disjoint chunk with
  * non-temporal stores (see main(): ctxs[t].buf = buf + t*chunk, as in
  * RMWStorm). Maximizes the write queue pressure on the IMC: many
@@ -5940,10 +5942,10 @@ tlbstress_done:;
  * read phases are completely separate per iteration (first a complete NT
  * store pass over the whole chunk, only then the read verify pass) - tWTR
  * needs a tight, immediate write-to-read turnaround on the same row, which
- * this test does not produce this way (see BusTurn/RdRdStr/WrWrStr for real
+ * this test does not produce this way (see BusTurnaround/RdRdStress/WrWrStress for real
  * bus timing tests).
  * ---------------------------------------------------------------------- */
-static uint64_t test_writestorm(ThreadCtx *ctx)
+static uint64_t test_writeflood(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -5966,7 +5968,7 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto writestorm_done;
+                goto writeflood_done;
             }
             uint64_t val = xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS);
             _mm_stream_si64((long long*)(p + i), (long long)val);
@@ -5981,12 +5983,12 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto writestorm_done;
+                goto writeflood_done;
             }
             uint64_t exp = xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS);
             uint64_t got = *(volatile uint64_t *)(p + i);
             if (got != exp) {
-                log_error(ctx->thread_id, "WriteStorm",
+                log_error(ctx->thread_id, "WriteFlood",
                           (uint64_t)i * 8, exp, got,
                           (const volatile uint64_t *)(p + i));
                 err++;
@@ -6001,7 +6003,7 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto writestorm_done;
+                    goto writeflood_done;
                 }
                 uint64_t val = ~(xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS));
                 _mm_stream_si64((long long*)(p + i), (long long)val);
@@ -6015,12 +6017,12 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto writestorm_done;
+                    goto writeflood_done;
                 }
                 uint64_t exp = ~(xorshift64(&s) ^ key ^ (uint64_t)(i / CL_WORDS));
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "WriteStorm",
+                    log_error(ctx->thread_id, "WriteFlood",
                               (uint64_t)i * 8, exp, got,
                               (const volatile uint64_t *)(p + i));
                     err++;
@@ -6033,7 +6035,7 @@ static uint64_t test_writestorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-writestorm_done:;
+writeflood_done:;
 
     ctx->errors += err;
     return err;
@@ -6041,7 +6043,7 @@ writestorm_done:;
 
 
 /* =========================================================================
- * v0.8.0 -- signal integrity (SSOStorm) and load transients (LoadStep)
+ * v0.8.0 -- signal integrity (SSOToggle) and load transients (PMICLoadStep)
  *
  * Common pattern basis of the two tests. Every test before v0.8.0 writes
  * xorshift random data or index-derived patterns - on the bit level that is
@@ -6060,8 +6062,8 @@ writestorm_done:;
  * DELIBERATE LIMITATION: within a phase the value written is identical for
  * all words (except in phase 2). A pure ADDRESS error (an access lands in
  * the wrong row/bank, the data itself intact) is therefore NOT caught here -
- * BitReversal, TwoLane and DepChain are there for that, and their expected
- * value depends on the index. SSOStorm targets the electrical side
+ * AddrBitReverse, SubChannelPair and DependentChain are there for that, and their expected
+ * value depends on the index. SSOToggle targets the electrical side
  * exclusively; making its pattern index dependent would destroy exactly the
  * property that matters (simultaneous switching of ALL lines).
  * ========================================================================= */
@@ -6071,9 +6073,9 @@ writestorm_done:;
 /* WRITE DBI IS THE CONSTRAINT ON EVERY PATTERN HERE (v0.8.16).
  *
  * Up to v0.8.15 three of the four phases were electrically inert, and the
- * error logs showed it: of SSOStorm's 11 recorded errors exactly one was a
- * single-bit flip (9%), against 62% for the access-identical WriteStorm -
- * i.e. SSOStorm only ever responded to grossly broken profiles.
+ * error logs showed it: of SSOToggle's 11 recorded errors exactly one was a
+ * single-bit flip (9%), against 62% for the access-identical WriteFlood -
+ * i.e. SSOToggle only ever responded to grossly broken profiles.
  *
  * The reason is Data Bus Inversion. DDR5 decides DBI PER BYTE LANE (one DMI
  * pin per x8 device, four per 32-bit sub-channel), and inverts when MORE
@@ -6090,7 +6092,7 @@ writestorm_done:;
  * The rule for every pattern below is therefore "at most 4 zeros in EVERY
  * byte lane" - NOT "16 ones per 32-bit beat", which is not sufficient
  * (0x0000FFFF has 16 ones but two of its lanes get inverted). Because
- * test_ssostorm() additionally writes ~val in its inv pass, the complement
+ * test_ssotoggle() additionally writes ~val in its inv pass, the complement
  * has to satisfy the rule too, which pins it down to EXACTLY 4 ones per
  * lane in both beats.
  */
@@ -6164,10 +6166,10 @@ static const char *sso_phase_name(int phase)
     }
 }
 
-/* --- SSOStorm --------------------------------------------------------------
+/* --- SSOToggle --------------------------------------------------------------
  * Worst-case switching patterns on the DQ bus: an NT store flood with the
  * four sso_word() patterns, followed by read-back verification. The setup is
- * deliberately identical to WriteStorm (same access path, same window size)
+ * deliberately identical to WriteFlood (same access path, same window size)
  * - the only difference is the bit pattern, so that an error here can be
  * attributed unambiguously to signal integrity and not to the access type.
  *
@@ -6178,7 +6180,7 @@ static const char *sso_phase_name(int phase)
  * Every iteration writes the pattern and afterwards its complement (the inv
  * loop), so that every cell sees both states.
  * ---------------------------------------------------------------------- */
-static uint64_t test_ssostorm(ThreadCtx *ctx)
+static uint64_t test_ssotoggle(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -6199,7 +6201,7 @@ static uint64_t test_ssostorm(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto ssostorm_done;
+                    goto ssotoggle_done;
                 }
                 uint64_t val = sso_word(phase, i / CL_WORDS);
                 if (inv) val = ~val;
@@ -6215,17 +6217,17 @@ static uint64_t test_ssostorm(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto ssostorm_done;
+                    goto ssotoggle_done;
                 }
                 uint64_t exp = sso_word(phase, i / CL_WORDS);
                 if (inv) exp = ~exp;
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
-                    /* Phase name instead of "SSOStorm": the four patterns indicate
+                    /* Phase name instead of "SSOToggle": the four patterns indicate
                      * different causes (switching current vs. crosstalk vs.
                      * DBI threshold) and therefore have their own
                      * DIAGNOSIS[] entries - same approach as with
-                     * TwoLaneHi/Lo and SeqStormInv. */
+                     * SubChPairHi/Lo and NTBurstFlushInv. */
                     log_error(ctx->thread_id, sso_phase_name(phase),
                               (uint64_t)i * 8, exp, got,
                               (const volatile uint64_t *)(p + i));
@@ -6239,13 +6241,13 @@ static uint64_t test_ssostorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-ssostorm_done:;
+ssotoggle_done:;
 
     ctx->errors += err;
     return err;
 }
 
-/* --- LoadStep --------------------------------------------------------------
+/* --- PMICLoadStep --------------------------------------------------------------
  * Load step test against the power delivery of the module.
  *
  * Every other test in RAMpage is steady state: after a few milliseconds the
@@ -6266,10 +6268,10 @@ ssostorm_done:;
  * SYNCHRONIZATION WITHOUT A BARRIER -- important: the load step only takes
  * effect if ALL threads jump at the same time; offset individually they
  * average out into a constant load. The obvious solution (pthread_barrier)
- * is deliberately NOT used here: that is exactly what the old ShareStorm
+ * is deliberately NOT used here: that is exactly what the old FalseShare
  * version failed on (participant count != actual worker count -> threads
  * leave the barrier unsynchronized -> false positives, see the detailed
- * comment at test_sharingstorm()). Instead every thread derives its phase
+ * comment at test_falseshare()). Instead every thread derives its phase
  * from the ABSOLUTE monotonic clock: fmod(now, period) < period/2 is true
  * for all threads at the same time, entirely without shared state, without a
  * participant count and without a deadlock risk on the deadline exit. The
@@ -6277,29 +6279,29 @@ ssostorm_done:;
  * thread works exclusively in its own disjoint ctx->buf, a
  * missynchronization here cannot produce false positives either.
  *
- * The throughput is about half of SSOStorm by construction (50% duty cycle)
+ * The throughput is about half of SSOToggle by construction (50% duty cycle)
  * - that is expected and not a bug.
  * ---------------------------------------------------------------------- */
 
 /* Half a period = burst duration. The lower bound of 50us is deliberately
  * not smaller: with shorter windows the overhead of the chunk rhythm (see
- * LOADSTEP_CHUNK_WORDS) dominates the edge, and the load step becomes soft
+ * PMICLOADSTEP_CHUNK_WORDS) dominates the edge, and the load step becomes soft
  * instead of steep. */
-static const long LOADSTEP_PERIODS_NS[] = {
+static const long PMICLOADSTEP_PERIODS_NS[] = {
     50000L, 100000L, 200000L, 500000L, 1000000L
 };
-#define LOADSTEP_N_PERIODS ((int)(sizeof(LOADSTEP_PERIODS_NS)/sizeof(LOADSTEP_PERIODS_NS[0])))
+#define PMICLOADSTEP_N_PERIODS ((int)(sizeof(PMICLOADSTEP_PERIODS_NS)/sizeof(PMICLOADSTEP_PERIODS_NS[0])))
 
 /* NT stores between two clock queries. 256 words = 2 KiB, at a realistic
  * write rate considerably below 1us - fine enough to hit the 25us edge of
  * the fastest period cleanly, coarse enough that clock_gettime() does not
  * eat half of the burst time. */
-#define LOADSTEP_CHUNK_WORDS 256
+#define PMICLOADSTEP_CHUNK_WORDS 256
 
 /* Duration of the load step phase per iteration, verification follows. */
-#define LOADSTEP_ITER_SECS   0.25
+#define PMICLOADSTEP_ITER_SECS   0.25
 
-static uint64_t test_loadstep(ThreadCtx *ctx)
+static uint64_t test_pmicloadstep(ThreadCtx *ctx)
 {
     size_t win_off, win_size;
     CoverWalk cw;
@@ -6309,12 +6311,12 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
     uint64_t  err = 0, iter = 0;
 
     static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
-    if (n < LOADSTEP_CHUNK_WORDS) { ctx->errors += err; return err; }
+    if (n < PMICLOADSTEP_CHUNK_WORDS) { ctx->errors += err; return err; }
 
     do {
         if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off))
             p = (uint64_t *)(ctx->buf + win_off);
-        long   period_ns = LOADSTEP_PERIODS_NS[iter % LOADSTEP_N_PERIODS];
+        long   period_ns = PMICLOADSTEP_PERIODS_NS[iter % PMICLOADSTEP_N_PERIODS];
         double period    = (double)period_ns / 1e9;
         double half      = period / 2.0;
         int    phase     = (int)(iter % SSO_PHASES);
@@ -6322,7 +6324,7 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t   idx        = 0;   /* write position in the window          */
         size_t   written    = 0;   /* total words written                   */
-        double   t_end      = now_secs() + LOADSTEP_ITER_SECS;
+        double   t_end      = now_secs() + PMICLOADSTEP_ITER_SECS;
         size_t   i;
 
         /* --- Load step phase ------------------------------------------- */
@@ -6331,19 +6333,19 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
             if (now >= t_end) break;
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto loadstep_done;
+                goto pmicloadstep_done;
             }
 
             if (fmod(now, period) < half) {
                 /* Burst: full NT store load with maximum switching current */
-                for (size_t k = 0; k < LOADSTEP_CHUNK_WORDS; k++) {
+                for (size_t k = 0; k < PMICLOADSTEP_CHUNK_WORDS; k++) {
                     uint64_t val = sso_word(phase, idx / CL_WORDS);
                     _mm_stream_si64((long long *)(p + idx), (long long)val);
                     if (++idx >= n) idx = 0;
                 }
                 _mm_sfence();
-                written    += LOADSTEP_CHUNK_WORDS;
-                bytes_iter += LOADSTEP_CHUNK_WORDS * sizeof(uint64_t);
+                written    += PMICLOADSTEP_CHUNK_WORDS;
+                bytes_iter += PMICLOADSTEP_CHUNK_WORDS * sizeof(uint64_t);
             } else {
                 /* Idle: NO memory access - that is half the test. */
                 _mm_pause();
@@ -6370,12 +6372,12 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto loadstep_done;
+                goto pmicloadstep_done;
             }
             uint64_t exp = sso_word(phase, i / CL_WORDS);
             uint64_t got = *(volatile uint64_t *)(p + i);
             if (got != exp) {
-                log_error(ctx->thread_id, "LoadStep",
+                log_error(ctx->thread_id, "PMICLoadStep",
                           (uint64_t)(win_off + i * 8), exp, got,
                           (const volatile uint64_t *)(p + i));
                 err++;
@@ -6387,19 +6389,19 @@ static uint64_t test_loadstep(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-loadstep_done:;
+pmicloadstep_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
     return err;
 }
 
-/* --- MaskWr ----------------------------------------------------------------
+/* --- PartialWrite ----------------------------------------------------------------
  * Partial writes: the path no other test enters.
  *
  * A normal store from userspace NEVER produces a partial DRAM write - it
- * loads the line via RFO and writes it back completely later. WriteStorm/
- * SeqStorm do not produce any either: their NT stores run sequentially
+ * loads the line via RFO and writes it back completely later. WriteFlood/
+ * NTBurstFlush do not produce any either: their NT stores run sequentially
  * through memory, so the write-combining buffer always fills completely and
  * is evacuated as a whole 64-byte line.
  *
@@ -6422,9 +6424,9 @@ loadstep_done:;
  *
  * The sfence per line caps the throughput hard (every store is pushed out
  * individually instead of combined) - low GB/s are expected here and not a
- * bug, analogous to RefreshStr.
+ * bug, analogous to REFIBoundary.
  *
- * MASKWR_ROUNDS: the partial write phase runs several times per setup.
+ * PARTIALWRITE_ROUNDS: the partial write phase runs several times per setup.
  * Without that, the base pattern pass (writing 64 B/line) and the verify
  * pass (reading 64 B/line) dominate the runtime completely - in the first
  * measurement run the test was at 19 GB/s because of that, so close to
@@ -6433,8 +6435,8 @@ loadstep_done:;
  * round-dependent salt), and verification is against the last round written
  * COMPLETELY.
  * ---------------------------------------------------------------------- */
-#define MASKWR_ROUNDS 8
-static inline uint64_t maskwr_base(uint64_t key, size_t line, size_t word)
+#define PARTIALWRITE_ROUNDS 8
+static inline uint64_t partialwrite_base(uint64_t key, size_t line, size_t word)
 {
     uint64_t x = key ^ ((uint64_t)line * 0x9E3779B97F4A7C15ULL)
                      ^ ((uint64_t)word * 0xBF58476D1CE4E5B9ULL);
@@ -6443,11 +6445,11 @@ static inline uint64_t maskwr_base(uint64_t key, size_t line, size_t word)
     return x;
 }
 
-static inline uint64_t maskwr_over(uint64_t key, size_t line, int round)
+static inline uint64_t partialwrite_over(uint64_t key, size_t line, int round)
 {
-    /* A clearly different bit picture than maskwr_base(), so that a partial
+    /* A clearly different bit picture than partialwrite_base(), so that a partial
      * write that was not executed or landed in the wrong place is guaranteed
-     * to stand out. `round` is included so that each of the MASKWR_ROUNDS
+     * to stand out. `round` is included so that each of the PARTIALWRITE_ROUNDS
      * rounds writes a different value to the same spot - otherwise, from
      * round 2 on, it would no longer be distinguishable whether the partial
      * write was executed at all. */
@@ -6458,7 +6460,7 @@ static inline uint64_t maskwr_over(uint64_t key, size_t line, int round)
     return x;
 }
 
-static uint64_t test_maskwrite(ThreadCtx *ctx)
+static uint64_t test_partialwrite(ThreadCtx *ctx)
 {
     size_t win_off, win_size;
     CoverWalk cw;
@@ -6487,11 +6489,11 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
             if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto maskwrite_done;
+                goto partialwrite_done;
             }
             uint64_t *line = p + l * CL_WORDS;
             for (w = 0; w < CL_WORDS; w++)
-                line[w] = maskwr_base(key, l, w);
+                line[w] = partialwrite_base(key, l, w);
             bytes_iter += CACHE_LINE;
         }
         /* Write everything back to DRAM and evict the cache: the partial
@@ -6501,7 +6503,7 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
         flush_buffer((const uint8_t *)p, lines * CACHE_LINE);
 
         /* --- Phase 2: exactly ONE word per line via NT store + sfence ---
-         * MASKWR_ROUNDS passes, each with its own value. `done_round`/
+         * PARTIALWRITE_ROUNDS passes, each with its own value. `done_round`/
          * `done_lines` record how far the last pass (possibly aborted by the
          * deadline) got - the verification below needs that to form the
          * right expected value per line. Without this bookkeeping, an abort
@@ -6511,7 +6513,7 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
         size_t done_lines = 0;    /* lines with the value from done_round + 1 */
         int    aborted    = 0;
 
-        for (int round = 0; round < MASKWR_ROUNDS && !g_stop && !aborted; round++) {
+        for (int round = 0; round < PARTIALWRITE_ROUNDS && !g_stop && !aborted; round++) {
             for (l = 0; l < lines; l++) {
                 if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
@@ -6519,7 +6521,7 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
                     aborted    = 1;
                     break;
                 }
-                uint64_t  val  = maskwr_over(key, l, round);
+                uint64_t  val  = partialwrite_over(key, l, round);
                 uint64_t *slot = p + l * CL_WORDS + tgt;
 
                 if (narrow)
@@ -6542,7 +6544,7 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
          * there is no meaningful expected value for the target word. */
         if (done_round < 0 && done_lines == 0) {
             __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-            goto maskwrite_done;
+            goto partialwrite_done;
         }
 
         /* --- Phase 3: check the target word AND untouched neighbors ----- */
@@ -6551,17 +6553,17 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
             if ((l & 0x3FFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto maskwrite_done;
+                goto partialwrite_done;
             }
             uint64_t *line = p + l * CL_WORDS;
             /* Lines before done_lines already carry the value of the round
              * done_round+1 that was started, all others that of
              * done_round. */
             int       vround = (l < done_lines) ? (done_round + 1) : done_round;
-            uint64_t  val    = maskwr_over(key, l, vround);
+            uint64_t  val    = partialwrite_over(key, l, vround);
 
             for (w = 0; w < CL_WORDS; w++) {
-                uint64_t exp = maskwr_base(key, l, w);
+                uint64_t exp = partialwrite_base(key, l, w);
                 /* vround < 0: this line never saw a partial write in phase 2
                  * (abort in the middle of round 0) - then the target word
                  * still holds the base pattern unchanged. */
@@ -6577,7 +6579,7 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
                 }
                 uint64_t got = *(volatile uint64_t *)(line + w);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "MaskWr",
+                    log_error(ctx->thread_id, "PartialWrite",
                               (uint64_t)(win_off + (l * CL_WORDS + w) * 8),
                               exp, got,
                               (const volatile uint64_t *)(line + w));
@@ -6591,7 +6593,7 @@ static uint64_t test_maskwrite(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-maskwrite_done:;
+partialwrite_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
@@ -6616,7 +6618,7 @@ maskwrite_done:;
  * before - which is thereby guaranteed to be removed from every cache level
  * before it is read. Every step is therefore a real turnaround over the
  * memory bus, independent of the chunk size. */
-static inline uint64_t busturn_word(uint64_t seed, size_t l, size_t w, uint64_t key)
+static inline uint64_t busturnaround_word(uint64_t seed, size_t l, size_t w, uint64_t key)
 {
     /* A pure function of (l, w), no running RNG state: writing and the
      * verification offset by one line have to be able to compute the same
@@ -6646,7 +6648,7 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
          * that could be verified along with it in the same step. */
         for (size_t w = 0; w < CL_WORDS; w++)
             _mm_stream_si64((long long *)(p + w),
-                             (long long)busturn_word(seed, 0, w, key));
+                             (long long)busturnaround_word(seed, 0, w, key));
         _mm_sfence();
         bytes_iter += CACHE_LINE;
 
@@ -6667,7 +6669,7 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
             /* Write: current line via NT store (the cache is never touched) */
             for (size_t w = 0; w < CL_WORDS; w++)
                 _mm_stream_si64((long long *)(cur + w),
-                                 (long long)busturn_word(seed, l, w, key));
+                                 (long long)busturnaround_word(seed, l, w, key));
             _mm_sfence();
 
             /* Turnaround: evict the previous line, then read it - forces a
@@ -6677,10 +6679,10 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
             _mm_mfence();
 
             for (size_t w = 0; w < CL_WORDS && !g_stop; w++) {
-                uint64_t exp = busturn_word(seed, l - 1, w, key);
+                uint64_t exp = busturnaround_word(seed, l - 1, w, key);
                 uint64_t got = *(volatile uint64_t *)(prev + w);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "BusTurn",
+                    log_error(ctx->thread_id, "BusTurnaround",
                               (uint64_t)((l - 1) * CL_WORDS + w) * 8, exp, got,
                               (const volatile uint64_t *)(prev + w));
                     err++;
@@ -6700,10 +6702,10 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
                 _mm_clflush((void *)(lp + w));
             _mm_mfence();
             for (size_t w = 0; w < CL_WORDS && !g_stop; w++) {
-                uint64_t exp = busturn_word(seed, last, w, key);
+                uint64_t exp = busturnaround_word(seed, last, w, key);
                 uint64_t got = *(volatile uint64_t *)(lp + w);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "BusTurn",
+                    log_error(ctx->thread_id, "BusTurnaround",
                               (uint64_t)(last * CL_WORDS + w) * 8, exp, got,
                               (const volatile uint64_t *)(lp + w));
                     err++;
@@ -6808,10 +6810,10 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
             uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
             uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)idx*8, e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region+idx)*8, e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*2+idx)*8, e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStr", (uint64_t)(region*3+idx)*8, e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
+            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)idx*8, e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)(region+idx)*8, e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)(region*2+idx)*8, e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)(region*3+idx)*8, e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
             bytes_iter += 4 * sizeof(uint64_t);
         }
 
@@ -6918,10 +6920,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
             uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
+            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
             bytes_iter += 4 * sizeof(uint64_t);
         }
 
@@ -6963,10 +6965,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
                 uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
-                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
-                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
-                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStr", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
+                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
                 bytes_iter += 4 * sizeof(uint64_t);
             }
         }
@@ -7049,7 +7051,7 @@ static uint64_t test_fabricflood(ThreadCtx *ctx)
                 uint64_t exp = (uint64_t)(base + w) ^ key;
                 uint64_t got = *(volatile uint64_t *)(p + base + w);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "FabricFld",
+                    log_error(ctx->thread_id, "FabricFlood",
                               (uint64_t)(base + w) * 8, exp, got,
                               (const volatile uint64_t *)(p + base + w));
                     err++;
@@ -7215,7 +7217,7 @@ static void *pc_worker(void *arg)
      * does NOT depend on ctx->size/RAM% but is fixed at ns = g_pc_nslots =
      * 64K slots (4 MiB) (see test_prodcons()). A full traversal therefore
      * structurally takes only a few hundred microseconds, so the overshoot
-     * risk (double-digit seconds with BitReversal/RMWStorm on a large chunk)
+     * risk (double-digit seconds with AddrBitReverse/RMWStorm on a large chunk)
      * does not exist here in the first place. The deadline is already
      * enforced by the driver test_prodcons() via a 50ms poll (g_pc_running),
      * which limits the maximum overshoot to one slot traversal + 50ms -
@@ -7673,8 +7675,8 @@ static uint64_t test_ccdcross(ThreadCtx *ctx)
 }
 
 
-/* Global, lazily initialized shared buffer for FabChain (see the detailed
- * rationale in the comment at test_fabricchain below). The size is tied to
+/* Global, lazily initialized shared buffer for SharedChain (see the detailed
+ * rationale in the comment at test_sharedchain below). The size is tied to
  * the L3, independent of the per-thread buffer size.
  *
  * v0.7.3 -- two changes, neither to be reverted:
@@ -7682,39 +7684,39 @@ static uint64_t test_ccdcross(ThreadCtx *ctx)
  * 1. NO malloc'ed perm[] array any more. Previously there was an equally
  *    large size_t array next to the 128 MiB buffer, held for the whole
  *    process runtime AND read in the hot loop -- exactly the allocation
- *    pattern that triggered the reclaim livelock freeze in DepChain/PtrChase
+ *    pattern that triggered the reclaim livelock freeze in DependentChain/PointerChase
  *    (per thread there, only once here, hence defused but unnecessary).
  *    The chain build needs exclusively the FORWARD permutation
  *    (buf[F(k)] = F(k+1) ^ key) and the walk likewise only F(step+1) -- an
  *    inverse is needed nowhere. feistel_permute() therefore fits 1:1 and
- *    replaces the array outright, as in DepChain/PtrChase since v0.5.10.
+ *    replaces the array outright, as in DependentChain/PointerChase since v0.5.10.
  *
  * 2. Size = 4x L3 instead of a fixed 128 MiB. On an X3D CPU (96 MiB L3) the
  *    old 128 MiB were only 1.33x L3 -- and because ALL threads chase the same
  *    chain, they kept the working set hot for each other. Measured, 89% of
- *    all fills came from L2/L3 and only 10.8% from DRAM, even though FabChain
+ *    all fills came from L2/L3 and only 10.8% from DRAM, even though SharedChain
  *    is declared as a fabric test. The net memory requirement stays almost
  *    the same despite the larger buffer, since the perm[] array (point 1) is
  *    gone. */
-static uint64_t        *g_fabchain_shared = NULL;
-static size_t             g_fabchain_words = 0;
-static uint64_t           g_fabchain_key   = 0;
-static int                g_fabchain_hbits = 0;
-static pthread_mutex_t    g_fabchain_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t        *g_sharedchain_shared = NULL;
+static size_t             g_sharedchain_words = 0;
+static uint64_t           g_sharedchain_key   = 0;
+static int                g_sharedchain_hbits = 0;
+static pthread_mutex_t    g_sharedchain_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-#define FABCHAIN_FALLBACK_WORDS (16UL * 1024 * 1024) /* 128 MiB if L3 unknown */
-#define FABCHAIN_MAX_WORDS      (64UL * 1024 * 1024) /* 512 MiB Obergrenze         */
+#define SHAREDCHAIN_FALLBACK_WORDS (16UL * 1024 * 1024) /* 128 MiB if L3 unknown */
+#define SHAREDCHAIN_MAX_WORDS      (64UL * 1024 * 1024) /* 512 MiB Obergrenze         */
 
-static int fabchain_ensure_shared(void)
+static int sharedchain_ensure_shared(void)
 {
-    if (__atomic_load_n(&g_fabchain_shared, __ATOMIC_ACQUIRE)) return 1;
+    if (__atomic_load_n(&g_sharedchain_shared, __ATOMIC_ACQUIRE)) return 1;
 
-    pthread_mutex_lock(&g_fabchain_mutex);
-    if (!g_fabchain_shared) {
+    pthread_mutex_lock(&g_sharedchain_mutex);
+    if (!g_sharedchain_shared) {
         size_t l3 = ram_get_l3_cache_bytes();
         size_t wn = (l3 > 0) ? (4 * l3 / sizeof(uint64_t))
-                             : FABCHAIN_FALLBACK_WORDS;
-        if (wn > FABCHAIN_MAX_WORDS) wn = FABCHAIN_MAX_WORDS;
+                             : SHAREDCHAIN_FALLBACK_WORDS;
+        if (wn > SHAREDCHAIN_MAX_WORDS) wn = SHAREDCHAIN_MAX_WORDS;
 
         uint64_t *buf = ram_aligned_alloc(CACHE_LINE, wn * sizeof(uint64_t));
 
@@ -7737,21 +7739,21 @@ static int fabchain_ensure_shared(void)
             }
             flush_buffer((uint8_t *)buf, wn * sizeof(uint64_t));
 
-            g_fabchain_key   = key;
-            g_fabchain_hbits = hbits;
-            g_fabchain_words = wn;
-            __atomic_store_n(&g_fabchain_shared, buf, __ATOMIC_RELEASE);
+            g_sharedchain_key   = key;
+            g_sharedchain_hbits = hbits;
+            g_sharedchain_words = wn;
+            __atomic_store_n(&g_sharedchain_shared, buf, __ATOMIC_RELEASE);
         }
     }
-    pthread_mutex_unlock(&g_fabchain_mutex);
+    pthread_mutex_unlock(&g_sharedchain_mutex);
 
-    return g_fabchain_shared != NULL;
+    return g_sharedchain_shared != NULL;
 }
 
-/* --- FabricChain -----------------------------------------------------------
+/* --- SharedChain -----------------------------------------------------------
  * Dependent fabric chains: all threads access the same address space at the
  * same time, and every access depends on the result of the previous one.
- * Unlike DepChain (DRAM latency), the stress here is on the fabric path:
+ * Unlike DependentChain (DRAM latency), the stress here is on the fabric path:
  * many parallel dependent transfers from different threads that all have to
  * go over the same CCD<->IOD path.
  * With an FCLK marginal: retry cascades because every faulty transfer blocks
@@ -7761,18 +7763,18 @@ static int fabchain_ensure_shared(void)
  * DISJOINT chunk of the respective calling thread (see main():
  * ctxs[t].buf = buf + t*chunk). The comment "all threads share the start of
  * the buffer" was not true: there was never any real cross-thread sharing,
- * the test was effectively just DepChain with a fixed instead of a moving
- * window -- the actual point of FabChain (cross-thread fabric conflict on top
+ * the test was effectively just DependentChain with a fixed instead of a moving
+ * window -- the actual point of SharedChain (cross-thread fabric conflict on top
  * of the latency chain) was missing entirely.
  *
  * Fix: a genuinely global, lazily allocated shared buffer (see
- * fabchain_ensure_shared() below), independent of ctx->buf.
+ * sharedchain_ensure_shared() below), independent of ctx->buf.
  *
  * IMPORTANT - deliberately READ-ONLY after the one-off setup: the
  * permutation and the expected chain are generated ONCE globally (a fixed
  * seed, not per thread) and never written again afterwards. The obvious
  * approach ("every thread writes into the shared region with its own key")
- * was deliberately rejected: that is exactly the race bug pattern ShareStorm
+ * was deliberately rejected: that is exactly the race bug pattern FalseShare
  * had before the fix in 2.17/2.18 -- several threads overwrite each other,
  * the reading thread sees foreign values and wrongly reports them as memory
  * errors (false positives instead of real findings).
@@ -7788,18 +7790,18 @@ static int fabchain_ensure_shared(void)
  * stay unused for this test (the buffer is exclusively the global shared
  * region, not part of the per-thread coverage).
  * ---------------------------------------------------------------- */
-static uint64_t test_fabricchain(ThreadCtx *ctx)
+static uint64_t test_sharedchain(ThreadCtx *ctx)
 {
     uint64_t err = 0;
 
-    if (!fabchain_ensure_shared()) { ctx->errors += err; return err; }
+    if (!sharedchain_ensure_shared()) { ctx->errors += err; return err; }
 
-    uint64_t *shared = g_fabchain_shared;
-    size_t    wn     = g_fabchain_words;
-    uint64_t  key    = g_fabchain_key;
-    int       hbits  = g_fabchain_hbits;
+    uint64_t *shared = g_sharedchain_shared;
+    size_t    wn     = g_sharedchain_words;
+    uint64_t  key    = g_sharedchain_key;
+    int       hbits  = g_sharedchain_hbits;
     /* v0.7.3: the same permutation key as during the build in
-     * fabchain_ensure_shared() -- the chain has to be reproduced identically,
+     * sharedchain_ensure_shared() -- the chain has to be reproduced identically,
      * otherwise the verification fails across the board. */
     const uint64_t pkey = 0x5EED5EED5EED5EEDULL;
 
@@ -7824,12 +7826,12 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
                                    * as before. */
         for (size_t step = 0; step < wn && !g_stop; step++) {
             /* C-11: mid-loop deadline check, masked (0xFFFF) - wn depends on
-             * the L3 size (see fabchain_ensure_shared()), not on
+             * the L3 size (see sharedchain_ensure_shared()), not on
              * ctx->size/RAM%. */
             if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto fabricchain_done;
+                goto sharedchain_done;
             }
             size_t   expected = (size_t)feistel_permute(
                                     (uint64_t)((step0 + step + 1) % wn),
@@ -7838,7 +7840,7 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
             size_t   actual   = (size_t)(raw ^ key);
 
             if (actual != expected) {
-                log_error(ctx->thread_id, "FabChain",
+                log_error(ctx->thread_id, "SharedChain",
                           (uint64_t)pos * 8,
                           (uint64_t)expected ^ key, raw,
                           (const volatile uint64_t *)(shared + pos));
@@ -7852,13 +7854,13 @@ static uint64_t test_fabricchain(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, (uint64_t)wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-fabricchain_done:;
+sharedchain_done:;
 
     ctx->errors += err;
     return err;
 }
 
-/* --- LLCThrash -------------------------------------------------------------
+/* --- BidirectFabric -------------------------------------------------------------
  * Simultaneous LLC thrash + IMC write flood.
  * Two halves of the threads work at the same time:
  * - LLC eviction half: reads randomly through the entire buffer, exceeds the
@@ -7867,7 +7869,7 @@ fabricchain_done:;
  * Both directions on the fabric at once -> maximum bidirectional fabric
  * stress. With verification that the data is still correct after the storm.
  * ---------------------------------------------------------------------- */
-static uint64_t test_llcthrash(ThreadCtx *ctx)
+static uint64_t test_bidirectfabric(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
@@ -7890,7 +7892,7 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto llcthrash_done;
+                    goto bidirectfabric_done;
                 }
                 uint64_t val = xorshift64(&s) ^ key;
                 _mm_stream_si64((long long*)(p + i), (long long)val);
@@ -7905,12 +7907,12 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto llcthrash_done;
+                    goto bidirectfabric_done;
                 }
                 uint64_t exp = xorshift64(&s) ^ key;
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "LLCThrash",
+                    log_error(ctx->thread_id, "BidirectFabric",
                               (uint64_t)i * 8, exp, got,
                               (const volatile uint64_t *)(p + i));
                     err++;
@@ -7926,7 +7928,7 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
              * `(void)checksum`. Half of all threads therefore contributed
              * zero error detection, and their chunk stayed completely
              * unchecked during this test. Fixed via an address-derived
-             * pattern (as in FabricFld): the expected value follows from the
+             * pattern (as in FabricFlood): the expected value follows from the
              * index in O(1), so without extra memory and without changing the
              * access pattern. */
             uint64_t rng = seed ^ 0xDEAD000000000000ULL;
@@ -7938,7 +7940,7 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto llcthrash_done;
+                    goto bidirectfabric_done;
                 }
                 p[i] = (uint64_t)i ^ key;
                 bytes_iter += sizeof(uint64_t);
@@ -7950,14 +7952,14 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto llcthrash_done;
+                    goto bidirectfabric_done;
                 }
                 rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
                 size_t idx = (size_t)(rng >> 33) % n;
                 uint64_t exp = (uint64_t)idx ^ key;
                 uint64_t got = *(volatile uint64_t *)(p + idx);
                 if (got != exp) {
-                    log_error(ctx->thread_id, "LLCThrash",
+                    log_error(ctx->thread_id, "BidirectFabric",
                               (uint64_t)idx * 8, exp, got,
                               (const volatile uint64_t *)(p + idx));
                     err++;
@@ -7972,13 +7974,13 @@ static uint64_t test_llcthrash(ThreadCtx *ctx)
          * 8-byte reads through the entire buffer = 1x ctx->size. */
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-llcthrash_done:;
+bidirectfabric_done:;
 
     ctx->errors += err;
     return err;
 }
 
-/* --- SharingStorm ----------------------------------------------------------
+/* --- FalseShare ----------------------------------------------------------
  * False sharing storm with verification - a redesign without a global
  * barrier.
  *
@@ -8055,7 +8057,7 @@ static inline uint64_t share_word(uint64_t seed, size_t line, size_t lane)
     return x;
 }
 
-static uint64_t test_sharingstorm(ThreadCtx *ctx)
+static uint64_t test_falseshare(ThreadCtx *ctx)
 {
     uint64_t err = 0, iter = 0;
 
@@ -8144,7 +8146,7 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
              * substantial work per step. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto sharingstorm_done;
+                goto falseshare_done;
             }
 
             for (uint64_t round = 0; round < SHARE_ROUNDS && !g_stop; round++) {
@@ -8174,13 +8176,13 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
             if ((l & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto sharingstorm_done;
+                goto falseshare_done;
             }
             uint64_t *line = (uint64_t *)(base + l * CACHE_LINE);
             uint64_t  exp  = share_word(seed, l, lane);
             uint64_t  got  = *(volatile uint64_t *)(line + lane);
             if (got != exp) {
-                log_error(ctx->thread_id, "ShareStorm",
+                log_error(ctx->thread_id, "FalseShare",
                           (uint64_t)(group * group_bytes + l * CACHE_LINE
                                      + lane * sizeof(uint64_t)),
                           exp, got,
@@ -8194,7 +8196,7 @@ static uint64_t test_sharingstorm(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-sharingstorm_done:;
+falseshare_done:;
 
     ctx->errors += err;
     return err;
@@ -8235,28 +8237,28 @@ static const struct {
      * Spearman rho of -0.08, so practically not at all.
      *
      * Two positions deliberately do NOT sit at their measured place:
-     * - DepChain/PtrChase at 3/4 instead of 18/13. Their value lies in
+     * - DependentChain/PointerChase at 3/4 instead of 18/13. Their value lies in
      *   error propagation - a flipped bit changes the next address and
      *   amplifies itself. That is a detection quality no load metric can
      *   see (y-cruncher class).
-     * - ShareStorm (13) and RefreshStr (14) stand higher than measured
+     * - FalseShare (13) and REFIBoundary (14) stand higher than measured
      *   because Quick & Dirty needs one FCLK and one tREFI test. Until
      *   v0.9.0 that was tied to the first 15 indices, and ProdCons (15)
      *   held the second FCLK place there. Since Quick & Dirty is an
      *   explicit list, the requirement hangs on that list instead of on an
-     *   index range: it holds ShareStorm, RefreshStr and LLCThrash (26).
+     *   index range: it holds FalseShare, REFIBoundary and BidirectFabric (26).
      *   Their positions here are kept all the same - they were argued for
      *   over three versions, and nothing measured speaks against them.
      *
      * Three tests are under-captured by the measurements and stand higher
      * than their numbers alone would give:
-     * - SSOStorm (7): the DQ switching current is dissipated in the drivers
-     *   of the DIMM, outside any readable energy domain. SSOStorm and
-     *   WriteStorm are deliberately built access-identical and measure
+     * - SSOToggle (7): the DQ switching current is dissipated in the drivers
+     *   of the DIMM, outside any readable energy domain. SSOToggle and
+     *   WriteFlood are deliberately built access-identical and measure
      *   within 1 % at EVERY size. Analytically the sso_word() patterns flip
      *   99.2 % of all 32 DQ per beat on average, against 50 % with random
      *   data - twice the switching current.
-     * - LoadStep (19): load changes of 1-20 kHz lie below any practically
+     * - PMICLoadStep (19): load changes of 1-20 kHz lie below any practically
      *   achievable sampling rate. Only the time average is measured, and
      *   that is low by construction.
      * - CCDCross (16): skips on single-CCD CPUs and is therefore still
@@ -8266,92 +8268,92 @@ static const struct {
      *   measurement from a multi-CCD CPU is available, it can move forward
      *   without further discussion.
      *
-     * v0.9.1 sorted RowCycle in at 11 (measured, see there); everything
+     * v0.9.1 sorted SameBankCycle in at 11 (measured, see there); everything
      * from the former index 11 on moved up by one.
      *
      * On future changes: is_fclk_test(), QD_ORDER[] in case 1 and the index
      * strings in the print_preset_line() calls depend on these positions and
      * have to move along. --- */
     /* --- Measured peak: the highest saturation of their respective axis.
-     * CacheEvict backs up the memory pipeline the most of the whole suite
-     * (latency 3.35x idle), MaskWr is the only one to saturate the write
-     * path (0.97 store queue), RdRdStr drives the second highest activation
+     * LLCEvict backs up the memory pipeline the most of the whole suite
+     * (latency 3.35x idle), PartialWrite is the only one to saturate the write
+     * path (0.97 store queue), RdRdStress drives the second highest activation
      * rate. --- */
-    { "CacheEvict", "Organic LLC eviction (no clflush, write-back bursts)",       test_cacheevict,   NULL },
-    { "MaskWr",     "Partial-line writes — byte masking / on-die-ECC RMW path",   test_maskwrite,    NULL },
-    { "RdRdStr",    "Interleaved cross-region reads (tRDRD_SC/SD/DD)",            test_rdrdstress,   NULL },
+    { "LLCEvict",        "Organic LLC eviction (no clflush, write-back bursts)",            test_llcevict,        NULL },
+    { "PartialWrite",    "Partial-line writes — byte masking / on-die-ECC RMW path",        test_partialwrite,    NULL },
+    { "RdRdStress",      "Interleaved cross-region reads (tRDRD_SC/SD/DD)",                 test_rdrdstress,      NULL },
     /* --- Error propagation, y-cruncher class (see the header) --- */
-    { "DepChain",   "Dependent read chain (error propagation, latency stress)",   test_depchain,     NULL },
-    { "PtrChase",   "Random pointer-chase (scattered reads, high MLP, no prefetch)", test_ptrchase,     NULL },
+    { "DependentChain",  "Dependent read chain (error propagation, latency stress)",        test_dependentchain,  NULL },
+    { "PointerChase",    "Random pointer-chase (scattered reads, high MLP, no prefetch)",   test_pointerchase,    NULL },
     /* --- Strong measured values, each on its own mechanism --- */
-    { "TLBStress",  "TLB thrash + page-walk IMC load (4K page stride)",           test_tlbstress,    NULL },
-    { "BitReversal","FFT bit-reversal pattern (addr-bit / interleave stress)",     test_bitreversal,  NULL },
-    { "SSOStorm",   "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssostorm, NULL },
-    { "RMWStorm",   "Read-modify-write storm (atomic throughput, thread-local)",  test_rmwstorm,     NULL },
-    { "TwoLane",    "Dual-buffer interleave (DDR5 sub-channel IMC)",              test_twolane,      NULL },
+    { "TLBWalk",         "TLB thrash + page-walk IMC load (4K page stride)",                test_tlbwalk,         NULL },
+    { "AddrBitReverse",  "FFT bit-reversal pattern (addr-bit / interleave stress)",         test_addrbitreverse,  NULL },
+    { "SSOToggle",       "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssotoggle,       NULL },
+    { "RMWStorm",        "Read-modify-write storm (atomic throughput, thread-local)",       test_rmwstorm,        NULL },
+    { "SubChannelPair",  "Dual-buffer interleave (DDR5 sub-channel IMC)",                   test_subchannelpair,  NULL },
     /* --- Row and write load: high activation rates, but a mechanism
      * several tests share --- */
-    { "WrWrStr",    "Interleaved cross-region writes (tWRWR_SC/SD/DD)",           test_wrwrstress,   NULL },
+    { "WrWrStress",      "Interleaved cross-region writes (tWRWR_SC/SD/DD)",                test_wrwrstress,      NULL },
     /* --- Measured in only after the fact (v0.8.8 appended it at 29 because
      * no measurement existed yet, v0.9.1 sorted it in): 255 million row
      * activations/s and 62.8 ns per access and thread on the 9800X3D at
      * 6000 MT/s -- a full tRC cycle, the accesses really do serialize at the
-     * bank. Second on the activation axis behind FAWStorm, which drives more
+     * bank. Second on the activation axis behind FourActWindow, which drives more
      * of them (589 million/s) but bank-PARALLEL. Coverage uniqueness 1.0:
      * the only test of the suite producing row conflicts INSIDE one bank
-     * (tRP/tRAS/tRC), which is what lifts it past FAWStorm here. --- */
-    { "RowCycle",   "Same-bank row-conflict cycling (tRP/tRAS/tRC, measured banks)", test_rowcycle, NULL },
-    { "FAWStorm",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",       test_fawstorm,     NULL },
+     * (tRP/tRAS/tRC), which is what lifts it past FourActWindow here. --- */
+    { "SameBankCycle",   "Same-bank row-conflict cycling (tRP/tRAS/tRC, measured banks)",   test_samebankcycle,   NULL },
+    { "FourActWindow",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",            test_fouractwindow,   NULL },
     /* --- Secures the requirements for Quick & Dirty: two FCLK tests
-     * (ShareStorm here, LLCThrash at 26) and one tREFI test --- */
-    { "ShareStorm", "False-sharing storm — MESI invalidation cascade (FCLK)",     test_sharingstorm, NULL },
-    { "RefreshStr", "tREFI boundary stress (refresh window timing)",              test_refreshstress, NULL },
-    { "ProdCons",   "Producer/Consumer coherency storm — Fabric invalidation",    test_prodcons,     NULL },
+     * (FalseShare here, BidirectFabric at 26) and one tREFI test --- */
+    { "FalseShare",      "False-sharing storm — MESI invalidation cascade (FCLK)",          test_falseshare,      NULL },
+    { "REFIBoundary",    "tREFI boundary stress (refresh window timing)",                   test_refiboundary,    NULL },
+    { "ProdCons",        "Producer/Consumer coherency storm — Fabric invalidation",         test_prodcons,        NULL },
     /* ===== ProdCons is where the Quick & Dirty range used to end (0-14).
      * Since v0.9.0 that preset is an explicit list -- 0-4, 6-10, 12-14 plus
-     * WriteStorm (21) and LLCThrash (26), see QD_ORDER[] in case 1 of
-     * run_interactive_menu(). Neither ProdCons nor RowCycle is part of it. ===== */
-    { "CCDCross",   "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",   test_ccdcross,     ccdcross_avail },
+     * WriteFlood (21) and BidirectFabric (26), see QD_ORDER[] in case 1 of
+     * run_interactive_menu(). Neither ProdCons nor SameBankCycle is part of it. ===== */
+    { "CCDCross",        "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",         test_ccdcross,        ccdcross_avail },
     /* --- Midfield --- */
-    { "BankConfl",  "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",    test_bankconflict, NULL },
-    { "Random",     "Pseudo-random data (new seed each iter)",                    test_random,       NULL },
-    { "LoadStep",   "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)", test_loadstep, NULL },
-    { "RowCross",   "Cross-row activate stress (tRAS / tRC / tRRD)",              test_rowcross,     NULL },
-    { "WriteStorm", "NT-store write-queue flood (tWR stress)",                     test_writestorm,   NULL },
-    { "FabricFld",  "Parallel random CL-requests — Infinity Fabric flood",        test_fabricflood,  NULL },
+    { "FullRowConflict", "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",         test_fullrowconflict, NULL },
+    { "RandomData",      "Pseudo-random data (new seed each iter)",                         test_randomdata,      NULL },
+    { "PMICLoadStep",    "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)",   test_pmicloadstep,    NULL },
+    { "RowHopping",      "Cross-row activate stress (tRAS / tRC / tRRD)",                   test_rowhopping,      NULL },
+    { "WriteFlood",      "NT-store write-queue flood (tWR stress)",                         test_writeflood,      NULL },
+    { "FabricFlood",     "Parallel random CL-requests — Infinity Fabric flood",             test_fabricflood,     NULL },
     /* --- Measured weak, but the only access to their mechanism:
      * Hammer produces hardly any bus load (latency and uncore power at idle
      * level), which is right for a targeted row hammer on a few rows - its
      * effect lies in activations per row, not in bus load. --- */
-    { "ActStorm",   "Maximum activate rate on a measured bank + verify",          test_actstorm,     NULL },
-    { "SoakRetain", "Multi-second retention soak (tREFI margin, weak cells)",     test_soakretain,   NULL },
-    { "HammerStorm","Hammer + simultaneous random write (IMC cmd queue stress)",  test_hammerstorm,  NULL },
+    { "ActBurst",        "Maximum activate rate on a measured bank + verify",               test_actburst,        NULL },
+    { "SoakRetain",      "Multi-second retention soak (tREFI margin, weak cells)",          test_soakretain,      NULL },
+    { "QueueOverflow",   "Hammer + simultaneous random write (IMC cmd queue stress)",       test_queueoverflow,   NULL },
     /* --- Weak AND redundantly covered: candidates if Standard and
-     * Overnight are thinned out later. BusTurn is the weakest test of the
+     * Overnight are thinned out later. BusTurnaround is the weakest test of the
      * suite on every measured axis (latency 1.19x, uncore power 0.8 W BELOW
      * idle). --- */
-    { "LLCThrash",  "Simultaneous LLC eviction + NT-write flood — bidirectional", test_llcthrash,    NULL },
-    { "BusTurn",    "Read↔Write bus turnaround stress (tRDWR / tWRRD)",          test_busturnaround, NULL },
-    { "SeqStorm",   "NT-store burst + flush (IMC write buffer / tRFC)",           test_seqstorm,     NULL },
-    { "FabChain",   "Dependent chain through shared region — Fabric retry stress",test_fabricchain,  NULL },
+    { "BidirectFabric",  "Simultaneous LLC eviction + NT-write flood — bidirectional",      test_bidirectfabric,  NULL },
+    { "BusTurnaround",   "Read↔Write bus turnaround stress (tRDWR / tWRRD)",                test_busturnaround,   NULL },
+    { "NTBurstFlush",    "NT-store burst + flush (IMC write buffer / tRFC)",                test_ntburstflush,    NULL },
+    { "SharedChain",     "Dependent chain through shared region — Fabric retry stress",     test_sharedchain,     NULL },
 };
 
 #define NUM_TESTS ((int)(sizeof(TESTS)/sizeof(TESTS[0])))
 
 /* v0.10.0: the tests that carry the size scale (see g_size_scale): the
- * windowed ones plus BitReversal and RdRdStr. By function, not by index --
- * the index order is a measurement result and moves. HammerStorm is not
+ * windowed ones plus AddrBitReverse and RdRdStress. By function, not by index --
+ * the index order is a measurement result and moves. QueueOverflow is not
  * among them: its verified zone is the whole lower 75 % already, the
  * window only places the aggressor. */
 static int test_is_size_scaled(int ti)
 {
     TestFn f = TESTS[ti].fn;
-    return f == test_maskwrite   || f == test_depchain   ||
-           f == test_ptrchase    || f == test_bitreversal ||
-           f == test_wrwrstress  || f == test_fawstorm   ||
-           f == test_refreshstress || f == test_bankconflict ||
-           f == test_loadstep    || f == test_rowcross   ||
-           f == test_actstorm    || f == test_rdrdstress;
+    return f == test_partialwrite   || f == test_dependentchain   ||
+           f == test_pointerchase    || f == test_addrbitreverse ||
+           f == test_wrwrstress  || f == test_fouractwindow   ||
+           f == test_refiboundary || f == test_fullrowconflict ||
+           f == test_pmicloadstep    || f == test_rowhopping   ||
+           f == test_actburst    || f == test_rdrdstress;
 }
 
 /* Seconds one invocation of test ti runs. */
@@ -8705,19 +8707,19 @@ static void format_test_mask(const int *mask, char *buf, size_t buflen)
     }
 }
 
-/* FCLK test indices -- since the hardness resort (FabChain/LLCThrash/
- * ShareStorm moved forward, FabricFld/ProdCons as the weaker pure flood tests
+/* FCLK test indices -- since the hardness resort (SharedChain/BidirectFabric/
+ * FalseShare moved forward, FabricFlood/ProdCons as the weaker pure flood tests
  * behind them) no longer contiguous, hence an explicit list instead of a
  * range check. Has to match the actual positions in TESTS[]. */
 static int is_fclk_test(int idx)
 {
     /* v0.8.2: through the resort on a measured basis, from {11,12,13,15,16,17}
-     * to {12,14,15,21,25,28}, and with the RowCycle insert of v0.9.1 to
+     * to {12,14,15,21,25,28}, and with the SameBankCycle insert of v0.9.1 to
      * {13,15,16,22,26,29}. The six tests themselves are unchanged, they are
      * only no longer next to each other -- the fabric tests share one
      * mechanism and therefore fall far apart in the coverage weighting. Still
      * deliberately an explicit list instead of a range check.
-     * Quick & Dirty holds ShareStorm (13) and, since v0.9.0, LLCThrash (26)
+     * Quick & Dirty holds FalseShare (13) and, since v0.9.0, BidirectFabric (26)
      * -- the previously documented rule "exactly the 3 hardest FCLK tests"
      * has been dropped, it never said by what "hardest" is measured. New
      * requirement: at least two. */
@@ -8944,7 +8946,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     size_t freeb  = ram_get_free_bytes();
     char   line[256];
 
-    /* v0.6.2: RAM speed for RefreshStr's tREFI probing (see
+    /* v0.6.2: RAM speed for REFIBoundary's tREFI probing (see
      * compute_refresh_intervals()). v0.8.5: the SMBIOS/DMI auto detection
      * formerly called here has been removed -- it delivered wrong values on
      * both platforms (Windows sometimes >1 million MT/s, Linux consistently a
@@ -9056,7 +9058,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf(COL_BOLD "Tools\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
-        printf("  [7] Edit RAM frequency + tREFI (used by RefreshStr's tREFI probing)\n");
+        printf("  [7] Edit RAM frequency + tREFI (used by REFIBoundary's tREFI probing)\n");
         printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
         if (g_sound_alerts)
             printf("  [9] Sound: ON (%s)\n", g_sound_desc);
@@ -9091,25 +9093,25 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  *
                  * NO LONGER the index range 0-14 (v0.8.2 to v0.8.16), hence
                  * an explicit list -- same reason as is_fclk_test(). The
-                 * indices below are the ones of v0.9.1, which sorted RowCycle
+                 * indices below are the ones of v0.9.1, which sorted SameBankCycle
                  * in at 11 and moved everything from the former 11 on up by
-                 * one; RowCycle itself is NOT part of the preset (one hit in
+                 * one; SameBankCycle itself is NOT part of the preset (one hit in
                  * 33 full-suite passes is too thin). Two
                  * swaps, both from the errorlog evaluation over 62 runs on
                  * five machines (points 2 and 4 of that evaluation):
-                 *   TLBStress (5)  -> WriteStorm (21)
-                 *   ProdCons  (15) -> LLCThrash  (26)
-                 * TLBStress produced 0 errors in 85 passes across every
+                 *   TLBWalk (5)  -> WriteFlood (21)
+                 *   ProdCons  (15) -> BidirectFabric  (26)
+                 * TLBWalk produced 0 errors in 85 passes across every
                  * machine, mode and version, ProdCons 0 in 43 full-suite
                  * passes -- and ProdCons needs a median of 170 s to its find,
                  * more than the entire 120 s window, so it cannot contribute
-                 * to a screening preset at all. LLCThrash is the strongest
-                 * detector of the suite on equal exposure, WriteStorm the
+                 * to a screening preset at all. BidirectFabric is the strongest
+                 * detector of the suite on equal exposure, WriteFlood the
                  * fastest. Modelled detection on a faulty machine rises from
                  * 84 % to 91 % at an unchanged 60 minutes.
                  *
-                 * The requirements still hold: two FCLK tests (ShareStorm 13,
-                 * LLCThrash 26) and one tREFI test (RefreshStr 14).
+                 * The requirements still hold: two FCLK tests (FalseShare 13,
+                 * BidirectFabric 26) and one tREFI test (REFIBoundary 14).
                  * CCDCross (16) deliberately stays OUT -- on single-CCD CPUs
                  * a "quick" preset would otherwise carry a test that only
                  * reports itself unavailable.
@@ -9120,8 +9122,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * independently of each other (Spearman +0.01). The set of
                  * the 10 best pooled detectors loses 7 of 18 error runs of
                  * the Quick & Dirty corpus, because those machines are found
-                 * by exactly the low-rate tests -- RdRdStr, ShareStorm,
-                 * BitReversal and MaskWr hold 6 sole finds there. Breadth is
+                 * by exactly the low-rate tests -- RdRdStress, FalseShare,
+                 * AddrBitReverse and PartialWrite hold 6 sole finds there. Breadth is
                  * the hedge against that; a narrower set would be fitted to
                  * the two machines that happen to dominate the corpus.
                  *
@@ -9129,7 +9131,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * (see g_run_order). Rates pooled over the Quick & Dirty AND
                  * the full-suite runs of every faulty machine, counting only
                  * finds within 120 s -- pooling matters, the full-suite runs
-                 * alone would sort RdRdStr and MaskWr to the back although
+                 * alone would sort RdRdStress and PartialWrite to the back although
                  * they are the fastest first detectors of the Q&D corpus.
                  * Costs nothing and does not change what runs: it only brings
                  * the first FAIL forward, from a median of 17 min to 3 min.
@@ -9140,8 +9142,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * Measured (9800X3D, buffers of 19.3 and 7.3 GiB, extrapolated
                  * from those to 55 GiB):
                  * - Full sweep tests cover the chunk completely per iteration
-                 *   anyway, ShareStorm works in a fixed arena.
-                 * - The window tests (MaskWr, FAWStorm, RefreshStr, WrWrStr)
+                 *   anyway, FalseShare works in a fixed arena.
+                 * - The window tests (PartialWrite, FourActWindow, REFIBoundary, WrWrStress)
                  *   gain a second window placement with the second pass. That
                  *   only takes effect, however, since the placement is
                  *   determined via mix64(seed) instead of seed % span (see
@@ -9156,7 +9158,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  *   gets aborted.
                  * The only thing against it is that every pass costs one
                  * started, unverified final iteration. At 2x32 GiB that
-                 * measurably affects only BitReversal and WrWrStr and changes
+                 * measurably affects only AddrBitReverse and WrWrStress and changes
                  * exactly one completed iteration over the whole run. */
         {
             /* Sorted by measured detection rate per 120 s pass, highest
@@ -9164,29 +9166,29 @@ static int run_interactive_menu(int *mem_pct, int *passes,
              * mask below is built from this array so the two cannot drift
              * apart.
              *
-             * SSOStorm's 14 % is a LOWER BOUND, measured before v0.8.16 when
+             * SSOToggle's 14 % is a LOWER BOUND, measured before v0.8.16 when
              * DBI neutralised its patterns. Counter-measurement of 07.09.2026
-             * (a tester's 8700F, 3 x 150 s against WriteStorm): an error
-             * in 3 of 3 passes, on a profile where SSOStorm stood at 0/9 with
+             * (a tester's 8700F, 3 x 150 s against WriteFlood): an error
+             * in 3 of 3 passes, on a profile where SSOToggle stood at 0/9 with
              * the old patterns. Three passes on one machine are not a rate,
              * so the position stays until the corpus carries it -- but do not
              * read the 14 % as current. */
             static const int QD_ORDER[] = {
-                26,  /* LLCThrash   49 % */
-                21,  /* WriteStorm  36 % */
+                26,  /* BidirectFabric   49 % */
+                21,  /* WriteFlood  36 % */
                  8,  /* RMWStorm    31 % */
-                10,  /* WrWrStr     30 % */
-                 9,  /* TwoLane     26 % */
-                12,  /* FAWStorm    26 % */
-                13,  /* ShareStorm  26 % */
-                 0,  /* CacheEvict  21 % */
-                 6,  /* BitReversal 19 % */
-                14,  /* RefreshStr  18 % */
-                 3,  /* DepChain    16 % */
-                 2,  /* RdRdStr     15 % */
-                 7,  /* SSOStorm    14 % */
-                 4,  /* PtrChase    12 % */
-                 1   /* MaskWr      10 % */
+                10,  /* WrWrStress     30 % */
+                 9,  /* SubChannelPair     26 % */
+                12,  /* FourActWindow    26 % */
+                13,  /* FalseShare  26 % */
+                 0,  /* LLCEvict  21 % */
+                 6,  /* AddrBitReverse 19 % */
+                14,  /* REFIBoundary  18 % */
+                 3,  /* DependentChain    16 % */
+                 2,  /* RdRdStress     15 % */
+                 7,  /* SSOToggle    14 % */
+                 4,  /* PointerChase    12 % */
+                 1   /* PartialWrite      10 % */
             };
             const int qd_n = (int)(sizeof(QD_ORDER) / sizeof(QD_ORDER[0]));
 
@@ -9208,9 +9210,9 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * thousands of iterations per invocation.
                  * Measured at 2x32 GiB: coverage 20.1 % -> 28.1 % with a
                  * runtime 1.2 h shorter at the same time. The lower bound for
-                 * test_secs is around 122 s (below that BitReversal, with 24 s
+                 * test_secs is around 122 s (below that AddrBitReverse, with 24 s
                  * per iteration, falls under a fifth of the window); this
-                 * only became possible once WrWrStr was windowed, before that
+                 * only became possible once WrWrStress was windowed, before that
                  * the bound was 283 s.
                  * DEFAULT_PASSES/DEFAULT_TEST_SECS carry these values because
                  * the start configuration of the menu is exactly this preset
@@ -9305,7 +9307,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         case 6:
             printf("\n" COL_BOLD "Available tests:\n" COL_RESET);
             for (int i = 0; i < NUM_TESTS; i++)
-                printf("  %2d  %-12s  %s\n", i, TESTS[i].name, TESTS[i].desc);
+                printf("  %2d  %-15s  %s\n", i, TESTS[i].name, TESTS[i].desc);
             printf("\nPress Enter to return to menu...");
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
@@ -9316,7 +9318,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                    * See compute_refresh_intervals() for its use.
                    * v0.7.3: additionally the actual tREFI value programmed in
                    * the BIOS (nCK) -- optional, no detection possible for it.
-                   * If it is known together with the frequency, RefreshStr
+                   * If it is known together with the frequency, REFIBoundary
                    * probes only this one actually applicable point instead of
                    * the 5-point ladder -- see the detailed rationale at
                    * compute_refresh_intervals(). */
@@ -9379,7 +9381,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
 
             printf("\n" COL_BOLD "Available tests:\n" COL_RESET);
             for (int i = 0; i < NUM_TESTS; i++)
-                printf("  %2d  %-12s  %s\n", i, TESTS[i].name, TESTS[i].desc);
+                printf("  %2d  %-15s  %s\n", i, TESTS[i].name, TESTS[i].desc);
 
             printf("\n  Test indices (comma, 'all') [%s]: ", cur_tests);
             fflush(stdout);
@@ -9554,8 +9556,8 @@ static int file_exists(const char *path)
 /* v0.10.5: one run, from the settings the menu returned to the RESULTS --
  * split out of main() so the program can go back to the menu afterwards.
  * Returns the run's exit code. Everything a run accumulates is reset at the
- * top. The FabChain chain is deliberately NOT reset: it is fixed for the
- * whole process lifetime (see fabchain_ensure_shared()). */
+ * top. The SharedChain chain is deliberately NOT reset: it is fixed for the
+ * whole process lifetime (see sharedchain_ensure_shared()). */
 static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
                      int *test_mask, int ram_speed_mts, int ram_trefi,
                      const char *active_preset)
@@ -9572,7 +9574,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
     g_cur_test     = -1;
     memset(g_summary, 0, sizeof(g_summary));
 
-    /* v0.6.2: compute RefreshStr's tREFI probe points once before the test
+    /* v0.6.2: compute REFIBoundary's tREFI probe points once before the test
      * threads start -- ram_speed_mts may be 0 (neither detected nor edited),
      * in which case compute_refresh_intervals() falls back to the 3-speed
      * hedge (see there). v0.7.3: ram_trefi in addition -- if it is known
@@ -9694,8 +9696,8 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
      *
      * Why the header grew: error logs from several machines and versions get
      * pooled for the detection statistics, and without these lines a log
-     * cannot be attributed. The test order changed with v0.8.2, RowCross and
-     * BankConfl changed their verification with v0.8.8, and a detection rate
+     * cannot be attributed. The test order changed with v0.8.2, RowHopping and
+     * FullRowConflict changed their verification with v0.8.8, and a detection rate
      * per test only means something together with passes, seconds per test
      * and buffer size -- the exposure is the denominator of every rate. */
     {
@@ -9826,7 +9828,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
                 fprintf(g_logfile, "Coverage: full (windows walk the whole buffer)\n");
             fprintf(g_logfile, "\n");
 
-            fprintf(g_logfile, "%-6s  %-4s  %-12s  %-18s  %-18s  %-18s\n",
+            fprintf(g_logfile, "%-6s  %-4s  %-15s  %-18s  %-18s  %-18s\n",
                     "STATUS", "T#", "Test", "Offset", "Expected", "Got");
             fflush(g_logfile);
         }
@@ -9947,13 +9949,13 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
             if (TESTS[ti].avail) {
                 const char *why = TESTS[ti].avail();
                 if (why) {
-                    printf("  %-12s  " COL_YELLOW "SKIP" COL_RESET "  (%s)\n",
+                    printf("  %-15s  " COL_YELLOW "SKIP" COL_RESET "  (%s)\n",
                            TESTS[ti].name, why);
                     fflush(stdout);
                     g_summary[ti].skipped     = 1;
                     g_summary[ti].skip_reason = why;
                     if (g_logfile) {
-                        fprintf(g_logfile, "SKIP   --    %-12s  %s\n",
+                        fprintf(g_logfile, "SKIP   --    %-15s  %s\n",
                                 TESTS[ti].name, why);
                         fflush(g_logfile);
                     }
@@ -9989,7 +9991,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
 
             __atomic_store_n(&g_iter_done, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&g_bytes_done, 0, __ATOMIC_RELAXED);
-            /* HammerStorm's measurement gate, see g_bankset_gate */
+            /* QueueOverflow's measurement gate, see g_bankset_gate */
             __atomic_store_n(&g_bankset_gate, 0, __ATOMIC_RELAXED);
             uint64_t errors_before_test = g_errors;
 
@@ -10194,9 +10196,9 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
      * across all passes (a true average, not an instantaneous
      * measurement). */
     const char *cov_head = g_full_coverage ? "    Coverage" : "";
-    printf("\n  %-12s  %8s  %12s%s\n", "Test", "Errors", "Throughput", cov_head);
+    printf("\n  %-15s  %8s  %12s%s\n", "Test", "Errors", "Throughput", cov_head);
     if (g_logfile)
-        fprintf(g_logfile, "\n  %-12s  %8s  %12s%s\n", "Test", "Errors",
+        fprintf(g_logfile, "\n  %-15s  %8s  %12s%s\n", "Test", "Errors",
                 "Throughput", cov_head);
     for (int i = 0; i < NUM_TESTS; i++) {
         /* v0.8.1: list skipped tests with a stated reason instead of
@@ -10206,14 +10208,14 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
          * should see that nothing was checked here instead of having to
          * interpret a gap. */
         if (g_summary[i].skipped && !g_summary[i].ran) {
-            printf("  %-12s  %s%8s%s  %14s\n",
+            printf("  %-15s  %s%8s%s  %14s\n",
                    TESTS[i].name, COL_YELLOW, "skip", COL_RESET,
                    g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
             if (g_csvfile)
                 fprintf(g_csvfile, "%s;skip;%s\r\n", TESTS[i].name,
                         g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
             if (g_logfile)
-                fprintf(g_logfile, "  %-12s  %8s  %14s\n",
+                fprintf(g_logfile, "  %-15s  %8s  %14s\n",
                         TESTS[i].name, "skip",
                         g_summary[i].skip_reason ? g_summary[i].skip_reason : "");
             continue;
@@ -10230,7 +10232,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
         if (g_summary[i].cov_seen)
             snprintf(cov_str, sizeof(cov_str), "  %6.1f %%",
                      g_summary[i].cov_min);
-        printf("  %-12s  %s%8" PRIu64 "%s  %9.1f GB/s%s\n",
+        printf("  %-15s  %s%8" PRIu64 "%s  %9.1f GB/s%s\n",
                TESTS[i].name,
                g_summary[i].errors ? COL_RED : COL_GREEN,
                g_summary[i].errors, COL_RESET,
@@ -10242,7 +10244,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
                     TESTS[i].name, g_summary[i].errors, speed_str);
         }
         if (g_logfile)
-            fprintf(g_logfile, "  %-12s  %8" PRIu64 "  %9.1f GB/s%s\n",
+            fprintf(g_logfile, "  %-15s  %8" PRIu64 "  %9.1f GB/s%s\n",
                     TESTS[i].name, g_summary[i].errors, gbps, cov_str);
     }
     if (g_csvfile) {
@@ -10259,19 +10261,19 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
          * hidden menu code "1337" (expert mode, see g_expert_mode). The log
          * file always stays complete regardless. */
         if (g_expert_mode) {
-            printf("  %-4s  %-12s  %-18s  %-18s  %-18s\n",
+            printf("  %-4s  %-15s  %-18s  %-18s  %-18s\n",
                    "T#", "Test", "Offset", "Expected", "Got");
             for (unsigned i = 0; i < g_errlog_idx; i++) {
-                printf("  %-4d  %-12s  0x%016" PRIx64 "  0x%016" PRIx64
+                printf("  %-4d  %-15s  0x%016" PRIx64 "  0x%016" PRIx64
                        "  0x%016" PRIx64 "\n",
                        g_errlog[i].thread_id, g_errlog[i].test_name,
                        g_errlog[i].address_offset,
                        g_errlog[i].expected, g_errlog[i].actual);
             }
         } else {
-            printf("  %-4s  %-12s\n", "T#", "Test");
+            printf("  %-4s  %-15s\n", "T#", "Test");
             for (unsigned i = 0; i < g_errlog_idx; i++) {
-                printf("  %-4d  %-12s\n",
+                printf("  %-4d  %-15s\n",
                        g_errlog[i].thread_id, g_errlog[i].test_name);
             }
         }

@@ -3,6 +3,25 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.10.7  -  Test names by mechanism
+--------------------------------------------------------------------------------
+  - 26 of 30 tests renamed so that the name says what the test does: no more
+    "Storm", abbreviations spelled out (RdRdStress, WrWrStress, FabricFlood,
+    BankConflict became FullRowConflict). Indices unchanged; log and CSV carry
+    the new names, old logs keep theirs.
+  - Old -> new: CacheEvict LLCEvict, MaskWr PartialWrite, DepChain
+    DependentChain, PtrChase PointerChase, TLBStress TLBWalk, BitReversal
+    AddrBitReverse, SSOStorm SSOToggle, TwoLane SubChannelPair, RowCycle
+    SameBankCycle, FAWStorm FourActWindow, ShareStorm FalseShare, RefreshStr
+    REFIBoundary, BankConfl FullRowConflict, Random RandomData, LoadStep
+    PMICLoadStep, RowCross RowHopping, WriteStorm WriteFlood, FabricFld
+    FabricFlood, ActStorm ActBurst, HammerStorm QueueOverflow, LLCThrash
+    BidirectFabric, BusTurn BusTurnaround, SeqStorm NTBurstFlush, FabChain
+    SharedChain. RMWStorm, ProdCons, CCDCross, SoakRetain stay.
+  - Log phase names: TwoLaneHi/Lo/SwHi/SwLo are now SubChPairHi/Lo/SwHi/SwLo,
+    SeqStormInv is NTBurstFlushInv. The name column in all outputs is 15
+    characters wide; dq_analysis.py maps the old names of earlier logs.
+--------------------------------------------------------------------------------
 v0.10.6  -  Re-read of the failing cell
 --------------------------------------------------------------------------------
   - On every error the failing word is flushed from the cache and read from
