@@ -116,7 +116,7 @@ def dq_analysis(errors):
     held = [0] * 32         # ... / held its level
     base_tog = [0] * 32     # usable errors whose expected word toggles the pin
     word = [0] * 8          # errors per word of the line
-    used = skipped = single = multi = one_lane = to_zero = to_one = dbi = 0
+    used = skipped = single = multi = one_lane = to_zero = to_one = slip = 0
     usable = []
 
     for err in errors:
@@ -129,15 +129,18 @@ def dq_analysis(errors):
         usable.append(err)
         word[(off >> 3) & 7] += 1
 
-        lanes, inverted = set(), False
+        # Beat slip: the byte holds what its lane carries in the other beat
+        # of the word (bytes b and b^4 are one lane); at least two bits.
+        lanes, slipped = set(), False
         for b in range(8):
             byte = (x >> (8 * b)) & 0xFF
             if byte:
                 lanes.add(b % 4)
-                inverted |= byte == 0xFF
+                other = ((exp >> (8 * (b ^ 4))) ^ (exp >> (8 * b))) & 0xFF
+                slipped |= byte == other and bin(byte).count("1") >= 2
         for ln in lanes:
             lane[ln] += 1
-        dbi += inverted
+        slip += slipped
         one_lane += len(lanes) == 1
 
         for p in range(32):
@@ -215,9 +218,9 @@ def dq_analysis(errors):
                f"   (1->0: {to_zero}, 0->1: {to_one})")
     out.append(f"    Confinement :  {one_lane}/{used} error(s) inside a single"
                " byte lane")
-    if dbi:
-        out.append(f"    DBI inverts :  {dbi}/{used} error(s) invert a complete"
-                   " byte (write-DBI decode)")
+    if slip:
+        out.append(f"    Beat slip   :  {slip}/{used} error(s) carry the other"
+                   " beat's byte in a lane")
 
     # How many different tests found the strongest pin.
     mask = (1 << order[0]) | (1 << (order[0] + 32))

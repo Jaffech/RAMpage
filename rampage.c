@@ -55,7 +55,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.10.7"
+#define RAMPAGE_VERSION "0.11.0"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1205,18 +1205,6 @@ static int ram_build_l3_map(RamL3Map *m)
  * per individual window (which comes from spreading across passes). */
 #define STRESS_WINDOW_BYTES     (64UL * 1024 * 1024)
 
-/* REFIBoundary needs a considerably smaller window than the others: the
- * targeted tREFI boundary waits (v0.6.2: about 10-23 us, see
- * compute_refresh_intervals() -- 32768/46707/65535 nCK converted with
- * 5600/6400 MT/s; the earlier "15-27 us" here dated from the time when
- * 4800 MT/s was still in REFRESH_FALLBACK_MTS) are numerically meaningless
- * with a multi-GB sweep (memset/invert takes many hundreds of ms there) -
- * the boundary polling only becomes meaningful once the buffer operation
- * itself is in a similar magnitude as the wait. TM5's RefreshStable test
- * has no explicit block size (Test Block Size=0), so it does not run over an
- * extra large region either. */
-#define REFRESH_WINDOW_BYTES    (4UL * 1024 * 1024)
-
 /* WrWrStress needs a larger window than the row tests: the test lives on the
  * DISTANCE between its four regions (tWRWR_SC/SD/DD differ by whether two
  * consecutive writes hit the same sub-channel, the same DIMM or different
@@ -1483,7 +1471,8 @@ static int size_scale_for(size_t bufsize, int nthreads)
 static char g_timing_note[64] = "";
 
 /* -------------------------------------------------------------------------
- * RAM frequency detection for REFIBoundary (v0.6.2)
+ * RAM frequency for the tREFI test (v0.6.2, REFIBoundary; HotRetain since
+ * v0.11.0)
  *
  * tREFI is programmed in hardware as nCK (memory clock cycles), not as a
  * time -- the real duration of a refresh interval therefore depends on the
@@ -1497,6 +1486,9 @@ static char g_timing_note[64] = "";
  * represent at all, the lower one fell short of the actual danger zone.
  * From v0.6.2 on, real nCK thresholds are tested instead, converted via the
  * actual (detected or manually entered) memory frequency.
+ * v0.11.0: REFIBoundary became HotRetain, which no longer waits at these
+ * points -- it only takes the largest one as the upper bound of tREFW for
+ * its rest time (see refresh_trefw_secs()).
  *
  * Three cases, depending on what is known (v0.7.3, tREFI entry via [7]):
  * - Frequency AND actual tREFI known (both detected/edited): only 1 point,
@@ -1585,28 +1577,6 @@ static int deadline_passed(const struct timespec *dl)
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (now.tv_sec > dl->tv_sec) ||
            (now.tv_sec == dl->tv_sec && now.tv_nsec >= dl->tv_nsec);
-}
-
-/* v0.6.2: busy wait instead of nanosleep() for the tREFI probing in
- * REFIBoundary. nanosleep() is unusable for this magnitude (consistently
- * < 30us, see compute_refresh_intervals()) on both platforms: on Windows
- * winpthreads truncates to whole milliseconds (measured: a target < 1ms
- * returns after ~100ns, so effectively a no-op), on Linux the default timer
- * slack (~50us) completely dominates at such short intervals (measured a
- * factor of 2-9 above the target value). clock_gettime(CLOCK_MONOTONIC)
- * (see now_secs() above), by contrast, already runs reliably precise on
- * both platforms - a busy wait on it is the only method that actually hits
- * this magnitude. During the wait it costs a full CPU per thread instead of
- * a context switch as with nanosleep() -- at nthreads==ncpus all threads
- * then wait actively at the same time. That is deliberate here: precise
- * timing matters more than sparing the CPU during a wait window that is
- * only a few microseconds long anyway. */
-static void ram_busy_wait_ns(long ns)
-{
-    double target = now_secs() + (double)ns / 1e9;
-    while (now_secs() < target) {
-        _mm_pause();
-    }
 }
 
 /* v0.8.1: remaining time until the deadline in seconds (negative if it has
@@ -1959,14 +1929,19 @@ static const DiagEntry DIAGNOSIS[] = {
                        "tCL +2 / tRCD +2",
                        "VDD(Q) +0.02V", "" },
     /* v0.8.0: SSOToggle logs the name of the active pattern phase instead of
-     * the test name -- the four patterns indicate different causes
-     * (switching current vs. crosstalk vs. DBI threshold). Same approach as
-     * with SubChPairHi/Lo and NTBurstFlushInv. */
-    { "SSOSolid",     "Signal integrity - all DQ lines switching simultaneously (SSO)",
+     * the test name -- the four patterns indicate different causes. Same
+     * approach as with SubChPairHi/Lo and NTBurstFlushInv. SSOCheck used to
+     * read "write-DBI decision threshold"; DDR5 has no DBI (see sso_word()).
+     * SSOSolidInv is the phase SSOFullSwing replaced, kept for older logs. */
+    { "SSOSolid",     "Signal integrity - every DQ line toggling each beat (ISI, opposing nibbles)",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
                        "" },
-    { "SSOSolidInv",  "Signal integrity - all DQ lines switching simultaneously (SSO)",
+    { "SSOSolidInv",  "Signal integrity - every DQ line toggling each beat (ISI, opposing nibbles)",
+                       "",
+                       "VDDQ +0.02V / VDDIO +0.02V",
+                       "" },
+    { "SSOFullSwing", "Signal integrity - all DQ lines switching together (maximum current step, SSO)",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
                        "" },
@@ -1974,7 +1949,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "",
                        "VDDQ +0.02V",
                        "" },
-    { "SSOCheck",     "Signal integrity at the write-DBI decision threshold",
+    { "SSOCheck",     "Crosstalk - every DQ line against both neighbours (checkerboard, also cell coupling)",
                        "",
                        "VDDQ +0.02V / VDDIO +0.02V",
                        "" },
@@ -1989,7 +1964,7 @@ static const DiagEntry DIAGNOSIS[] = {
      * stress; the high activate rate is a side effect and stays as the
      * secondary suggestion. */
     { "AddrBitReverse",  "Address-bit error, dual-channel interleave issue",
-                       "tCL +2 / tRCD +2; against the activate rate tRRD_S/tRRD_L +2, tFAW +8",
+                       "tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VDDIO +0.02V, VDD(Q) +0.02V",
                        "" },
     /* v0.9.3: was "write-combining buffer error", which does not describe
@@ -2004,15 +1979,22 @@ static const DiagEntry DIAGNOSIS[] = {
     /* v0.9.3: the whole activate family (FourActWindow, FullRowConflict, RowHopping,
      * ActBurst, QueueOverflow, SameBankCycle) now carries the temperature hint.
      * Charge restore and sense-amp settling are temperature dependent on all
-     * of them; previously only SameBankCycle said so. */
+     * of them; previously only SameBankCycle said so.
+     *
+     * v0.11.0: tRRD_S and tFAW moved to the end (here and in FourActWindow,
+     * RowHopping, AddrBitReverse). In the timing sweep (Preset 50, 9800X3D,
+     * 6000 MT/s) tRRD_S -3 and tFAW down to 8 never produced an error, while
+     * tRRD_L -2 broke every test within seconds. QueueOverflow was the only
+     * test to fail at the edge of tRC (-17; -18 broke 22 tests), hence tRC
+     * first. */
     { "QueueOverflow",  "IMC command-queue overflow",
-                       "tRRD_S/tRRD_L +2 and tFAW +8",
+                       "tRC +2, tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "", "Lower RAM temperature (airflow)" },
     { "LLCEvict",   "Write-back timing issue",
                        "tWTR_S +2 / tWTR_L +2",
                        "VDD(Q) +0.02V / VDDP +0.02V", "" },
     { "WriteFlood",   "IMC write-queue overflow under sustained write pressure",
-                       "tWR +6, tCCDL_WR +4",
+                       "tWR +6, tCCDL_WR2 +4",
                        "", "" },
     { "FabricFlood",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
@@ -2043,16 +2025,20 @@ static const DiagEntry DIAGNOSIS[] = {
                        "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
                        "FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO" },
     { "FourActWindow",     "Row-activate rate too high - activate window violated",
-                       "tFAW +8, tRRD_S/tRRD_L +2, tRC +1",
+                       "tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
-    /* v0.9.3: tCCDL_WR2 added. It is the write-to-write spacing inside one
-     * bank group for the second and every further masked write -- exactly
-     * the pattern this test produces, and the only one of the three
-     * tCCDL_* parameters that the plain write tests do not already cover. */
+    /* v0.9.3 added the write-to-write spacing here, but with the two
+     * parameters swapped. JESD79-5B: tCCD_L_WR (max(32 nCK, 20 ns)) applies
+     * when the second write is a read-modify-write (masked or BC8),
+     * tCCD_L_WR2 (max(16 nCK, 10 ns)) when it is not. The masked write this
+     * test produces is the RMW case; full-line writes (WriteFlood,
+     * WrWrStress) take tCCDL_WR2. Holds only if the IMC enables the data
+     * mask - without it, it merges the line itself and writes it in full. */
     { "PartialWrite",       "Partial-write path - byte masking / on-die-ECC read-modify-write",
-                       "tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR2 +4",
+                       "tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR +4",
                        "VDD(Q) +0.02V", "" },
     /* v0.9.3: tRFC added on both retention tests, and VDD on REFIBoundary
+     * (today HotRetain)
      * (SoakRetain already had it). Too long a tREFI and too short a tRFC
      * produce the same signature -- in the first case the cell is refreshed
      * too late, in the second the refresh is cut off before the charge is
@@ -2061,13 +2047,19 @@ static const DiagEntry DIAGNOSIS[] = {
      * is charged to VDD, so a higher VDD is a larger charge packet and a
      * longer time until the sense amp can no longer tell it apart from a
      * zero. */
+    { "HotRetain",      "Retention at full heat - tREFI too long for the weakest cells",
+                       "tREFI -5000, tRFC +15",
+                       "VDD +0.02V", "Lower RAM temperature (airflow)" },
+    /* The test up to v0.10.7 (busy waits on a 4 MiB window), kept for older
+     * logs. */
     { "REFIBoundary",   "Retention (temperature-dependent)",
                        "tREFI -5000, tRFC +15",
                        "VDD +0.02V", "Lower RAM temperature (airflow)" },
     /* v0.8.1: SoakRetain hits the same axis as REFIBoundary, but on the second
-     * scale. An error here with REFIBoundary clean means: the refresh windows
-     * are fine, tREFI is merely stretched too far overall -- hence a
-     * considerably larger tREFI step than there. */
+     * scale -- hence a considerably larger tREFI step than there. v0.11.0:
+     * HotRetain rests past tREFW as well, at full heat, while
+     * SoakRetain rests longer at half the heat. The two steps are kept
+     * until there are hits to compare. */
     { "SoakRetain",   "Retention over seconds - tREFI stretched too far for weak cells",
                        "tREFI -10000 (or back to 32768), tRFC +15",
                        "VDD +0.02V", "Lower RAM temperature (airflow)" },
@@ -2078,9 +2070,13 @@ static const DiagEntry DIAGNOSIS[] = {
                        "tRDRD_SC/SCL/SD/DD +1, tCCDL +4",
                        "", "" },
     { "WrWrStress",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
-                       "tWRWR_SC/SCL/SD/DD +1, tCCDL_WR +4",
+                       "tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4",
                        "", "" },
-    { "FullRowConflict",    "Precharge/activate cycle too short under repeated access to the same bank",
+    /* v0.11.0: cause weakened. In the timing sweep tRP -9, tRAS -13 and
+     * tRC -18 each broke ~20 tests, FullRowConflict not among them (Apollo
+     * system at tRP -4: one hit after 119 s). As the only failing test it
+     * still points at the row cycle, next to others it says little. */
+    { "FullRowConflict",    "Possibly precharge/activate cycle too short under repeated same-bank access (rarely fails alone)",
                        "tRP/tRAS +1 and tRC +1/2",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     { "TLBWalk",    "General data corruption under combined page-walk + data access",
@@ -2093,7 +2089,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "tRFC +15",
                        "", "" },
     { "RowHopping",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
-                       "tRAS/tRC +1, tRRD_S/tRRD_L +2, possibly tFAW +8",
+                       "tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     /* v0.9.3: the old suggestion "Align sub-channel timings" was not
      * actionable -- AM5 drives both sub-channels of a DIMM from one set of
@@ -2128,8 +2124,15 @@ static const DiagEntry DIAGNOSIS[] = {
     { "RandomData",       "General data corruption, broad timing spectrum",
                        "Loosen primary timings and retest individual tests",
                        "Slightly raise VDD/VDDQ", "" },
-    { "SameBankCycle",     "Row cycle within one bank too short - precharge/activate on measured same-bank addresses",
-                       "tRP +2, tRAS +2 (tRC follows), tRCD +2",
+    /* v0.11.0: tRFC first. Timing sweep (Preset 50, 9800X3D, 6000 MT/s):
+     * tRFC -15 failed SameBankCycle alone, in both passes within 1-2 s --
+     * every word of one cache line garbage on a single byte lane. The test
+     * keeps one bank permanently busy, so the first activate after a refresh
+     * lands in it right at the end of tRFC. NTBurstFlush and REFIBoundary,
+     * which name tRFC as well, stayed clean. The row cycle stays second:
+     * tRP -9, tRAS -13 and tRC -18 did not hit SameBankCycle at all. */
+    { "SameBankCycle",     "Refresh cycle too short (activate into a bank still refreshing); less likely row cycle within one bank too short",
+                       "tRFC +15; tRP +2, tRAS +2 (tRC follows), tRCD +2",
                        "VDD +0.02V, VPP +0.02V", "Lower RAM temperature (airflow)" },
 };
 #define NUM_DIAGNOSIS (sizeof(DIAGNOSIS) / sizeof(DIAGNOSIS[0]))
@@ -2494,7 +2497,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
     unsigned used = 0, skipped = 0;
     unsigned single_bit = 0, multi_bit = 0;
     unsigned one_lane = 0, to_zero = 0, to_one = 0;
-    unsigned dbi_inv = 0;                    /* whole byte lanes inverted    */
+    unsigned beat_slip = 0;                  /* lane carries its other beat  */
     uint64_t total_flips = 0;
     int      order[32];                      /* hit pins, strongest first    */
     unsigned npins = 0;
@@ -2503,7 +2506,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
         const Error *e = &errs[i];
         uint64_t x = e->expected ^ e->actual;
         unsigned lanes_hit = 0, nbits = 0;
-        unsigned inv_bytes = 0;
+        unsigned slip_bytes = 0;
         int      seen_lane[4] = { 0, 0, 0, 0 };
 
         if (!dq_usable(e)) { skipped++; continue; }
@@ -2511,11 +2514,15 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
         word[(e->address_offset >> 3) & 7]++;
 
         for (unsigned b = 0; b < 8; b++) {
-            if (((x >> (8 * b)) & 0xFF) == 0) continue;
-            if (((x >> (8 * b)) & 0xFF) == 0xFF) inv_bytes++;
+            unsigned xb = (unsigned)(x >> (8 * b)) & 0xFF;
+            unsigned other = (unsigned)(e->expected >> (8 * (b ^ 4)))
+                           ^ (unsigned)(e->expected >> (8 * b));
+            if (xb == 0) continue;
+            if (xb == (other & 0xFF) && __builtin_popcount(xb) >= 2)
+                slip_bytes++;
             if (!seen_lane[b % 4]) { seen_lane[b % 4] = 1; lane[b % 4]++; }
         }
-        if (inv_bytes) dbi_inv++;
+        if (slip_bytes) beat_slip++;
         for (unsigned b = 0; b < 4; b++)
             if (seen_lane[b]) lanes_hit++;
         if (lanes_hit == 1) one_lane++;
@@ -2627,19 +2634,19 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
                   single_bit, multi_bit, to_zero, to_one);
     dq_print(log, "    Confinement :  %u/%u error(s) inside a single byte lane\n",
                   one_lane, used);
-    /* v0.9.2: an XOR of exactly 0xFF on one byte is the write-DBI
-     * signature. DBI transmits a byte inverted whenever more than four of
-     * its eight bits are 0 and marks that in a flag bit; if the flag is
-     * misread, the receiver inverts a byte that was meant to stay as it
-     * is -- eight flips at once, all in one lane, and not a crosstalk or
-     * timing shape. Measured on a tester's 8700F on 07.09.2026:
-     * one of eight errors, and it appeared under SSOToggle, whose patterns
-     * sit on exactly that decision threshold (four 1s per byte) since
-     * v0.8.16. Only reported when it occurs; a random byte hits 0xFF with
-     * probability 1/256, so a single occurrence is a hint, not proof. */
-    if (dbi_inv)
-        dq_print(log, "    DBI inverts :  %u/%u error(s) invert a complete byte"
-                      " (write-DBI decode)\n", dbi_inv, used);
+    /* Beat slip: a byte that holds exactly what its lane should carry in
+     * the OTHER beat of the word (byte b and b^4 are one lane, two beats).
+     * That is a lane latching one UI early or late, i.e. DQS-to-DQ
+     * alignment of one device. Replaces v0.9.2's "DBI inverts" (XOR 0xFF),
+     * which read the same thing as a misdecoded DBI flag - DDR5 has no DBI.
+     * With the beat-complementary SSO patterns both are identical (the
+     * 8700F error of 07.09.2026: bytes 0 and 4 swapped); on other data the
+     * slip test is the sharper one. At least two flipped bits, otherwise a
+     * single-bit error between two beats that differ in one bit would
+     * count. Only reported when it occurs. */
+    if (beat_slip)
+        dq_print(log, "    Beat slip   :  %u/%u error(s) carry the other beat's byte"
+                      " in a lane\n", beat_slip, used);
 
     /* How many different tests found the strongest pin. On the measuring
      * machine ten tests all found DQ28, on a tester's machine 21 tests found the
@@ -3450,7 +3457,7 @@ random_done:;
  *
  * Bandwidth is low by construction (1.8 GB/s against 5.2 GB/s of the old
  * Hammer): the verification area is deliberately small and targeted instead
- * of large and ineffective. As with FourActWindow, SameBankCycle and REFIBoundary the
+ * of large and ineffective. As with FourActWindow and SameBankCycle the
  * figure of merit is the activation rate, not GB/s.
  * ---------------------------------------------------------------------- */
 
@@ -3488,6 +3495,7 @@ static uint64_t test_actburst(ThreadCtx *ctx)
     static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
     size_t pages = win_size / PAGE_BYTES;
     if (pages < 8) { ctx->errors += err; return err; }
+    uint64_t retry = 0;
 
     do {
         /* Full coverage mode: next tile, same alignment as above. The
@@ -3500,7 +3508,8 @@ static uint64_t test_actburst(ThreadCtx *ctx)
             pages    = win_size / PAGE_BYTES;
         }
         uint64_t seed = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
-                                  ^ ((uint64_t)ctx->thread_id << 40);
+                                  ^ ((uint64_t)ctx->thread_id << 40)
+                                  ^ (retry * 0xD1B54A32D192ED03ULL);
         uint64_t bytes_iter = 0;
         /* Solid patterns and their inverse: all cells of a row are restored
          * in the same direction at the same time, which maximizes the ACT
@@ -3518,11 +3527,15 @@ static uint64_t test_actburst(ThreadCtx *ctx)
 
         int nset = bankset_discover(wbuf, win_size, base, set, BANKSET_MAX,
                                     seed, ctx, &bytes_iter);
-        /* Two aggressors plus at least one victim. Below that the iteration
-         * has nothing to do -- do not spin, leave. */
+        /* Two aggressors plus at least one victim. Below that, book the
+         * probe traffic and search again with another seed. v0.11.0: up to
+         * v0.10.7 this left the whole test, and the thread sat idle for the
+         * rest of test_secs (measured: 8 -> 5 working threads within 30 s).
+         * A search cut off by the deadline ends in the loop condition. */
         if (nset < 3) {
             __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-            goto actburst_done;
+            retry++;
+            continue;
         }
 
         for (int pair = 0; pair < ACTBURST_PAIRS && !g_stop; pair++) {
@@ -3980,10 +3993,15 @@ subchannelpair_done:;
  * the rest of the buffer at the same time and verifies afterwards.
  * The IMC has to schedule read-for-ownership, row activations and regular
  * writes in parallel - that is the hardest IMC command queue stress.
- * Not a disturbance/bit flip test (see D-06): the aggressor and victim
- * zones live in the upper 25% and lower 75% of the buffer, physically too
- * far apart for row disturbance effects. Hammer (test 23) covers that with
- * directly adjacent aggressor/victim rows.
+ * Not a disturbance/bit flip test (see D-06): the aggressor works in one
+ * quarter of the buffer, the victim zone is the other three quarters.
+ * Hammer (test 23) covers disturbance with directly adjacent
+ * aggressor/victim rows.
+ *
+ * v0.11.0: the aggressor quarter moves with the pass (pass 1 the top
+ * quarter as before, pass 2 the bottom one, then the second and third).
+ * Until v0.10.7 the top quarter was the aggressor zone in every pass and
+ * was never verified by this test; now two passes verify every address.
  *
  * v0.9.2: the aggressor pair is MEASURED (bankset_discover()) instead of
  * taken from the guessed distance r / r+2. Reason: on 03.09.2026 the
@@ -4083,7 +4101,8 @@ static uint64_t test_queueoverflow(ThreadCtx *ctx)
     size_t    n    = ctx->size / sizeof(uint64_t);
     uint64_t  err  = 0, iter = 0;
 
-    /* Aggressor subthread operates on the upper quarter of our buffer.
+    /* Aggressor subthread operates on one quarter of our buffer (v0.11.0:
+     * which one depends on the pass, see the header comment).
      * v5.0: additionally capped to STRESS_WINDOW_BYTES within that
      * quarter (fixed offset for the whole call, derived from ctx->seed) -
      * same reasoning as test_rowhammer: without the cap, QueueOverflow's
@@ -4093,8 +4112,14 @@ static uint64_t test_queueoverflow(ThreadCtx *ctx)
      * maximizes the rate of Activate/Precharge commands the IMC has to
      * schedule alongside the victim-zone traffic, which is what this test
      * actually stresses. */
-    size_t agg_offset    = (ctx->size / 4) * 3; /* top 25% = aggressor zone */
-    size_t agg_zone_size = ctx->size - agg_offset;
+    /* v0.11.0: aggressor quarter rotates with the pass, see the header
+     * comment. Bounds in words; the last quarter takes the remainder. */
+    size_t q_words       = n / 4;
+    size_t agg_q         = (size_t)((ctx->pass + 2) & 3);
+    size_t agg_lo        = agg_q * q_words;
+    size_t agg_hi        = (agg_q == 3) ? n : agg_lo + q_words;
+    size_t agg_offset    = agg_lo * sizeof(uint64_t);
+    size_t agg_zone_size = (agg_hi - agg_lo) * sizeof(uint64_t);
     size_t agg_win       = STRESS_WINDOW_BYTES;
     if (agg_win > agg_zone_size) agg_win = agg_zone_size;
     size_t agg_max_start = agg_zone_size - agg_win;
@@ -4179,11 +4204,14 @@ static uint64_t test_queueoverflow(ThreadCtx *ctx)
     pthread_t agg_tid;
     pthread_create(&agg_tid, NULL, queueoverflow_aggressor, &hctx);
 
-    /* Main thread: write + verify the lower 75% while aggressor hammers */
-    size_t n_victim = (ctx->size * 3 / 4) / sizeof(uint64_t);
-    /* Full coverage mode does not move the zones (the aggressor runs in a
-     * subthread on a bank set measured once per invocation); it only
-     * reports that the aggressor quarter is never verified here. */
+    /* Main thread: write + verify the other three quarters while the
+     * aggressor hammers -- at most two segments, below and above it. */
+    size_t seg_lo[2] = { 0, agg_hi };
+    size_t seg_hi[2] = { agg_lo, n };
+    size_t n_victim  = agg_lo + (n - agg_hi);
+    /* Full coverage mode does not move the zones within a pass (the
+     * aggressor runs in a subthread on a bank set measured once per
+     * invocation); it reports the 75 % of this pass. */
     if (g_full_coverage) {
         ctx->cov_used  = 1;
         ctx->cov_bytes = n_victim * sizeof(uint64_t);
@@ -4197,39 +4225,45 @@ static uint64_t test_queueoverflow(ThreadCtx *ctx)
         size_t i;
 
         /* Write victim zone */
-        for (i = 0; i < n_victim; i++) {
-            /* C-11: mid-loop deadline check, masked (0xFFFF). The label sits
-             * deliberately BEFORE the pthread_join() below, not directly
-             * before "ctx->errors += err" - the aggressor subthread has to
-             * be stopped and collected cleanly on every exit, otherwise it
-             * keeps running orphaned. */
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto queueoverflow_done;
+        for (int sg = 0; sg < 2; sg++) {
+            for (i = seg_lo[sg]; i < seg_hi[sg]; i++) {
+                /* C-11: mid-loop deadline check, masked (0xFFFF). The label
+                 * sits deliberately BEFORE the pthread_join() below, not
+                 * directly before "ctx->errors += err" - the aggressor
+                 * subthread has to be stopped and collected cleanly on every
+                 * exit, otherwise it keeps running orphaned. */
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto queueoverflow_done;
+                }
+                p[i] = xorshift64(&s);
+                bytes_iter += sizeof(uint64_t);
             }
-            p[i] = xorshift64(&s);
-            bytes_iter += sizeof(uint64_t);
         }
         _mm_mfence();
-        flush_buffer(ctx->buf, n_victim * sizeof(uint64_t));
+        for (int sg = 0; sg < 2; sg++)
+            flush_buffer((const uint8_t *)(p + seg_lo[sg]),
+                         (seg_hi[sg] - seg_lo[sg]) * sizeof(uint64_t));
 
         /* Verify victim zone — aggressor is hammering concurrently */
         s = seed;
-        for (i = 0; i < n_victim && !g_stop; i++) {
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto queueoverflow_done;
+        for (int sg = 0; sg < 2; sg++) {
+            for (i = seg_lo[sg]; i < seg_hi[sg] && !g_stop; i++) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto queueoverflow_done;
+                }
+                uint64_t exp = xorshift64(&s);
+                if (p[i] != exp) {
+                    log_error(ctx->thread_id, "QueueOverflow",
+                              (uint64_t)i * 8, exp, p[i],
+                              &p[i]);
+                    err++;
+                }
+                bytes_iter += sizeof(uint64_t);
             }
-            uint64_t exp = xorshift64(&s);
-            if (p[i] != exp) {
-                log_error(ctx->thread_id, "QueueOverflow",
-                          (uint64_t)i * 8, exp, p[i],
-                          &p[i]);
-                err++;
-            }
-            bytes_iter += sizeof(uint64_t);
         }
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
@@ -4243,7 +4277,6 @@ queueoverflow_done:
 
     hctx.stop = 1;
     pthread_join(agg_tid, NULL);
-    (void)n; /* suppress unused warning */
 
     ctx->errors += err;
     return err;
@@ -4377,163 +4410,19 @@ llcevict_done:;
     return err;
 }
 
-/* --- 14. REFIBoundary -----------------------------------------------------
- * Stresses the DRAM refresh mechanism deliberately.
- * Strategy: fill the buffer, then busy-wait at three real tREFI thresholds
- * (30000/50000/65535 nCK, converted via the detected or entered memory
- * frequency -- see compute_refresh_intervals() and ram_busy_wait_ns()
- * further above; v0.6.2, previously fixed 7.8-62.4 us with no relation to
- * the real nCK time axis).
- * Then read immediately. If tREFI is set too aggressively or the IMC skips
- * refresh cycles under load, cells close to their retention limit get
- * corrupted.
- * On top of that: invert several times between refresh windows - maximizes
- * the probability that a weak cell is caught in the wrong state when the
- * refresh fails to arrive.
- * ---------------------------------------------------------------------- */
-static uint64_t test_refiboundary(ThreadCtx *ctx)
-{
-    /* v5.0: REFRESH_WINDOW_BYTES instead of ctx->size - see the comment at
-     * the constant. Without the cap, memset()/inversion alone already takes
-     * many hundreds of ms with a large buffer, while the few-microsecond
-     * wait windows drown in the noise. */
-    size_t win_off, win_size;
-    CoverWalk cw;
-    stress_window_begin(ctx, &cw, REFRESH_WINDOW_BYTES, &win_off, &win_size);
-    uint8_t  *wbuf = ctx->buf + win_off;
-    uint64_t *p    = (uint64_t *)wbuf;
-    size_t    n    = win_size / sizeof(uint64_t);
-    uint64_t  err  = 0, iter = 0;
-
-    /* v0.6.2: real nCK-based tREFI thresholds instead of fixed time values,
-     * see compute_refresh_intervals() further above (which also holds the
-     * detailed rationale for 30000/50000/65535 nCK). Filled once in main()
-     * before the test threads start. */
-    const long *refresh_ns  = g_refresh_intervals_ns;
-    const int   n_intervals = g_refresh_n_intervals;
-
-    do {
-        if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off)) {
-            wbuf = ctx->buf + win_off;
-            p    = (uint64_t *)wbuf;
-        }
-        long wait_ns = refresh_ns[iter % n_intervals];
-
-        uint64_t seed = ctx->seed ^ (iter * 0xC0DE0000CAFE0000ULL);
-        uint64_t s;
-        uint64_t bytes_iter = 0;
-        size_t i;
-
-        /* Write all-ones */
-        memset(wbuf, 0xFF, win_size);
-        flush_buffer(wbuf, win_size);
-        bytes_iter += win_size;
-
-        /* Wait exactly at a refresh boundary */
-        ram_busy_wait_ns(wait_ns);
-
-        /* Invert in-place (forces charge pump activity during refresh window) */
-        for (i = 0; i < n; i++) {
-            /* C-11: mid-loop deadline check, masked (0xFFFF) - win_size is
-             * limited to REFRESH_WINDOW_BYTES (4 MiB) anyway, and unmasked
-             * the additional clock_gettime() overhead would distort the
-             * tREFI alignment of the busy waits that matters for this
-             * test. */
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto refiboundary_done;
-            }
-            p[i] = ~p[i];
-            bytes_iter += 2 * sizeof(uint64_t); /* read + write per word */
-        }
-        _mm_mfence();
-        /* Without a flush the verification further below reads from the
-         * cache: REFRESH_WINDOW_BYTES is 4 MiB per thread, and on X3D CPUs
-         * the total working set fits entirely into the LLC. mfence evicts
-         * nothing. Phase 2 (below, after the second wait) already does this
-         * correctly. */
-        flush_buffer(wbuf, win_size);
-
-        /* Wait again at boundary */
-        ram_busy_wait_ns(wait_ns);
-
-        /* Verify: should be all-zeros after double inversion... wait, we
-         * inverted once so it should be all-zeros now. Verify. */
-        for (i = 0; i < n && !g_stop; i++) {
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto refiboundary_done;
-            }
-            if (p[i] != 0x0000000000000000ULL) {
-                log_error(ctx->thread_id, "REFIBoundary",
-                          (uint64_t)((uint8_t*)(p + i) - ctx->buf), 0ULL, p[i],
-                          &p[i]);
-                err++;
-            }
-            bytes_iter += sizeof(uint64_t);
-        }
-
-        /* Second phase: random pattern with tREFI-aligned verify */
-        if (!g_stop) {
-            s = seed;
-            for (i = 0; i < n; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto refiboundary_done;
-                }
-                p[i] = xorshift64(&s);
-                bytes_iter += sizeof(uint64_t);
-            }
-            flush_buffer(wbuf, win_size);
-
-            /* Wait across a refresh boundary */
-            ram_busy_wait_ns(wait_ns);
-            ram_busy_wait_ns(wait_ns);
-
-            s = seed;
-            for (i = 0; i < n && !g_stop; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto refiboundary_done;
-                }
-                uint64_t exp = xorshift64(&s);
-                if (p[i] != exp) {
-                    log_error(ctx->thread_id, "REFIBoundary",
-                              (uint64_t)((uint8_t*)(p + i) - ctx->buf), exp, p[i],
-                              &p[i]);
-                    err++;
-                }
-                bytes_iter += sizeof(uint64_t);
-            }
-        }
-
-        iter++;
-        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* The test is deliberately slowed down by the busy wait - low GB/s
-         * here are expected, not a bug. */
-        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-refiboundary_done:;
-    cover_end(ctx, &cw, iter);
-
-    ctx->errors += err;
-    return err;
-}
-
 /* --- SoakRetain (v0.8.1) ---------------------------------------------------
  * Real retention over seconds instead of microseconds.
  *
- * Distinction from REFIBoundary: that one waits at real tREFI thresholds, so
- * consistently below 30 us (see compute_refresh_intervals()). It therefore
- * measures the refresh WINDOW alignment. A cell that only loses its charge
- * after several hundred milliseconds is never caught by it -- but that is
+ * Distinction from REFIBoundary (up to v0.10.7): it waited at real tREFI
+ * thresholds, so consistently below 30 us (see compute_refresh_intervals()).
+ * It therefore measured the refresh WINDOW alignment. A cell that only loses
+ * its charge after several hundred milliseconds was never caught by it -- but
+ * that is
  * exactly the failure mode that appears with an aggressively raised tREFI
  * (65535 nCK is common on AM5): the refresh still arrives, just too rarely
  * for the weakest cells.
+ * v0.11.0: its successor HotRetain rests past tREFW as well, at full heat;
+ * SoakRetain keeps the longer rest at half the heat (see test_hotretain()).
  *
  * Sequence per iteration: write the pattern, flush (the data MUST be in
  * DRAM, otherwise the verification checks the cache), leave it untouched
@@ -4672,6 +4561,168 @@ static uint64_t test_soakretain(ThreadCtx *ctx)
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 soakretain_done:;
+
+    ctx->errors += err;
+    return err;
+}
+
+
+/* --- 14. HotRetain (v0.11.0, replaces REFIBoundary) ---------------------
+ * Retention at full heat. Every thread splits its chunk into two halves:
+ * one rests with a solid pattern while the thread streams into the other,
+ * then the resting half is verified and the roles swap.
+ *
+ * Up to v0.10.7 REFIBoundary busy-waited single tREFI intervals on a 4 MiB
+ * window. A cell there rested about 3.5 ms -- far below the refresh window
+ * tREFW = 8192 x tREFI (179 ms at 65535 nCK and 6000 MT/s), so a cell that
+ * only loses its charge between two refreshes was never caught. Now every
+ * line rests HOT_REST_TREFW x tREFW (upper bound from refresh_trefw_secs()):
+ * at least one full refresh interval without access, whatever the refresh
+ * phase at the moment of the write.
+ *
+ * Heat is the other lever, retention roughly halves per ~10 K. The DIMM
+ * temperature follows sustained traffic, not the ACT rate (SPD hub sensor,
+ * research/DIMM_Temperatur_Messung.md): the streaming tests form the
+ * plateau, the old busy waits sat ~4 K below it. Unlike SoakRetain no
+ * thread sleeps -- every thread heats while its other half rests, so the
+ * modules stay on the plateau. SoakRetain keeps the longer rest (seconds)
+ * at half the heat.
+ *
+ * Patterns from soak_word(): both polarities and both checkerboard phases,
+ * true/anti cells cannot be told apart from the outside. The index runs
+ * (iter + iter/2) & 3 so that both halves see all four over time (plain
+ * iter & 3 would give half A only phases 0 and 2).
+ *
+ * The heater writes random data, not the pattern: a solid pattern hardly
+ * toggles the bus. Its last pass writes the next pattern, which starts that
+ * half's rest. Heater data is not verified (as in SoakRetain): only the load
+ * counts, and that half is checked in the next iteration anyway.
+ *
+ * All writes are NT stores. A cached copy of the line is evicted by them, so
+ * the rest really happens in DRAM and the verification reads from DRAM,
+ * also with a buffer smaller than the LLC.
+ * ---------------------------------------------------------------------- */
+#define HOT_REST_TREFW  4      /* rest per half, in units of tREFW      */
+#define TREFW_REFS  8192   /* REF commands per refresh window tREFW */
+
+/* Upper bound of tREFW from the largest tREFI probe point (see
+ * compute_refresh_intervals(); 65535 nCK at 5600 MT/s without a [7]
+ * entry). */
+static double refresh_trefw_secs(void)
+{
+    long max_ns = 0;
+    for (int i = 0; i < g_refresh_n_intervals; i++)
+        if (g_refresh_intervals_ns[i] > max_ns)
+            max_ns = g_refresh_intervals_ns[i];
+    if (max_ns == 0)
+        max_ns = 65535L * 2000L / REFRESH_FALLBACK_MTS[0];
+    return (double)max_ns * TREFW_REFS / 1e9;
+}
+
+static inline int hot_phase(uint64_t iter)
+{
+    return (int)((iter + iter / 2) & 3);
+}
+
+static uint64_t test_hotretain(ThreadCtx *ctx)
+{
+    /* Halves in whole cache lines, so that no line is shared between the
+     * resting and the heated half. */
+    size_t    half  = (ctx->size / sizeof(uint64_t) / 2) & ~(size_t)7;
+    uint64_t *p     = (uint64_t *)ctx->buf;
+    uint64_t  err   = 0, iter = 0;
+    uint64_t  bytes_iter = 0;
+    double    trefw = refresh_trefw_secs();
+    size_t    i;
+
+    if (half == 0) { ctx->errors += err; return err; }
+
+    /* Half A gets the first pattern; its rest starts after this pass. */
+    {
+        uint64_t val = soak_word(hot_phase(0));
+        for (i = 0; i < half; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto hotretain_done;
+            }
+            _mm_stream_si64((long long *)(p + i), (long long)val);
+            bytes_iter += sizeof(uint64_t);
+        }
+        _mm_sfence();
+    }
+    double rest_from = now_secs();
+
+    do {
+        uint64_t *soak = (iter & 1) ? p + half : p;
+        uint64_t *heat = (iter & 1) ? p : p + half;
+        uint64_t  val  = soak_word(hot_phase(iter));
+        uint64_t  nxt  = soak_word(hot_phase(iter + 1));
+        uint64_t  hs   = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL);
+
+        /* Rest duration coupled to the remaining runtime as in SoakRetain:
+         * otherwise a short sandbox run never reaches the verification. */
+        double rest   = HOT_REST_TREFW * trefw;
+        double remain = ctx->use_deadline
+                      ? deadline_remaining(&ctx->deadline) : rest;
+        if (rest > remain / 4.0) rest = remain / 4.0;
+        double until  = rest_from + rest;
+
+        /* Phase 1: heat. Random NT stores into the other half until the
+         * resting half has reached its rest time. */
+        i = 0;
+        while (!g_stop && now_secs() < until) {
+            for (size_t k = 0; k < 4096; k++) {
+                _mm_stream_si64((long long *)(heat + i),
+                                (long long)xorshift64(&hs));
+                if (++i >= half) i = 0;
+            }
+            _mm_sfence();
+            bytes_iter += 4096 * sizeof(uint64_t);
+            if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto hotretain_done;
+            }
+        }
+
+        /* Phase 2: the next pattern into the heated half -- its rest starts
+         * when this pass ends. */
+        for (i = 0; i < half; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto hotretain_done;
+            }
+            _mm_stream_si64((long long *)(heat + i), (long long)nxt);
+            bytes_iter += sizeof(uint64_t);
+        }
+        _mm_sfence();
+        double next_from = now_secs();
+
+        /* Phase 3: verify the resting half. Untouched since its NT pass, so
+         * every read goes to DRAM. */
+        for (i = 0; i < half && !g_stop; i++) {
+            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto hotretain_done;
+            }
+            if (soak[i] != val) {
+                log_error(ctx->thread_id, "HotRetain",
+                          (uint64_t)((uint8_t *)(soak + i) - ctx->buf), val,
+                          soak[i], &soak[i]);
+                err++;
+            }
+            bytes_iter += sizeof(uint64_t);
+        }
+        rest_from = next_from;
+
+        iter++;
+        __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+        bytes_iter = 0;
+    } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
+hotretain_done:;
 
     ctx->errors += err;
     return err;
@@ -5333,8 +5384,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * same direction at the same time.
  *
  * The throughput is very low by construction (64 bytes per activation, plus
- * the measurement phase) -- expected and not a bug, as with FourActWindow and
- * REFIBoundary.
+ * the measurement phase) -- expected and not a bug, as with FourActWindow.
  * ---------------------------------------------------------------------- */
 
 /* Read storm rounds per bank set found.
@@ -5396,10 +5446,12 @@ static uint64_t test_samebankcycle(ThreadCtx *ctx)
 
     size_t pages = win_size / PAGE_BYTES;
     if (pages < 8) { ctx->errors += err; return err; }
+    uint64_t retry = 0;
 
     do {
         uint64_t seed = ctx->seed ^ (iter * 0x27C1F0B3A5D6E849ULL)
-                                  ^ ((uint64_t)ctx->thread_id << 36);
+                                  ^ ((uint64_t)ctx->thread_id << 36)
+                                  ^ (retry * 0xD1B54A32D192ED03ULL);
         uint64_t bytes_iter = 0;
         int      phase = (int)(iter & 3);
 
@@ -5417,10 +5469,13 @@ static uint64_t test_samebankcycle(ThreadCtx *ctx)
                                     seed, ctx, &bytes_iter);
         if (nset < 2) {
             /* Measurement unusable (too few candidates, or the deadline hit
-             * in the middle of the search). Do not silently continue,
-             * otherwise the loop spins empty. */
+             * in the middle of the search). Book the probe traffic and search
+             * again with another seed; the deadline ends it in the loop
+             * condition. v0.11.0: leaving here idled the thread for the rest
+             * of test_secs (same bug as in ActBurst). */
             __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-            goto samebankcycle_done;
+            retry++;
+            continue;
         }
 
         /* --- Setup: neighboring set entries inverse to each other ------- */
@@ -5721,7 +5776,7 @@ fullrowconflict_done:;
  * clflush, and several ACTs are in flight at the same time.
  *
  * The throughput is low by construction (64 bytes per row activation) -
- * expected and not a bug, as with REFIBoundary.
+ * expected and not a bug, as with ActBurst.
  * ---------------------------------------------------------------------- */
 
 #define FAW_ROUNDS 4   /* ACT storm repetitions per write setup */
@@ -6070,50 +6125,50 @@ writeflood_done:;
 
 #define SSO_PHASES 4
 
-/* WRITE DBI IS THE CONSTRAINT ON EVERY PATTERN HERE (v0.8.16).
+/* DDR5 HAS NO DATA BUS INVERSION (JESD79-5B: no DBI, no DMI pin; DM_n is a
+ * plain data mask). v0.8.16 built every pattern here around a write-DBI rule
+ * ("at most 4 zeros per byte lane, complement included") that DDR4 had and
+ * DDR5 does not. The patterns from that time stay, the rule is gone.
  *
- * Up to v0.8.15 three of the four phases were electrically inert, and the
- * error logs showed it: of SSOToggle's 11 recorded errors exactly one was a
- * single-bit flip (9%), against 62% for the access-identical WriteFlood -
- * i.e. SSOToggle only ever responded to grossly broken profiles.
+ * What the patterns load electrically: a DQ line driven low draws current
+ * through its termination to VDDQ, a high line draws none. With exactly
+ * four lows per lane in every beat (phases 0, 2, 3) that current stays
+ * constant while every line toggles - they stress crosstalk between
+ * opposing neighbours and ISI, not the supply. Phase 1 is the opposite:
+ * whole lanes swing 0x00 <-> 0xFF, eight lows to none, the largest current
+ * step a lane can make. Its beat sequence is the one JEDEC uses for the
+ * IDD4R/W measurement.
  *
- * The reason is Data Bus Inversion. DDR5 decides DBI PER BYTE LANE (one DMI
- * pin per x8 device, four per 32-bit sub-channel), and inverts when MORE
- * THAN 4 of a lane's 8 bits are 0. Against the old patterns:
- *   - 0x00000000 / 0xFFFFFFFF per beat: the 0x00 lane has 8 zeros and gets
- *     inverted to 0xFF, the 0xFF lane stays. Both beats put 0xFF on the DQ
- *     lines - nothing switches at all, only the four DMI pins toggle.
- *   - The victim phase inverted its 0x00 beat the same way, so on the bus
- *     the victim line was the only one that flipped while its 31 supposed
- *     aggressors sat still. The exact inverse of the intent.
- *   - Only 0xAAAAAAAA55555555 survived: 0x55 and 0xAA carry exactly 4
- *     zeros per lane, and the rule bites at 5.
- *
- * The rule for every pattern below is therefore "at most 4 zeros in EVERY
- * byte lane" - NOT "16 ones per 32-bit beat", which is not sufficient
- * (0x0000FFFF has 16 ones but two of its lanes get inverted). Because
- * test_ssotoggle() additionally writes ~val in its inv pass, the complement
- * has to satisfy the rule too, which pins it down to EXACTLY 4 ones per
- * lane in both beats.
+ * `word` is the index of the uint64_t, one word = two beats of a 32-bit
+ * sub-channel; eight words are one BL16 burst. Only phase 1 varies inside
+ * the burst, the others repeat the same two beats.
  */
-static inline uint64_t sso_word(int phase, size_t line)
+static inline uint64_t sso_word(int phase, size_t word)
 {
     uint32_t a, b;   /* beat n (temporally earlier) and beat n+1 */
 
     switch (phase) {
     case 0:
         /* Solid: every lane goes 0x0F <-> 0xF0, so all 32 DQ flip on every
-         * beat -> maximum switching current (SSO/ground bounce). The nibble
-         * blocks make four adjacent lines switch together, which is the
-         * worst case for the shared return path. */
+         * beat at the full toggle rate, with the two nibbles of a lane
+         * switching against each other. */
         a = 0x0F0F0F0Fu; b = 0xF0F0F0F0u;
         break;
-    case 1:
-        /* Like 0, but the two beats swapped in time: the switching edge sits
-         * at the other position relative to the burst start (preamble/
-         * postamble see a different picture). */
-        a = 0xF0F0F0F0u; b = 0x0F0F0F0Fu;
+    case 1: {
+        /* Full swing: all 32 DQ in the same direction, 0x00 <-> 0xFF per
+         * lane, over the 16 beats of a line in JEDEC's IDD4 sequence
+         *   00 FF FF 00 00 FF 00 FF FF 00 00 FF 00 FF 00 FF
+         * - single and double runs, so the low-frequency content and the
+         * isolated pulse are part of it. Both beats of a word always differ,
+         * the runs of two sit on the word boundaries; bit w of
+         * FULL_SWING_HIGH says which words start high (beats 2 and 8).
+         * Up to v0.10.7 this phase was phase 0 with the beats swapped,
+         * which phase 0's inv pass already wrote. */
+        static const unsigned FULL_SWING_HIGH = 0x12;
+        a = ((FULL_SWING_HIGH >> (word & 7)) & 1u) ? 0xFFFFFFFFu : 0u;
+        b = ~a;
         break;
+    }
     case 2: {
         /* Crosstalk victim: ONE DQ line is held constant while 6 of the 7
          * neighbours in its own byte lane switch at full swing, so crosstalk
@@ -6121,13 +6176,10 @@ static inline uint64_t sso_word(int phase, size_t line)
          * over the line index so all 32 positions get their turn - this is
          * also the only phase with an address-dependent expected value.
          *
-         * Six neighbours, not seven: with the victim bit pinned, a lane
-         * cannot hold exactly 4 ones in BOTH beats and still flip all seven
-         * others. Four ones is what keeps the complement DBI-proof as well,
-         * and that is worth more than the seventh aggressor - it makes the
-         * inv pass pin the victim to 0 and cover the opposite state for
-         * free. */
-        uint32_t victim = (uint32_t)(line & 31);
+         * Six neighbours, not seven: that came from the v0.8.16 four-ones
+         * rule (see above) and is kept so the pattern stays the one that
+         * was measured. The inv pass pins the victim to the opposite level. */
+        uint32_t victim = (uint32_t)((word / (CACHE_LINE / sizeof(uint64_t))) & 31);
         uint32_t bit    = 1u << victim;
         uint32_t lane   = victim & ~7u;          /* bit 0 of the victim lane */
 
@@ -6144,10 +6196,9 @@ static inline uint64_t sso_word(int phase, size_t line)
         break;
     }
     default:
-        /* Anti-DBI/checkerboard: exactly 4 of every lane's 8 bits are set
-         * per beat, yet all 32 flip between the beats. The inversion logic
-         * therefore runs exactly at its decision threshold and finds no
-         * majority to act on. In the array it is at the same time the
+        /* Checkerboard: every DQ line runs against both of its neighbours
+         * and all 32 flip between the beats - the strongest odd-mode
+         * crosstalk on the bus. In the array it is at the same time the
          * classic checkerboard pattern (cell-to-cell coupling). */
         a = 0x55555555u; b = 0xAAAAAAAAu;
         break;
@@ -6160,7 +6211,7 @@ static const char *sso_phase_name(int phase)
 {
     switch (phase) {
     case 0:  return "SSOSolid";
-    case 1:  return "SSOSolidInv";
+    case 1:  return "SSOFullSwing";
     case 2:  return "SSOVictim";
     default: return "SSOCheck";
     }
@@ -6203,7 +6254,7 @@ static uint64_t test_ssotoggle(ThreadCtx *ctx)
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                     goto ssotoggle_done;
                 }
-                uint64_t val = sso_word(phase, i / CL_WORDS);
+                uint64_t val = sso_word(phase, i);
                 if (inv) val = ~val;
                 _mm_stream_si64((long long *)(p + i), (long long)val);
                 bytes_iter += sizeof(uint64_t);
@@ -6219,13 +6270,13 @@ static uint64_t test_ssotoggle(ThreadCtx *ctx)
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                     goto ssotoggle_done;
                 }
-                uint64_t exp = sso_word(phase, i / CL_WORDS);
+                uint64_t exp = sso_word(phase, i);
                 if (inv) exp = ~exp;
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
                     /* Phase name instead of "SSOToggle": the four patterns indicate
-                     * different causes (switching current vs. crosstalk vs.
-                     * DBI threshold) and therefore have their own
+                     * different causes (toggle rate vs. current step vs.
+                     * crosstalk) and therefore have their own
                      * DIAGNOSIS[] entries - same approach as with
                      * SubChPairHi/Lo and NTBurstFlushInv. */
                     log_error(ctx->thread_id, sso_phase_name(phase),
@@ -6262,8 +6313,9 @@ ssotoggle_done:;
  * swept per iteration (50us..1ms = 20kHz..1kHz) in order to hit the control
  * loop of the PMIC and the resonance of the module decoupling instead of
  * catching only a single frequency. During the burst phase the NT store
- * flood runs with the SSO worst-case pattern (maximum switching current, see
- * sso_word()), during the idle phase memory is NOT touched.
+ * flood runs with the four sso_word() patterns in turn (SSOFullSwing is the
+ * one with the largest current step), during the idle phase memory is NOT
+ * touched.
  *
  * SYNCHRONIZATION WITHOUT A BARRIER -- important: the load step only takes
  * effect if ALL threads jump at the same time; offset individually they
@@ -6310,7 +6362,6 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
     size_t    n   = win_size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
     if (n < PMICLOADSTEP_CHUNK_WORDS) { ctx->errors += err; return err; }
 
     do {
@@ -6339,7 +6390,7 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
             if (fmod(now, period) < half) {
                 /* Burst: full NT store load with maximum switching current */
                 for (size_t k = 0; k < PMICLOADSTEP_CHUNK_WORDS; k++) {
-                    uint64_t val = sso_word(phase, idx / CL_WORDS);
+                    uint64_t val = sso_word(phase, idx);
                     _mm_stream_si64((long long *)(p + idx), (long long)val);
                     if (++idx >= n) idx = 0;
                 }
@@ -6374,7 +6425,7 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto pmicloadstep_done;
             }
-            uint64_t exp = sso_word(phase, i / CL_WORDS);
+            uint64_t exp = sso_word(phase, i);
             uint64_t got = *(volatile uint64_t *)(p + i);
             if (got != exp) {
                 log_error(ctx->thread_id, "PMICLoadStep",
@@ -6424,7 +6475,7 @@ pmicloadstep_done:;
  *
  * The sfence per line caps the throughput hard (every store is pushed out
  * individually instead of combined) - low GB/s are expected here and not a
- * bug, analogous to REFIBoundary.
+ * bug.
  *
  * PARTIALWRITE_ROUNDS: the partial write phase runs several times per setup.
  * Without that, the base pattern pass (writing 64 B/line) and the verify
@@ -8241,12 +8292,13 @@ static const struct {
      *   error propagation - a flipped bit changes the next address and
      *   amplifies itself. That is a detection quality no load metric can
      *   see (y-cruncher class).
-     * - FalseShare (13) and REFIBoundary (14) stand higher than measured
+     * - FalseShare (13) and HotRetain (14, REFIBoundary until v0.10.7)
+     *   stand higher than measured
      *   because Quick & Dirty needs one FCLK and one tREFI test. Until
      *   v0.9.0 that was tied to the first 15 indices, and ProdCons (15)
      *   held the second FCLK place there. Since Quick & Dirty is an
      *   explicit list, the requirement hangs on that list instead of on an
-     *   index range: it holds FalseShare, REFIBoundary and BidirectFabric (26).
+     *   index range: it holds FalseShare, HotRetain and BidirectFabric (26).
      *   Their positions here are kept all the same - they were argued for
      *   over three versions, and nothing measured speaks against them.
      *
@@ -8256,8 +8308,9 @@ static const struct {
      *   of the DIMM, outside any readable energy domain. SSOToggle and
      *   WriteFlood are deliberately built access-identical and measure
      *   within 1 % at EVERY size. Analytically the sso_word() patterns flip
-     *   99.2 % of all 32 DQ per beat on average, against 50 % with random
-     *   data - twice the switching current.
+     *   about 92 % of all 32 DQ per beat on average (SSOFullSwing 75 %, it
+     *   trades toggles for the current step), against 50 % with random
+     *   data.
      * - PMICLoadStep (19): load changes of 1-20 kHz lie below any practically
      *   achievable sampling rate. Only the time average is measured, and
      *   that is low by construction.
@@ -8307,7 +8360,7 @@ static const struct {
     /* --- Secures the requirements for Quick & Dirty: two FCLK tests
      * (FalseShare here, BidirectFabric at 26) and one tREFI test --- */
     { "FalseShare",      "False-sharing storm — MESI invalidation cascade (FCLK)",          test_falseshare,      NULL },
-    { "REFIBoundary",    "tREFI boundary stress (refresh window timing)",                   test_refiboundary,    NULL },
+    { "HotRetain",       "Retention at full heat (solid patterns, rest > tREFW)",           test_hotretain,       NULL },
     { "ProdCons",        "Producer/Consumer coherency storm — Fabric invalidation",         test_prodcons,        NULL },
     /* ===== ProdCons is where the Quick & Dirty range used to end (0-14).
      * Since v0.9.0 that preset is an explicit list -- 0-4, 6-10, 12-14 plus
@@ -8351,7 +8404,7 @@ static int test_is_size_scaled(int ti)
     return f == test_partialwrite   || f == test_dependentchain   ||
            f == test_pointerchase    || f == test_addrbitreverse ||
            f == test_wrwrstress  || f == test_fouractwindow   ||
-           f == test_refiboundary || f == test_fullrowconflict ||
+           f == test_fullrowconflict ||
            f == test_pmicloadstep    || f == test_rowhopping   ||
            f == test_actburst    || f == test_rdrdstress;
 }
@@ -8946,8 +8999,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     size_t freeb  = ram_get_free_bytes();
     char   line[256];
 
-    /* v0.6.2: RAM speed for REFIBoundary's tREFI probing (see
-     * compute_refresh_intervals()). v0.8.5: the SMBIOS/DMI auto detection
+    /* v0.6.2: RAM speed for the tREFI test (since v0.11.0 HotRetain's rest
+     * time, see compute_refresh_intervals()). v0.8.5: the SMBIOS/DMI auto detection
      * formerly called here has been removed -- it delivered wrong values on
      * both platforms (Windows sometimes >1 million MT/s, Linux consistently a
      * fixed value regardless of the real setting). ram_speed_mts is therefore
@@ -9058,7 +9111,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf(COL_BOLD "Tools\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
-        printf("  [7] Edit RAM frequency + tREFI (used by REFIBoundary's tREFI probing)\n");
+        printf("  [7] Edit RAM frequency + tREFI (sets HotRetain's rest time)\n");
         printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
         if (g_sound_alerts)
             printf("  [9] Sound: ON (%s)\n", g_sound_desc);
@@ -9111,7 +9164,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * 84 % to 91 % at an unchanged 60 minutes.
                  *
                  * The requirements still hold: two FCLK tests (FalseShare 13,
-                 * BidirectFabric 26) and one tREFI test (REFIBoundary 14).
+                 * BidirectFabric 26) and one tREFI test (HotRetain 14).
                  * CCDCross (16) deliberately stays OUT -- on single-CCD CPUs
                  * a "quick" preset would otherwise carry a test that only
                  * reports itself unavailable.
@@ -9143,7 +9196,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * from those to 55 GiB):
                  * - Full sweep tests cover the chunk completely per iteration
                  *   anyway, FalseShare works in a fixed arena.
-                 * - The window tests (PartialWrite, FourActWindow, REFIBoundary, WrWrStress)
+                 * - The window tests (PartialWrite, FourActWindow, WrWrStress)
                  *   gain a second window placement with the second pass. That
                  *   only takes effect, however, since the placement is
                  *   determined via mix64(seed) instead of seed % span (see
@@ -9166,13 +9219,15 @@ static int run_interactive_menu(int *mem_pct, int *passes,
              * mask below is built from this array so the two cannot drift
              * apart.
              *
-             * SSOToggle's 14 % is a LOWER BOUND, measured before v0.8.16 when
-             * DBI neutralised its patterns. Counter-measurement of 07.09.2026
-             * (a tester's 8700F, 3 x 150 s against WriteFlood): an error
-             * in 3 of 3 passes, on a profile where SSOToggle stood at 0/9 with
-             * the old patterns. Three passes on one machine are not a rate,
-             * so the position stays until the corpus carries it -- but do not
-             * read the 14 % as current. */
+             * SSOToggle's 14 % was measured with the patterns before v0.8.16,
+             * which were replaced on the false premise that DDR5 write DBI
+             * neutralised them (DDR5 has no DBI). Counter-measurement of
+             * 07.09.2026 (a tester's 8700F, 3 x 150 s against WriteFlood):
+             * an error in 3 of 3 passes, where SSOToggle stood at 0/9 before
+             * - but the profile had changed in between, WriteFlood rose from
+             * 6/9 to 3/3 as well. The patterns changed again with
+             * SSOFullSwing, so the 14 % describes neither set; the position
+             * stays until the corpus carries a new rate. */
             static const int QD_ORDER[] = {
                 26,  /* BidirectFabric   49 % */
                 21,  /* WriteFlood  36 % */
@@ -9183,7 +9238,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                 13,  /* FalseShare  26 % */
                  0,  /* LLCEvict  21 % */
                  6,  /* AddrBitReverse 19 % */
-                14,  /* REFIBoundary  18 % */
+                14,  /* HotRetain     18 % (as REFIBoundary) */
                  3,  /* DependentChain    16 % */
                  2,  /* RdRdStress     15 % */
                  7,  /* SSOToggle    14 % */
@@ -9318,9 +9373,9 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                    * See compute_refresh_intervals() for its use.
                    * v0.7.3: additionally the actual tREFI value programmed in
                    * the BIOS (nCK) -- optional, no detection possible for it.
-                   * If it is known together with the frequency, REFIBoundary
-                   * probes only this one actually applicable point instead of
-                   * the 5-point ladder -- see the detailed rationale at
+                   * If it is known together with the frequency, HotRetain
+                   * takes tREFW from this one point instead of the 5-point
+                   * ladder -- see the detailed rationale at
                    * compute_refresh_intervals(). */
             printf("\n" COL_BOLD "Edit RAM Frequency + tREFI" COL_RESET
                    " (Enter = keep current value)\n\n");
@@ -9574,7 +9629,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
     g_cur_test     = -1;
     memset(g_summary, 0, sizeof(g_summary));
 
-    /* v0.6.2: compute REFIBoundary's tREFI probe points once before the test
+    /* v0.6.2: compute the tREFI probe points (HotRetain's tREFW) once before the test
      * threads start -- ram_speed_mts may be 0 (neither detected nor edited),
      * in which case compute_refresh_intervals() falls back to the 3-speed
      * hedge (see there). v0.7.3: ram_trefi in addition -- if it is known

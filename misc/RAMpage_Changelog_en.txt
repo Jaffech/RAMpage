@@ -3,6 +3,37 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.0  -  HotRetain replaces REFIBoundary
+--------------------------------------------------------------------------------
+  - REFIBoundary (14) is replaced by HotRetain, a retention test at full
+    heat: every thread splits its buffer, one half rests with a solid
+    pattern (FF/00/AA/55) for four refresh windows (tREFW = 8192 x tREFI)
+    while the thread streams NT stores into the other. In REFIBoundary a
+    cell rested only ~3.5 ms, far below tREFW. No window, no thread sleeps.
+  - [7] frequency/tREFI now sets HotRetain's rest time; without an entry
+    the longest tREFW of three common combinations applies.
+  - ActBurst, SameBankCycle: when the bank-set search found too few lines,
+    the thread quit for the rest of the test (measured: 8 -> 5 active
+    threads within 30 s). It now searches again with a new seed.
+  - SSOToggle: DDR5 has no DBI (JESD79-5B), the rationale of the patterns is
+    corrected. Phase SSOSolidInv is replaced by SSOFullSwing: all lines of a
+    lane switch together 00 <-> FF in the sequence of the JEDEC IDD4
+    pattern, the maximum current step.
+  - Diagnosis: tCCDL_WR and tCCDL_WR2 swapped per specification. tCCDL_WR
+    applies to read-modify-write (PartialWrite), tCCDL_WR2 to full lines
+    (WrWrStress, WriteFlood).
+  - DQ analysis: the line "DBI inverts" is now "Beat slip" and counts errors
+    where a byte lane returns the content of its other beat.
+  - Diagnosis after the timing sweep (Preset 50): SameBankCycle names tRFC
+    +15 first, tRFC -15 triggered this test alone. tRRD_S/tFAW moved to the
+    end everywhere (no error down to tFAW 8), QueueOverflow names tRC first.
+  - Diagnosis FullRowConflict weakened: tRP/tRAS/tRC at the edge took down
+    ~20 tests each, FullRowConflict was not among them.
+  - QueueOverflow: the aggressor zone moves on by one quarter each pass
+    (pass 1 at the top as before, pass 2 at the bottom). The test never
+    verified the top quarter of each thread buffer; from two passes on it
+    now verifies every address.
+--------------------------------------------------------------------------------
 v0.10.7  -  Test names by mechanism
 --------------------------------------------------------------------------------
   - 26 of 30 tests renamed so that the name says what the test does: no more

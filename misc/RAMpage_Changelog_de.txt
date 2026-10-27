@@ -3,6 +3,36 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.0  -  HotRetain ersetzt REFIBoundary
+--------------------------------------------------------------------------------
+  - REFIBoundary (14) ist durch HotRetain ersetzt, einen Retention-Test bei
+    voller Hitze: Jeder Thread teilt seinen Puffer, eine Haelfte ruht mit
+    festem Muster (FF/00/AA/55) vier Refresh-Fenster (tREFW = 8192 x tREFI),
+    waehrend er die andere per NT-Stores streamt. Bei REFIBoundary ruhte eine
+    Zelle nur ~3,5 ms, weit unter tREFW. Kein Fenster, kein Thread schlaeft.
+  - [7] Frequenz/tREFI legt jetzt die Ruhezeit von HotRetain fest, ohne
+    Eingabe gilt das laengste tREFW aus drei gaengigen Kombinationen.
+  - ActBurst, SameBankCycle: Fand die Bank-Set-Suche zu wenige Lines, beendete
+    sich der Thread fuer den Rest des Tests (gemessen 8 -> 5 aktive Threads in
+    30 s). Jetzt sucht er mit neuem Seed weiter.
+  - SSOToggle: DDR5 hat kein DBI (JESD79-5B), die Begruendung der Muster ist
+    korrigiert. Die Phase SSOSolidInv ist durch SSOFullSwing ersetzt: alle
+    Leitungen einer Lane schalten gemeinsam 00 <-> FF in der Folge des
+    JEDEC-IDD4-Musters, das ist der maximale Stromsprung.
+  - Diagnose: tCCDL_WR und tCCDL_WR2 nach Spezifikation getauscht. tCCDL_WR
+    gilt fuer Read-Modify-Write (PartialWrite), tCCDL_WR2 fuer volle Lines
+    (WrWrStress, WriteFlood).
+  - DQ-Analyse: Die Zeile "DBI inverts" heisst jetzt "Beat slip" und zaehlt
+    Fehler, bei denen eine Byte-Lane den Inhalt ihres anderen Beats liefert.
+  - Diagnose nach dem Timing-Sweep (Preset 50): SameBankCycle nennt zuerst
+    tRFC +15, tRFC -15 loeste nur diesen Test aus. tRRD_S/tFAW stehen ueberall
+    hinten (bis tFAW 8 nie ein Fehler), QueueOverflow nennt zuerst tRC.
+  - Diagnose FullRowConflict abgeschwaecht: tRP/tRAS/tRC an der Grenze
+    rissen je ~20 Tests mit, FullRowConflict war nicht darunter.
+  - QueueOverflow: Die Aggressor-Zone wandert je Pass ein Viertel weiter
+    (Pass 1 oben wie bisher, Pass 2 unten). Bisher pruefte der Test das obere
+    Viertel jedes Thread-Puffers nie, ab zwei Passes jetzt jede Adresse.
+--------------------------------------------------------------------------------
 v0.10.7  -  Testnamen nach Mechanismus
 --------------------------------------------------------------------------------
   - 26 von 30 Tests umbenannt, damit der Name sagt, was der Test tut: kein
