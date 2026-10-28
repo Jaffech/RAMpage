@@ -24,7 +24,7 @@ v0.11.0  -  HotRetain ersetzt REFIBoundary
     (WrWrStress, WriteFlood).
   - DQ-Analyse: Die Zeile "DBI inverts" heisst jetzt "Beat slip" und zaehlt
     Fehler, bei denen eine Byte-Lane den Inhalt ihres anderen Beats liefert.
-  - Diagnose nach dem Timing-Sweep (Preset 50): SameBankCycle nennt zuerst
+  - Diagnose nach dem Timing-Sweep: SameBankCycle nennt zuerst
     tRFC +15, tRFC -15 loeste nur diesen Test aus. tRRD_S/tFAW stehen ueberall
     hinten (bis tFAW 8 nie ein Fehler), QueueOverflow nennt zuerst tRC.
   - Diagnose FullRowConflict abgeschwaecht: tRP/tRAS/tRC an der Grenze
