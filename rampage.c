@@ -55,7 +55,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.11.0"
+#define RAMPAGE_VERSION "0.11.1"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1469,97 +1469,6 @@ static int size_scale_for(size_t bufsize, int nthreads)
  * full per-test results and needs no cross-referencing). The normal
  * errorlog_*.log/.csv stay completely unaffected for every other preset. */
 static char g_timing_note[64] = "";
-
-/* -------------------------------------------------------------------------
- * RAM frequency for the tREFI test (v0.6.2, REFIBoundary; HotRetain since
- * v0.11.0)
- *
- * tREFI is programmed in hardware as nCK (memory clock cycles), not as a
- * time -- the real duration of a refresh interval therefore depends on the
- * memory frequency actually running:
- *   tCK (ns) = 2000 / data rate(MT/s)      (MEMCLK = data rate/2, DDR is
- *                                            double pumped)
- *   time(ns) = nCK * tCK
- * Previously (up to v0.6.1) REFIBoundary tested four fixed time values
- * (7.8-62.4us) that were not tied to any real nCK time axis -- the upper
- * value was thus outside what the tREFI register on AM5 (max. 65535) can
- * represent at all, the lower one fell short of the actual danger zone.
- * From v0.6.2 on, real nCK thresholds are tested instead, converted via the
- * actual (detected or manually entered) memory frequency.
- * v0.11.0: REFIBoundary became HotRetain, which no longer waits at these
- * points -- it only takes the largest one as the upper bound of tREFW for
- * its rest time (see refresh_trefw_secs()).
- *
- * Three cases, depending on what is known (v0.7.3, tREFI entry via [7]):
- * - Frequency AND actual tREFI known (both detected/edited): only 1 point,
- *   exactly the entered tREFI value converted to the entered frequency. The
- *   ladder below exists only because the tREFI value actually programmed in
- *   the BIOS was unknown and a range of plausible values therefore had to be
- *   hedged -- once the real value is known, only this single point is
- *   relevant, all others are time wasted on values that never occur on the
- *   real hardware.
- * - Only frequency known, tREFI not entered: 3 points.
- * - Frequency unknown (fallback, a tREFI entry is ignored here -- without a
- *   frequency no real time can be computed from an nCK value anyway): the
- *   same 3 tREFI points per speed from REFRESH_FALLBACK_MTS -> 9 rotating
- *   probe points.
- *
- * Values for both ladders (previously 30000/40000/50000/55000 and
- * 40000/50000/65535 -- hand-tuned OC community target values that addressed
- * exactly those users who already know their real tREFI and would type it in
- * via [7] instead of ending up in this ladder. Anyone who does NOT know the
- * value is either on stock XMP/EXPO (uncritical, usually close to the
- * register max) or on a mainboard auto-OC function that clocks the RAM by
- * itself and programs its own tREFI values in the process -- that is exactly
- * the audience the ladder is now meant to hit. 32768/46707/65535 are the
- * tREFI values observed with MSI auto-OC, 65535 also being the register
- * maximum on AM5): */
-static const int REFRESH_TREFI_KNOWN[]   = { 32768, 46707, 65535 };
-#define REFRESH_N_TREFI_KNOWN 3
-static const int REFRESH_TREFI_FALLBACK[] = { 32768, 46707, 65535 };
-#define REFRESH_N_TREFI_FALLBACK 3
-#define REFRESH_MAX_INTERVALS 9
-
-/* Fallback speeds if there is no manual entry via [7] Edit RAM Frequency
- * (auto detection removed in v0.8.5, see changelog): covers the usual AM5
- * DDR5 range with three candidates. Purely guessed (no system value behind
- * it), hence deliberately several points to still land close to the real
- * frequency. */
-static const int REFRESH_FALLBACK_MTS[] = { 5600, 6000, 6400 };
-#define REFRESH_N_FALLBACK_MTS 3
-
-static long g_refresh_intervals_ns[REFRESH_MAX_INTERVALS];
-static int  g_refresh_n_intervals = 0;
-
-/* Fills g_refresh_intervals_ns[]/g_refresh_n_intervals once before the test
- * threads start (see main()). mts > 0 && trefi > 0: frequency AND real tREFI
- * known -> 1 exact point. mts > 0 && trefi == 0: only frequency known -> the
- * 5-point ladder as before. mts == 0: unknown -> 9 points (3 fallback speeds
- * x 3 tREFI values), trefi is ignored here since without a frequency no nCK
- * value can be converted into a real time. */
-static void compute_refresh_intervals(int mts, int trefi)
-{
-    g_refresh_n_intervals = 0;
-
-    if (mts > 0 && trefi > 0) {
-        double ns = (double)trefi * 2000.0 / (double)mts;
-        g_refresh_intervals_ns[g_refresh_n_intervals++] = (long)(ns + 0.5);
-    } else if (mts > 0) {
-        for (int i = 0; i < REFRESH_N_TREFI_KNOWN; i++) {
-            double ns = (double)REFRESH_TREFI_KNOWN[i] * 2000.0 / (double)mts;
-            g_refresh_intervals_ns[g_refresh_n_intervals++] = (long)(ns + 0.5);
-        }
-    } else {
-        for (int s = 0; s < REFRESH_N_FALLBACK_MTS; s++) {
-            for (int i = 0; i < REFRESH_N_TREFI_FALLBACK; i++) {
-                double ns = (double)REFRESH_TREFI_FALLBACK[i] * 2000.0
-                          / (double)REFRESH_FALLBACK_MTS[s];
-                g_refresh_intervals_ns[g_refresh_n_intervals++] =
-                    (long)(ns + 0.5);
-            }
-        }
-    }
-}
 
 /* -------------------------------------------------------------------------
  * Time helpers
@@ -4414,7 +4323,7 @@ llcevict_done:;
  * Real retention over seconds instead of microseconds.
  *
  * Distinction from REFIBoundary (up to v0.10.7): it waited at real tREFI
- * thresholds, so consistently below 30 us (see compute_refresh_intervals()).
+ * thresholds, so consistently below 30 us.
  * It therefore measured the refresh WINDOW alignment. A cell that only loses
  * its charge after several hundred milliseconds was never caught by it -- but
  * that is
@@ -4605,18 +4514,18 @@ soakretain_done:;
 #define HOT_REST_TREFW  4      /* rest per half, in units of tREFW      */
 #define TREFW_REFS  8192   /* REF commands per refresh window tREFW */
 
-/* Upper bound of tREFW from the largest tREFI probe point (see
- * compute_refresh_intervals(); 65535 nCK at 5600 MT/s without a [7]
- * entry). */
+#define TREFI_MAX_NCK   65535  /* tREFI register maximum on AM5          */
+#define TREFW_BOUND_MTS 5600   /* slowest common DDR5 OC data rate       */
+
+/* Upper bound of tREFW: tREFI at its register maximum at 5600 MT/s
+ * (tCK = 2000 / MT/s ns), 192 ms. Up to v0.11.0 an exact value from [7]
+ * (frequency + tREFI) could shorten it -- at 6000 MT/s / 65535 nCK by 7 %,
+ * which only changed how often a half is checked, not how much of the run
+ * the cells spend resting (the heat phase fills the difference). Four of
+ * these bounds are still at least one full tREFW down to 1400 MT/s. */
 static double refresh_trefw_secs(void)
 {
-    long max_ns = 0;
-    for (int i = 0; i < g_refresh_n_intervals; i++)
-        if (g_refresh_intervals_ns[i] > max_ns)
-            max_ns = g_refresh_intervals_ns[i];
-    if (max_ns == 0)
-        max_ns = 65535L * 2000L / REFRESH_FALLBACK_MTS[0];
-    return (double)max_ns * TREFW_REFS / 1e9;
+    return (double)TREFI_MAX_NCK * 2000.0 / TREFW_BOUND_MTS * TREFW_REFS / 1e9;
 }
 
 static inline int hot_phase(uint64_t iter)
@@ -8806,7 +8715,7 @@ static int parse_menu_choice(const char *line, int *out)
 /* Test profiles ([11] save / [12] load). A profile is the part of
  * the configuration the presets set -- RAM%, Time/Test, Iterations, the test
  * selection and an explicit run order if one is active. NOT part of it: the
- * RAM frequency/tREFI of [7] (a property of the current BIOS setup, not of
+ * RAM frequency of [7] (a property of the current BIOS setup, not of
  * the test), the toggles [9]/[10] (independent of the preset by design) and
  * the name of a hidden preset. One plain-text file per profile in
  * PROFILE_DIR, "key=value" per line, so it can be handed to a tester and
@@ -8989,7 +8898,7 @@ static int profile_load(const char *name, int *mem_pct, int *passes,
  * [9] toggles the error sound (until v0.9.6: exit without testing). */
 static int run_interactive_menu(int *mem_pct, int *passes,
                                  int *test_secs, int *test_mask,
-                                 int *ram_speed_mts_out, int *ram_trefi_out,
+                                 int *ram_speed_mts_out,
                                  const char **preset_name_out)
 {
     char cpu_model[256];
@@ -8999,19 +8908,14 @@ static int run_interactive_menu(int *mem_pct, int *passes,
     size_t freeb  = ram_get_free_bytes();
     char   line[256];
 
-    /* v0.6.2: RAM speed for the tREFI test (since v0.11.0 HotRetain's rest
-     * time, see compute_refresh_intervals()). v0.8.5: the SMBIOS/DMI auto detection
-     * formerly called here has been removed -- it delivered wrong values on
-     * both platforms (Windows sometimes >1 million MT/s, Linux consistently a
-     * fixed value regardless of the real setting). ram_speed_mts is therefore
-     * set exclusively via [7] Edit RAM Frequency, 0 = not set -> the caller
-     * falls back to the 3-speed hedge (see compute_refresh_intervals()). */
+    /* v0.6.2: RAM speed, entered via [7]. v0.8.5: the SMBIOS/DMI auto
+     * detection formerly called here has been removed -- it delivered wrong
+     * values on both platforms (Windows sometimes >1 million MT/s, Linux
+     * consistently a fixed value regardless of the real setting). 0 = not
+     * set. v0.11.1: only documentation for the log header -- HotRetain takes
+     * the upper bound of tREFW (see refresh_trefw_secs()), the tREFI entry
+     * of v0.7.3 is gone. */
     static int ram_speed_mts = 0;
-    /* v0.7.3: the real tREFI value programmed in the BIOS (nCK), optionally
-     * enterable via [7]. 0 = not entered -> compute_refresh_intervals() falls
-     * back to the previous 5-point ladder (see there). There is deliberately
-     * no detection for it -- manual entry only. */
-    static int ram_trefi = 0;
 
     /* Start configuration = the "Standard Test" preset (default behavior,
      * identical to the previous program start without a menu).
@@ -9074,10 +8978,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         if (ram_speed_mts > 0)
             printf("  Memory Speed   : %d MT/s\n", ram_speed_mts);
         else
-            printf(COL_RED "  Mem Freq and tREFI not known, use [7]. "
-                   "Otherwise default values are loaded\n" COL_RESET);
-        if (ram_trefi > 0)
-            printf("  Memory tREFI   : %d nCK (manual)\n", ram_trefi);
+            printf("  Memory Speed   : not set ([7], for the log header)\n");
         printf("\n");
 
         printf(COL_BOLD "Actual Testsettings\n" COL_RESET
@@ -9111,7 +9012,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         printf(COL_BOLD "Tools\n" COL_RESET
                "────────────────────────────────────────────────────────────────────────────────────────────────────\n\n");
         printf("  [6] List available tests\n");
-        printf("  [7] Edit RAM frequency + tREFI (sets HotRetain's rest time)\n");
+        printf("  [7] Edit RAM frequency (for the log header)\n");
         printf("  [8] Edit settings (RAM%%/Time per Test/Iterations/Tests)\n");
         if (g_sound_alerts)
             printf("  [9] Sound: ON (%s)\n", g_sound_desc);
@@ -9370,14 +9271,8 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         case 7: { /* v0.6.2: manual RAM frequency entry/correction.
                    * v0.8.5: the only source for ram_speed_mts (auto detection
                    * removed, see the comment at the declaration above).
-                   * See compute_refresh_intervals() for its use.
-                   * v0.7.3: additionally the actual tREFI value programmed in
-                   * the BIOS (nCK) -- optional, no detection possible for it.
-                   * If it is known together with the frequency, HotRetain
-                   * takes tREFW from this one point instead of the 5-point
-                   * ladder -- see the detailed rationale at
-                   * compute_refresh_intervals(). */
-            printf("\n" COL_BOLD "Edit RAM Frequency + tREFI" COL_RESET
+                   * v0.11.1: log header only, the tREFI prompt is gone. */
+            printf("\n" COL_BOLD "Edit RAM Frequency" COL_RESET
                    " (Enter = keep current value)\n\n");
             if (ram_speed_mts > 0)
                 printf("  Memory Speed (MT/s) [%d]: ", ram_speed_mts);
@@ -9389,18 +9284,6 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                 int v;
                 if (parse_menu_choice(line, &v) && v > 0)
                     ram_speed_mts = v;
-            }
-            if (ram_trefi > 0)
-                printf("  tREFI (nCK, max. 65535) [%d]: ", ram_trefi);
-            else
-                printf("  tREFI (nCK, max. 65535) [not set -> uses 5-point "
-                       "ladder]: ");
-            fflush(stdout);
-            if (!fgets(line, sizeof(line), stdin)) return 0;
-            {
-                int v;
-                if (parse_menu_choice(line, &v) && v > 0 && v <= 65535)
-                    ram_trefi = v;
             }
             printf("\nPress Enter to return to menu...");
             fflush(stdout);
@@ -9487,7 +9370,6 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         }
         case 0:
             *ram_speed_mts_out = ram_speed_mts;
-            *ram_trefi_out     = ram_trefi;
             *preset_name_out   = active_preset;
             return 1;
         case 9: /* v0.9.7: error sound on/off. Replaces the former
@@ -9614,7 +9496,7 @@ static int file_exists(const char *path)
  * top. The SharedChain chain is deliberately NOT reset: it is fixed for the
  * whole process lifetime (see sharedchain_ensure_shared()). */
 static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
-                     int *test_mask, int ram_speed_mts, int ram_trefi,
+                     int *test_mask, int ram_speed_mts,
                      const char *active_preset)
 {
     g_stop         = 0;
@@ -9628,14 +9510,6 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
     g_cur_pass     = 0;
     g_cur_test     = -1;
     memset(g_summary, 0, sizeof(g_summary));
-
-    /* v0.6.2: compute the tREFI probe points (HotRetain's tREFW) once before the test
-     * threads start -- ram_speed_mts may be 0 (neither detected nor edited),
-     * in which case compute_refresh_intervals() falls back to the 3-speed
-     * hedge (see there). v0.7.3: ram_trefi in addition -- if it is known
-     * together with ram_speed_mts, only the one actually applicable point is
-     * probed instead of the 5-point ladder. */
-    compute_refresh_intervals(ram_speed_mts, ram_trefi);
 
     g_passes    = passes;
     g_test_secs = test_secs;
@@ -9790,16 +9664,12 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
 
         format_test_mask(test_mask, log_tests, sizeof(log_tests));
 
-        /* The two values from menu [7]. They are user input, not measured -
+        /* The frequency from menu [7]. It is user input, not measured -
          * "not specified" therefore stays visible instead of a guessed
          * default, so that a later evaluation does not read an assumption as
-         * a fact. */
-        if (ram_speed_mts > 0 && ram_trefi > 0)
-            snprintf(log_dram, sizeof(log_dram), "%d MT/s, tREFI %d",
-                     ram_speed_mts, ram_trefi);
-        else if (ram_speed_mts > 0)
-            snprintf(log_dram, sizeof(log_dram), "%d MT/s, tREFI not specified",
-                     ram_speed_mts);
+         * a fact. Up to v0.11.0 the line could also carry a tREFI value. */
+        if (ram_speed_mts > 0)
+            snprintf(log_dram, sizeof(log_dram), "%d MT/s", ram_speed_mts);
         else
             snprintf(log_dram, sizeof(log_dram), "not specified");
 
@@ -10376,8 +10246,6 @@ int main(int argc, char **argv)
     int test_secs     = DEFAULT_TEST_SECS;
     int ram_speed_mts = 0; /* 0 = unknown, otherwise edited manually in
                                run_interactive_menu() ([7]) */
-    int ram_trefi     = 0; /* 0 = not entered, otherwise the real tREFI value
-                               (nCK) from run_interactive_menu() ([7]) */
     int test_mask[NUM_TESTS];
     const char *active_preset = "Standard Test"; /* v0.7.5: for the log header,
                                                       see the assignment below */
@@ -10392,11 +10260,11 @@ int main(int argc, char **argv)
          * without terminal interaction (e.g. started from a shortcut/a
          * double click) ends up here. */
         if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
-                                   &ram_speed_mts, &ram_trefi, &active_preset))
+                                   &ram_speed_mts, &active_preset))
             return rc;
 
         rc = run_tests(mem_pct, nthreads, passes, test_secs, test_mask,
-                       ram_speed_mts, ram_trefi, active_preset);
+                       ram_speed_mts, active_preset);
 
         /* Also for the early returns of run_tests() (no RAM, failed
          * allocation): terminal back to normal, files closed, and the

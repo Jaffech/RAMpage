@@ -3,6 +3,13 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.1  -  [7] nur noch RAM-Frequenz
+--------------------------------------------------------------------------------
+  - [7] fragt nur noch die RAM-Frequenz ab, sie steht im Log-Kopf. Die
+    tREFI-Eingabe entfaellt: HotRetain ruht immer 4 x tREFW der Obergrenze
+    (65535 nCK bei 5600 MT/s, 0,77 s). Ein exakter Wert verkuerzte die Ruhe
+    bei 6000 MT/s nur um 7 %, der Ruheanteil am Lauf blieb gleich.
+--------------------------------------------------------------------------------
 v0.11.0  -  HotRetain ersetzt REFIBoundary
 --------------------------------------------------------------------------------
   - REFIBoundary (14) ist durch HotRetain ersetzt, einen Retention-Test bei

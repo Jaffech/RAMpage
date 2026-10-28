@@ -3,6 +3,13 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.1  -  [7] RAM frequency only
+--------------------------------------------------------------------------------
+  - [7] only asks for the RAM frequency, which goes into the log header.
+    The tREFI entry is gone: HotRetain always rests 4 x tREFW of the upper
+    bound (65535 nCK at 5600 MT/s, 0.77 s). An exact value shortened the
+    rest by only 7 % at 6000 MT/s, the resting share of the run stayed.
+--------------------------------------------------------------------------------
 v0.11.0  -  HotRetain replaces REFIBoundary
 --------------------------------------------------------------------------------
   - REFIBoundary (14) is replaced by HotRetain, a retention test at full

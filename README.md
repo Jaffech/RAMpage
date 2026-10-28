@@ -42,10 +42,10 @@ asks for administrator rights looks suspicious to heuristics. The complete
 source is in this repository; the binary can be built yourself (see *Build*).
 
 RAM frequency is not auto-detected (the SMBIOS/DMI readers returned wrong
-values on some systems). `[7]` lets you enter it manually, plus optionally your
-BIOS-programmed tREFI (nCK). HotRetain lets its cells rest four refresh
-windows (tREFW = 8192 × tREFI); with both values known it uses exactly that
-tREFW, without them the longest of three common combinations.
+values on some systems). `[7]` lets you enter it manually; it only goes into the
+log header. HotRetain needs no entry: its cells rest four refresh windows of the
+upper bound (tREFW = 8192 × tREFI at 65535 nCK and 5600 MT/s, 0.77 s), which
+covers every AM5 setting.
 
 The menu shows system info and the current test settings, switchable via
 number keys to one of the predefined presets:
@@ -65,7 +65,7 @@ Actual Testsettings
 [4] FCLK Tests         Est. Time: 1.0h   Tests 13,15-16,22,26,29      Time/Test: 300s  Iterations: 2
 [5] Non-FCLK Tests     Est. Time: 3.0h   Tests all except FCLK        Time/Test: 150s  Iterations: 3
 [6] List available tests
-[7] Edit RAM frequency + tREFI (sets HotRetain's rest time)
+[7] Edit RAM frequency (for the log header)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Sound: OFF
 [10] Full coverage: OFF (check README for details)
@@ -122,7 +122,7 @@ pass, so two passes verify every address.
 selection and order) as a named profile, `[12]` loads one. Profiles are plain
 `key=value` text files in a `Profiles/` folder next to the program, so they can
 be passed on. Names: letters, digits, `_`, `-`, `.` (up to 32). RAM
-frequency/tREFI (`[7]`) and the toggles `[9]`/`[10]` are not part of a profile.
+frequency (`[7]`) and the toggles `[9]`/`[10]` are not part of a profile.
 
 **Size scale.** The presets are laid out for about 3.5 GiB of buffer per thread
 (2×32 GiB, 16 threads). From about 5.25 GiB per thread the windowed tests visit

@@ -45,10 +45,9 @@ in diesem Repository; das Binary lässt sich selbst bauen (siehe *Build*).
 
 Die RAM-Frequenz wird nicht automatisch erkannt (die SMBIOS-/DMI-Reader
 lieferten auf manchen Systemen falsche Werte). Über `[7]` lässt sie sich
-manuell eingeben, optional zusätzlich der im BIOS programmierte tREFI-Wert
-(nCK). HotRetain lässt seine Zellen vier Refresh-Fenster ruhen
-(tREFW = 8192 × tREFI); sind beide Werte bekannt, gilt genau dieses tREFW,
-sonst das längste aus drei gängigen Kombinationen.
+manuell eingeben; sie steht nur im Log-Kopf. HotRetain braucht keine Eingabe:
+seine Zellen ruhen vier Refresh-Fenster der Obergrenze (tREFW = 8192 × tREFI
+bei 65535 nCK und 5600 MT/s, 0,77 s), das deckt jede AM5-Einstellung ab.
 
 Das Menü zeigt System-Infos und die aktuellen Testeinstellungen, per
 Zifferntaste umschaltbar auf einen der vordefinierten Presets:
@@ -68,7 +67,7 @@ Actual Testsettings
 [4] FCLK Tests         Est. Time: 1.0h   Tests 13,15-16,22,26,29      Time/Test: 300s  Iterations: 2
 [5] Non-FCLK Tests     Est. Time: 3.0h   Tests all except FCLK        Time/Test: 150s  Iterations: 3
 [6] List available tests
-[7] Edit RAM frequency + tREFI (sets HotRetain's rest time)
+[7] Edit RAM frequency (for the log header)
 [8] Edit settings (RAM%/Time per Test/Iterations/Tests)
 [9] Sound: OFF
 [10] Full coverage: OFF (check README for details)
@@ -127,7 +126,7 @@ Passes ist jede Adresse geprüft.
 Testauswahl und Reihenfolge) als benanntes Profil, `[12]` lädt eines wieder.
 Profile liegen als einfache `key=value`-Textdateien im Ordner `Profiles/` neben
 dem Programm und lassen sich so weitergeben. Namen: Buchstaben, Ziffern, `_`,
-`-`, `.` (bis 32 Zeichen). RAM-Frequenz/tREFI (`[7]`) und die Schalter `[9]`/`[10]`
+`-`, `.` (bis 32 Zeichen). RAM-Frequenz (`[7]`) und die Schalter `[9]`/`[10]`
 gehören nicht zum Profil.
 
 **Größenskalierung.** Die Presets sind auf etwa 3,5 GiB Puffer je Thread
