@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.2  -  Unit-Tests, zwei Eingabe-Fixes
+--------------------------------------------------------------------------------
+  - Neu: `make check` (test/test_rampage.c), ca. 3300 Checks in ~1 s ohne RAM:
+    Tabellen und Regeln (Namen <= 15 Zeichen, DIAGNOSIS[], Q&D-Liste),
+    Feistel-Bijektion, RMWStorm-Erwartung, Profil- und Errorlog-Parser,
+    Topologie-Gruppierung an erfundenen Maschinen.
+  - Topologie-Gruppierung/-Sortierung und Errorlog-Zeilenparser als reine
+    Funktionen ausgelagert (Verhalten unveraendert), damit testbar.
+  - Fix: Menueeingabe wird mit strtoll samt Bereichspruefung gelesen,
+    4294967297 wurde vorher zu 1.
+  - Fix: size_scale_for() laeuft bei absurd grossen Chunk-Groessen nicht mehr
+    ueber.
+--------------------------------------------------------------------------------
 v0.11.1  -  [7] nur noch RAM-Frequenz
 --------------------------------------------------------------------------------
   - [7] fragt nur noch die RAM-Frequenz ab, sie steht im Log-Kopf. Die

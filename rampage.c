@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <math.h>
+#include <limits.h>
 #include <immintrin.h>
 
 #ifdef _WIN32
@@ -55,7 +56,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.11.1"
+#define RAMPAGE_VERSION "0.11.2"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -114,6 +115,61 @@ typedef struct {
     int n[RAM_MAX_L3];                 /* count of those per domain          */
     int ndomains;                      /* number of L3 domains found         */
 } RamL3Map;
+
+/* Pure topology logic, kept apart from the OS queries so that it can be
+ * checked against made-up machines (test/test_rampage.c). The detection
+ * itself (sysfs / GetLogicalProcessorInformationEx) only fills the maps. */
+
+/* Sorts the cores by their smallest logical processor: the order in which
+ * the OS reports the cores is explicitly not guaranteed and may change
+ * between calls. Without sorting, the thread distribution would not be
+ * reproducible. */
+static void topo_sort_cores(RamCoreMap *m)
+{
+    for (int i = 1; i < m->ncores; i++) {
+        for (int j = i; j > 0 && m->lp[j-1][0] > m->lp[j][0]; j--) {
+            int tmp_lp[RAM_MAX_SMT];
+            memcpy(tmp_lp,     m->lp[j-1], sizeof(tmp_lp));
+            memcpy(m->lp[j-1], m->lp[j],   sizeof(tmp_lp));
+            memcpy(m->lp[j],   tmp_lp,     sizeof(tmp_lp));
+            int tmp_n = m->n[j-1];
+            m->n[j-1] = m->n[j];
+            m->n[j]   = tmp_n;
+        }
+    }
+}
+
+/* Same for the L3 domains, so the CCDCross roles are reproducible. */
+static void topo_sort_l3(RamL3Map *m)
+{
+    for (int i = 1; i < m->ndomains; i++) {
+        for (int j = i; j > 0 && m->lp[j-1][0] > m->lp[j][0]; j--) {
+            int tmp_lp[RAM_MAX_CPUS];
+            memcpy(tmp_lp,     m->lp[j-1], sizeof(tmp_lp));
+            memcpy(m->lp[j-1], m->lp[j],   sizeof(tmp_lp));
+            memcpy(m->lp[j],   tmp_lp,     sizeof(tmp_lp));
+            int tmp_n = m->n[j-1];
+            m->n[j-1] = m->n[j];
+            m->n[j]   = tmp_n;
+        }
+    }
+}
+
+/* Sorts the cores, then round-robin across them: first the 0th logical
+ * processor of every core, then the 1st, and so on. Returns the count. */
+static int topo_cpu_order(RamCoreMap *m, int *order, int max)
+{
+    int count = 0;
+
+    topo_sort_cores(m);
+    for (int k = 0; k < RAM_MAX_SMT && count < max; k++) {
+        for (int c = 0; c < m->ncores && count < max; c++) {
+            if (k < m->n[c])
+                order[count++] = m->lp[c][k];
+        }
+    }
+    return count;
+}
 
 /* v0.10.4: event melodies for the mainboard buzzer ([9] Sound), shared by the
  * Windows and the Linux player below. {Hz, ms}, Hz 0 = pause. Test failed:
@@ -734,10 +790,39 @@ static int ram_read_topology_id(int cpu, const char *what)
     return val;
 }
 
+/* Groups logical processors into physical cores: same (package, core) =
+ * SMT siblings. cpu[i] / core[i] / pkg[i] describe processor i. */
+static int topo_group_cores(const int *cpu, const int *core, const int *pkg,
+                            int n, RamCoreMap *m)
+{
+    int key_pkg[RAM_MAX_CPUS], key_core[RAM_MAX_CPUS];
+
+    m->ncores = 0;
+    for (int i = 0; i < n; i++) {
+        int found = -1;
+        for (int c = 0; c < m->ncores; c++) {
+            if (key_core[c] == core[i] && key_pkg[c] == pkg[i]) {
+                found = c;
+                break;
+            }
+        }
+        if (found < 0) {
+            if (m->ncores >= RAM_MAX_CPUS) break;
+            found           = m->ncores++;
+            key_core[found] = core[i];
+            key_pkg[found]  = pkg[i];
+            m->n[found]     = 0;
+        }
+        if (m->n[found] < RAM_MAX_SMT)
+            m->lp[found][m->n[found]++] = cpu[i];
+    }
+    return m->ncores > 0;
+}
+
 static int ram_detect_cores(RamCoreMap *m)
 {
     int ncpus = ram_get_ncpus();
-    int key_pkg[RAM_MAX_CPUS], key_core[RAM_MAX_CPUS];
+    int cpu[RAM_MAX_CPUS], core[RAM_MAX_CPUS], pkg[RAM_MAX_CPUS];
 
     m->ncores = 0;
     if (ncpus <= 0) return 0;
@@ -746,27 +831,13 @@ static int ram_detect_cores(RamCoreMap *m)
     for (int i = 0; i < ncpus; i++) {
         /* v0.8.14: over the ALLOWED CPUs, not over 0..ncpus-1 -- under an
          * affinity restriction those are different sets. */
-        int cpu  = ram_cpu_id_at(i);
-        int core = ram_read_topology_id(cpu, "core_id");
-        int pkg  = ram_read_topology_id(cpu, "physical_package_id");
-        if (core < 0) return 0;   /* sysfs unreadable -> fallback */
-        if (pkg  < 0) pkg = 0;
-
-        int found = -1;
-        for (int c = 0; c < m->ncores; c++) {
-            if (key_core[c] == core && key_pkg[c] == pkg) { found = c; break; }
-        }
-        if (found < 0) {
-            if (m->ncores >= RAM_MAX_CPUS) break;
-            found           = m->ncores++;
-            key_core[found] = core;
-            key_pkg[found]  = pkg;
-            m->n[found]     = 0;
-        }
-        if (m->n[found] < RAM_MAX_SMT)
-            m->lp[found][m->n[found]++] = cpu;
+        cpu[i]  = ram_cpu_id_at(i);
+        core[i] = ram_read_topology_id(cpu[i], "core_id");
+        pkg[i]  = ram_read_topology_id(cpu[i], "physical_package_id");
+        if (core[i] < 0) return 0;   /* sysfs unreadable -> fallback */
+        if (pkg[i]  < 0) pkg[i] = 0;
     }
-    return m->ncores > 0;
+    return topo_group_cores(cpu, core, pkg, ncpus, m);
 }
 
 /* v0.8.1: Linux counterpart to the L3 domain detection (see RamL3Map).
@@ -785,6 +856,20 @@ static int ram_detect_cores(RamCoreMap *m)
  *
  * Unreadable (container without complete sysfs) -> 0, the caller then
  * treats the topology as unknown. */
+/* Leading number of a cpulist ("0-7", "0-7,16-23", "12"), -1 if there is
+ * none. The first number is the smallest CPU of the domain. */
+static int topo_first_cpu(const char *list)
+{
+    char *end;
+    long  v;
+
+    if (!list) return -1;
+    while (*list == ' ' || *list == '\t') list++;
+    if (*list < '0' || *list > '9') return -1;
+    v = strtol(list, &end, 10);
+    return (v > INT_MAX) ? -1 : (int)v;
+}
+
 static int ram_read_l3_key(int cpu)
 {
     for (int idx = 0; idx < 10; idx++) {
@@ -803,42 +888,53 @@ static int ram_read_l3_key(int cpu)
                  cpu, idx);
         f = fopen(path, "r");
         if (!f) return -1;
-        int first = -1;
-        if (fscanf(f, "%d", &first) != 1) first = -1;
+        char list[64] = "";
+        if (!fgets(list, sizeof(list), f)) list[0] = '\0';
         fclose(f);
-        return first;
+        return topo_first_cpu(list);
     }
     return -1;
+}
+
+/* Groups logical processors into L3 domains: same key = same domain.
+ * cpu[i] / key[i] describe processor i. */
+static int topo_group_l3(const int *cpu, const int *key, int n, RamL3Map *m)
+{
+    int dom_key[RAM_MAX_L3];
+
+    m->ndomains = 0;
+    for (int i = 0; i < n; i++) {
+        int found = -1;
+        for (int d = 0; d < m->ndomains; d++) {
+            if (dom_key[d] == key[i]) { found = d; break; }
+        }
+        if (found < 0) {
+            if (m->ndomains >= RAM_MAX_L3) break;
+            found          = m->ndomains++;
+            dom_key[found] = key[i];
+            m->n[found]    = 0;
+        }
+        if (m->n[found] < RAM_MAX_CPUS)
+            m->lp[found][m->n[found]++] = cpu[i];
+    }
+    return m->ndomains > 0;
 }
 
 static int ram_detect_l3_domains(RamL3Map *m)
 {
     int ncpus = ram_get_ncpus();
-    int key[RAM_MAX_L3];
+    int cpu[RAM_MAX_CPUS], key[RAM_MAX_CPUS];
 
     m->ndomains = 0;
     if (ncpus <= 0) return 0;
     if (ncpus > RAM_MAX_CPUS) ncpus = RAM_MAX_CPUS;
 
     for (int i = 0; i < ncpus; i++) {
-        int cpu = ram_cpu_id_at(i);   /* see ram_detect_cores() */
-        int k   = ram_read_l3_key(cpu);
-        if (k < 0) return 0;   /* sysfs unreadable -> topology unknown */
-
-        int found = -1;
-        for (int d = 0; d < m->ndomains; d++) {
-            if (key[d] == k) { found = d; break; }
-        }
-        if (found < 0) {
-            if (m->ndomains >= RAM_MAX_L3) break;
-            found      = m->ndomains++;
-            key[found] = k;
-            m->n[found] = 0;
-        }
-        if (m->n[found] < RAM_MAX_CPUS)
-            m->lp[found][m->n[found]++] = cpu;
+        cpu[i] = ram_cpu_id_at(i);   /* see ram_detect_cores() */
+        key[i] = ram_read_l3_key(cpu[i]);
+        if (key[i] < 0) return 0;   /* sysfs unreadable -> topology unknown */
     }
-    return m->ndomains > 0;
+    return topo_group_l3(cpu, key, ncpus, m);
 }
 
 static void ram_set_thread_affinity(int cpu_id)
@@ -1069,32 +1165,8 @@ static int ram_build_cpu_order(int *order, int max)
     if (!order || max <= 0) return 0;
 
     RamCoreMap *m = (RamCoreMap *)malloc(sizeof(RamCoreMap));
-    if (m && ram_detect_cores(m) && m->ncores > 0) {
-        /* Sort cores by their smallest logical processor: the order in which
-         * the OS reports the cores is explicitly not guaranteed and may
-         * change between calls. Without sorting, the thread distribution
-         * would not be reproducible. */
-        for (int i = 1; i < m->ncores; i++) {
-            for (int j = i; j > 0 && m->lp[j-1][0] > m->lp[j][0]; j--) {
-                int tmp_lp[RAM_MAX_SMT];
-                memcpy(tmp_lp,     m->lp[j-1], sizeof(tmp_lp));
-                memcpy(m->lp[j-1], m->lp[j],   sizeof(tmp_lp));
-                memcpy(m->lp[j],   tmp_lp,     sizeof(tmp_lp));
-                int tmp_n = m->n[j-1];
-                m->n[j-1] = m->n[j];
-                m->n[j]   = tmp_n;
-            }
-        }
-
-        /* Round-robin across the cores: first the 0th logical processor of
-         * every core, then the 1st, and so on. */
-        for (int k = 0; k < RAM_MAX_SMT && count < max; k++) {
-            for (int c = 0; c < m->ncores && count < max; c++) {
-                if (k < m->n[c])
-                    order[count++] = m->lp[c][k];
-            }
-        }
-    }
+    if (m && ram_detect_cores(m) && m->ncores > 0)
+        count = topo_cpu_order(m, order, max);   /* sorted, round-robin */
     free(m);
 
     if (count == 0) {                      /* fallback: identity */
@@ -1126,17 +1198,7 @@ static int ram_build_l3_map(RamL3Map *m)
         return 0;
     }
 
-    for (int i = 1; i < m->ndomains; i++) {
-        for (int j = i; j > 0 && m->lp[j-1][0] > m->lp[j][0]; j--) {
-            int tmp_lp[RAM_MAX_CPUS];
-            memcpy(tmp_lp,     m->lp[j-1], sizeof(tmp_lp));
-            memcpy(m->lp[j-1], m->lp[j],   sizeof(tmp_lp));
-            memcpy(m->lp[j],   tmp_lp,     sizeof(tmp_lp));
-            int tmp_n = m->n[j-1];
-            m->n[j-1] = m->n[j];
-            m->n[j]   = tmp_n;
-        }
-    }
+    topo_sort_l3(m);
     return m->ndomains;
 }
 
@@ -1456,8 +1518,11 @@ static int size_scale_for(size_t bufsize, int nthreads)
 {
     if (nthreads <= 0) nthreads = 1;
     size_t chunk = bufsize / (size_t)nthreads;
-    int k = (int)((chunk + SIZE_SCALE_REF_BYTES / 2) / SIZE_SCALE_REF_BYTES);
-    return (k < 1) ? 1 : k;
+    /* Rounded to nearest; split up so that chunk + ref/2 cannot wrap. */
+    size_t k = chunk / SIZE_SCALE_REF_BYTES +
+               (chunk % SIZE_SCALE_REF_BYTES >= SIZE_SCALE_REF_BYTES / 2);
+    if (k > (size_t)INT_MAX) return INT_MAX;
+    return (k < 1) ? 1 : (int)k;
 }
 
 /* Hidden preset "Timing Sweep" (menu code 50, see run_interactive_menu()):
@@ -2825,6 +2890,55 @@ static int find_newest_errorlog(char *out, size_t outsz)
     return 1;
 }
 
+/* Parses one ERROR line of a log into *e. `name` (16 bytes) receives the test
+ * name, e->test_name points to it. Returns 0 for a line that does not carry
+ * everything the analysis reads. */
+static int parse_error_line(const char *line, Error *e, char *name)
+{
+    const char *pe, *pg;
+    int         recon, tid;
+    uint64_t    off;
+
+    /* Test name and offset feed the per-test count and the burst
+     * position (v0.9.9). */
+    if (sscanf(line, "ERROR T%d %15s offset=0x%" SCNx64,
+               &tid, name, &off) != 3)
+        return 0;
+    pe = strstr(line, "  exp");
+    pg = strstr(line, "  got=0x");
+    if (!pe || !pg) return 0;
+    pe += 5;
+    recon = (*pe == '~');
+    if (recon) pe++;
+    if (strncmp(pe, "=0x", 3) != 0) return 0;
+    /* The `~` only exists since v0.8.15 (for CCDCross since v0.9.9).
+     * These two are the tests with a reconstructed expected value, so
+     * older logs are caught by name. */
+    if (strstr(line, " ProdCons ") || strstr(line, " CCDCross ")) recon = 1;
+
+    e->address_offset    = off;
+    e->test_name         = name;
+    e->thread_id         = tid;
+    e->expected          = strtoull(pe + 3, NULL, 16);
+    e->actual            = strtoull(pg + 8, NULL, 16);
+    e->exp_reconstructed = recon;
+    /* v0.10.6: the field is optional, logs before 0.10.6 and
+     * ProdCons/CCDCross lines do not carry it. */
+    e->rr_n = e->rr_ok = e->rr_same = 0;
+    {
+        const char *pr = strstr(pg, "  rr=");
+        unsigned    a, b, c;
+
+        if (pr && sscanf(pr, "  rr=%u/%u/%u", &a, &b, &c) == 3 &&
+            a + b + c <= 255) {
+            e->rr_n    = (uint8_t)(a + b + c);
+            e->rr_ok   = (uint8_t)a;
+            e->rr_same = (uint8_t)b;
+        }
+    }
+    return 1;
+}
+
 /* Called once from the menu, as its own section above the prompt. */
 static void recover_dq_analysis(void)
 {
@@ -2840,10 +2954,6 @@ static void recover_dq_analysis(void)
     if (!find_newest_errorlog(path, sizeof(path))) return;
     if ((f = fopen(path, "r")) == NULL) return;
     while (fgets(line, sizeof(line), f)) {
-        const char *pe, *pg;
-        int         recon, tid;
-        uint64_t    off;
-
         if (strncmp(line, "RESULT:", 7) == 0 || strstr(line, DQ_RECOVERED_MARK)) {
             fclose(f);
             return;
@@ -2854,43 +2964,7 @@ static void recover_dq_analysis(void)
         logged++;
         if (n == MAX_ERRORS) continue;   /* same cap as the live g_errlog */
 
-        /* Test name and offset feed the per-test count and the burst
-         * position (v0.9.9). */
-        if (sscanf(line, "ERROR T%d %15s offset=0x%" SCNx64,
-                   &tid, names[n], &off) != 3)
-            continue;
-        pe = strstr(line, "  exp");
-        pg = strstr(line, "  got=0x");
-        if (!pe || !pg) continue;
-        pe += 5;
-        recon = (*pe == '~');
-        if (recon) pe++;
-        if (strncmp(pe, "=0x", 3) != 0) continue;
-        /* The `~` only exists since v0.8.15 (for CCDCross since v0.9.9).
-         * These two are the tests with a reconstructed expected value, so
-         * older logs are caught by name. */
-        if (strstr(line, " ProdCons ") || strstr(line, " CCDCross ")) recon = 1;
-
-        errs[n].address_offset    = off;
-        errs[n].test_name         = names[n];
-        errs[n].thread_id         = tid;
-        errs[n].expected          = strtoull(pe + 3, NULL, 16);
-        errs[n].actual            = strtoull(pg + 8, NULL, 16);
-        errs[n].exp_reconstructed = recon;
-        /* v0.10.6: the field is optional, logs before 0.10.6 and
-         * ProdCons/CCDCross lines do not carry it. */
-        errs[n].rr_n = errs[n].rr_ok = errs[n].rr_same = 0;
-        {
-            const char *pr = strstr(pg, "  rr=");
-            unsigned    a, b, c;
-
-            if (pr && sscanf(pr, "  rr=%u/%u/%u", &a, &b, &c) == 3 &&
-                a + b + c <= 255) {
-                errs[n].rr_n    = (uint8_t)(a + b + c);
-                errs[n].rr_ok   = (uint8_t)a;
-                errs[n].rr_same = (uint8_t)b;
-            }
-        }
+        if (!parse_error_line(line, &errs[n], names[n])) continue;
         usable += (unsigned)dq_usable(&errs[n]);
         n++;
     }
@@ -8363,6 +8437,38 @@ static void set_run_order(const int *order, int n)
     g_run_order_n = n;
 }
 
+/* Quick & Dirty (case 1 of run_interactive_menu()), sorted by measured
+ * detection rate per 120 s pass, highest first. The mask is built from this
+ * array, so the set and the run order cannot drift apart.
+ *
+ * SSOToggle's 14 % was measured with the patterns before v0.8.16,
+ * which were replaced on the false premise that DDR5 write DBI
+ * neutralised them (DDR5 has no DBI). Counter-measurement of
+ * 07.09.2026 (a tester's 8700F, 3 x 150 s against WriteFlood):
+ * an error in 3 of 3 passes, where SSOToggle stood at 0/9 before
+ * - but the profile had changed in between, WriteFlood rose from
+ * 6/9 to 3/3 as well. The patterns changed again with
+ * SSOFullSwing, so the 14 % describes neither set; the position
+ * stays until the corpus carries a new rate. */
+static const int QD_ORDER[] = {
+    26,  /* BidirectFabric   49 % */
+    21,  /* WriteFlood  36 % */
+     8,  /* RMWStorm    31 % */
+    10,  /* WrWrStress     30 % */
+     9,  /* SubChannelPair     26 % */
+    12,  /* FourActWindow    26 % */
+    13,  /* FalseShare  26 % */
+     0,  /* LLCEvict  21 % */
+     6,  /* AddrBitReverse 19 % */
+    14,  /* HotRetain     18 % (as REFIBoundary) */
+     3,  /* DependentChain    16 % */
+     2,  /* RdRdStress     15 % */
+     7,  /* SSOToggle    14 % */
+     4,  /* PointerChase    12 % */
+     1   /* PartialWrite      10 % */
+};
+#define QD_COUNT ((int)(sizeof(QD_ORDER) / sizeof(QD_ORDER[0])))
+
 /* v5.4: per-test summary for the final result table, indexed like TESTS[]
  * itself. Global (statically zero-initialized), since it is accumulated
  * across all passes. */
@@ -8703,10 +8809,13 @@ static int parse_menu_choice(const char *line, int *out)
     if (*line == '\0' || *line == '\n' || *line == '\r') return 0;
 
     char *end;
-    long val = strtol(line, &end, 10);
+    errno = 0;
+    long long val = strtoll(line, &end, 10);
     if (end == line) return 0; /* not a single digit character recognized */
     while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
     if (*end != '\0') return 0; /* the rest of the line is not pure whitespace */
+    /* Out of int range: (int)val would wrap, "4294967297" would pass as 1. */
+    if (errno == ERANGE || val < INT_MIN || val > INT_MAX) return 0;
 
     *out = (int)val;
     return 1;
@@ -9115,45 +9224,12 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * measurably affects only AddrBitReverse and WrWrStress and changes
                  * exactly one completed iteration over the whole run. */
         {
-            /* Sorted by measured detection rate per 120 s pass, highest
-             * first. The set is the same 15 tests as QD_ORDER lists; the
-             * mask below is built from this array so the two cannot drift
-             * apart.
-             *
-             * SSOToggle's 14 % was measured with the patterns before v0.8.16,
-             * which were replaced on the false premise that DDR5 write DBI
-             * neutralised them (DDR5 has no DBI). Counter-measurement of
-             * 07.09.2026 (a tester's 8700F, 3 x 150 s against WriteFlood):
-             * an error in 3 of 3 passes, where SSOToggle stood at 0/9 before
-             * - but the profile had changed in between, WriteFlood rose from
-             * 6/9 to 3/3 as well. The patterns changed again with
-             * SSOFullSwing, so the 14 % describes neither set; the position
-             * stays until the corpus carries a new rate. */
-            static const int QD_ORDER[] = {
-                26,  /* BidirectFabric   49 % */
-                21,  /* WriteFlood  36 % */
-                 8,  /* RMWStorm    31 % */
-                10,  /* WrWrStress     30 % */
-                 9,  /* SubChannelPair     26 % */
-                12,  /* FourActWindow    26 % */
-                13,  /* FalseShare  26 % */
-                 0,  /* LLCEvict  21 % */
-                 6,  /* AddrBitReverse 19 % */
-                14,  /* HotRetain     18 % (as REFIBoundary) */
-                 3,  /* DependentChain    16 % */
-                 2,  /* RdRdStress     15 % */
-                 7,  /* SSOToggle    14 % */
-                 4,  /* PointerChase    12 % */
-                 1   /* PartialWrite      10 % */
-            };
-            const int qd_n = (int)(sizeof(QD_ORDER) / sizeof(QD_ORDER[0]));
-
             *mem_pct   = DEFAULT_MEM_PERCENT;
             *passes    = 2;
             *test_secs = 120;
             for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 0;
-            for (int i = 0; i < qd_n; i++)      test_mask[QD_ORDER[i]] = 1;
-            set_run_order(QD_ORDER, qd_n);
+            for (int i = 0; i < QD_COUNT; i++)  test_mask[QD_ORDER[i]] = 1;
+            set_run_order(QD_ORDER, QD_COUNT);
         }
             active_preset = "Quick & Dirty";
             continue;

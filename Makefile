@@ -47,7 +47,7 @@ BINDIR  = $(PREFIX)/bin
 APPDIR  = $(PREFIX)/share/applications
 ICONDIR = $(PREFIX)/share/icons/hicolor/512x512/apps
 
-.PHONY: all windows static dist install uninstall clean
+.PHONY: all windows static dist install uninstall clean check
 
 all: $(TARGET)
 
@@ -97,5 +97,16 @@ uninstall:
 	-update-desktop-database $(APPDIR) 2>/dev/null || true
 	@echo "Removed RAMpage from $(PREFIX)."
 
+# Unit tests of the pure logic (Linux only, takes a second, touches no RAM).
+# Includes rampage.c as a whole, so the static functions are reachable.
+# Run it before the 30-test regression run; it does not replace that one.
+TESTBIN = test/test_rampage
+
+check: $(TESTBIN)
+	./$(TESTBIN)
+
+$(TESTBIN): test/test_rampage.c $(SRC)
+	$(CC) $(CFLAGS) -o $@ test/test_rampage.c $(LDFLAGS)
+
 clean:
-	rm -f $(TARGET) $(LINUX_BIN) $(WIN_BIN) $(RES)
+	rm -f $(TARGET) $(LINUX_BIN) $(WIN_BIN) $(RES) $(TESTBIN)
