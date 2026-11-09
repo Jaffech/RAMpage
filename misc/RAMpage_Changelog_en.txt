@@ -3,6 +3,17 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.3  -  Size scale rounds up, HotRetain heater
+--------------------------------------------------------------------------------
+  - Fix: the size scale rounds up instead of to nearest,
+    k = ceil(chunk / 3.5 GiB - 15 %). 192 GiB on 32 threads (5.2 GiB per
+    thread) used to get k = 1 and only 66 % of the reference coverage per
+    pass; free RAM decided at random between k = 1 and 2. Now k = 1 up to
+    1.15 x reference, k = 2 up to 2.15 x, and so on; such machines run longer.
+  - HotRetain: new heater (16 random line reads in flight, then 16 random
+    line NT writes), +1.5 K DIMM temperature on air cooling over the
+    sequential NT-store stream. The GB/s now count read + write.
+--------------------------------------------------------------------------------
 v0.11.2  -  Unit tests, two input fixes
 --------------------------------------------------------------------------------
   - New: `make check` (test/test_rampage.c), about 3300 checks in ~1 s, no RAM

@@ -3,6 +3,18 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.3  -  Groessenskalierung rundet auf, HotRetain-Heizer
+--------------------------------------------------------------------------------
+  - Fix: Groessenskalierung rundet auf statt auf den naechsten Wert,
+    k = ceil(Chunk / 3,5 GiB - 15 %). Vorher bekam 192 GiB auf 32 Threads
+    (5,2 GiB je Thread) k = 1 und nur 66 % der Referenz-Abdeckung je Pass;
+    der freie RAM entschied zufaellig zwischen k = 1 und 2. Jetzt k = 1 bis
+    1,15 x Referenz, k = 2 bis 2,15 x usw.; solche Maschinen laufen laenger.
+  - HotRetain: neuer Heizer (16 zufaellige Line-Reads in Flight, dann 16
+    zufaellige Line-NT-Writes), auf Luftkuehlung +1,5 K DIMM-Temperatur
+    gegenueber dem sequentiellen NT-Store-Strom. Die GB/s zaehlen jetzt
+    Read + Write.
+--------------------------------------------------------------------------------
 v0.11.2  -  Unit-Tests, zwei Eingabe-Fixes
 --------------------------------------------------------------------------------
   - Neu: `make check` (test/test_rampage.c), ca. 3300 Checks in ~1 s ohne RAM:

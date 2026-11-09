@@ -56,7 +56,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.11.2"
+#define RAMPAGE_VERSION "0.11.3"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1499,7 +1499,7 @@ static int g_full_coverage = 0;
 /* v0.10.0: size scale. A windowed test sees window / chunk of its thread
  * chunk per invocation, so at 2x64 GiB a pass covers half of what it covers
  * at 2x32 GiB -- the presets were laid out for 2x32 GiB with 16 threads
- * (3.44 GiB per thread, see the case 2 comment). From about twice that
+ * (3.44 GiB per thread, see the case 2 comment). From 1.15 x the reference
  * chunk on, the windowed tests visit g_size_scale window positions per
  * invocation and run g_size_scale x test_secs for it: every position keeps
  * the full test_secs of dwell (hardness per row unchanged), the coverage per
@@ -1509,18 +1509,26 @@ static int g_full_coverage = 0;
  * g_full_coverage on, the scale lengthens the walk instead, so the dwell
  * per tile does not shrink with the buffer.
  * Per thread, not per machine: 128 GiB over 32 threads is the same chunk as
- * 64 GiB over 16. Rounded, so a machine just above the reference does not
- * double its runtime. */
+ * 64 GiB over 16. Rounded UP (v0.11.3): the scale is chunk / ref, and
+ * visiting fewer positions than that leaves the pass below the reference
+ * coverage (192 GiB over 32 threads = 5.2 GiB per thread: round-to-nearest
+ * gave 1, 66 % coverage; free-RAM jitter flipped such a machine between 1
+ * and 2). A tolerance keeps a machine just above the reference from doubling
+ * its runtime: k = ceil(chunk / ref - 15 %), so k = 1 up to 1.15 x ref
+ * (>= 87 % of the reference coverage), k = 2 up to 2.15 x ref, and so on. */
 #define SIZE_SCALE_REF_BYTES  ((size_t)3584 * 1024 * 1024)   /* 3.5 GiB */
+#define SIZE_SCALE_TOL_BYTES  (SIZE_SCALE_REF_BYTES / 100 * 15)
 static int g_size_scale = 1;
 
 static int size_scale_for(size_t bufsize, int nthreads)
 {
     if (nthreads <= 0) nthreads = 1;
     size_t chunk = bufsize / (size_t)nthreads;
-    /* Rounded to nearest; split up so that chunk + ref/2 cannot wrap. */
-    size_t k = chunk / SIZE_SCALE_REF_BYTES +
-               (chunk % SIZE_SCALE_REF_BYTES >= SIZE_SCALE_REF_BYTES / 2);
+    if (chunk <= SIZE_SCALE_TOL_BYTES) return 1;
+    /* ceil((chunk - tol) / ref), written so that it cannot wrap. */
+    size_t over = chunk - SIZE_SCALE_TOL_BYTES;
+    size_t k = over / SIZE_SCALE_REF_BYTES +
+               (over % SIZE_SCALE_REF_BYTES != 0);
     if (k > (size_t)INT_MAX) return INT_MAX;
     return (k < 1) ? 1 : (int)k;
 }
@@ -4577,9 +4585,13 @@ soakretain_done:;
  * iter & 3 would give half A only phases 0 and 2).
  *
  * The heater writes random data, not the pattern: a solid pattern hardly
- * toggles the bus. Its last pass writes the next pattern, which starts that
- * half's rest. Heater data is not verified (as in SoakRetain): only the load
- * counts, and that half is checked in the next iteration anyway.
+ * toggles the bus. It reads and writes random lines (16 reads in flight,
+ * then 16 line writes), which gave the highest DIMM temperature of four
+ * heaters measured on air cooling (+1.5 K over a sequential NT-store
+ * stream; research/RAMpage_Messpaket). Its last pass writes the next
+ * pattern, which starts that half's rest. Heater data is not verified (as
+ * in SoakRetain): only the load counts, and that half is checked in the
+ * next iteration anyway.
  *
  * All writes are NT stores. A cached copy of the line is evicted by them, so
  * the rest really happens in DRAM and the verification reads from DRAM,
@@ -4600,6 +4612,27 @@ soakretain_done:;
 static double refresh_trefw_secs(void)
 {
     return (double)TREFI_MAX_NCK * 2000.0 / TREFW_BOUND_MTS * TREFW_REFS / 1e9;
+}
+
+/* Heater building blocks. Lines are whole 64-byte lines, so the eight NT
+ * stores of hot_write_line() fill one write-combining buffer and leave as a
+ * single line write. */
+static inline size_t hot_rand_line(uint64_t *s, size_t nl)
+{
+    return (size_t)(((unsigned __int128)xorshift64(s) * nl) >> 64);
+}
+
+static inline void hot_write_line(uint64_t *line, uint64_t *s)
+{
+    for (int w = 0; w < 8; w++)
+        _mm_stream_si64((long long *)(line + w), (long long)xorshift64(s));
+}
+
+static inline uint64_t hot_read_line(const uint64_t *line)
+{
+    uint64_t a = 0;
+    for (int w = 0; w < 8; w++) a ^= line[w];
+    return a;
 }
 
 static inline int hot_phase(uint64_t iter)
@@ -4651,17 +4684,30 @@ static uint64_t test_hotretain(ThreadCtx *ctx)
         if (rest > remain / 4.0) rest = remain / 4.0;
         double until  = rest_from + rest;
 
-        /* Phase 1: heat. Random NT stores into the other half until the
-         * resting half has reached its rest time. */
-        i = 0;
+        /* Phase 1: heat. IDD7-like: 16 independent random line reads in
+         * flight (prefetched, so the banks are opened in parallel), then 16
+         * random whole-line NT writes, in the other half until the resting
+         * half has reached its rest time. Reads and writes both count as
+         * traffic. */
+        size_t   nl  = half / 8;
+        uint64_t acc = 0;
         while (!g_stop && now_secs() < until) {
-            for (size_t k = 0; k < 4096; k++) {
-                _mm_stream_si64((long long *)(heat + i),
-                                (long long)xorshift64(&hs));
-                if (++i >= half) i = 0;
+            for (size_t g = 0; g < 32; g++) {
+                size_t ra[16], wa[16];
+                for (int j = 0; j < 16; j++) {
+                    ra[j] = hot_rand_line(&hs, nl);
+                    wa[j] = hot_rand_line(&hs, nl);
+                    _mm_prefetch((const char *)(heat + 8 * ra[j]),
+                                 _MM_HINT_T0);
+                }
+                for (int j = 0; j < 16; j++)
+                    acc ^= hot_read_line(heat + 8 * ra[j]);
+                for (int j = 0; j < 16; j++)
+                    hot_write_line(heat + 8 * wa[j], &hs);
             }
+            hs ^= acc; if (!hs) hs = 1;   /* keeps the reads alive */
             _mm_sfence();
-            bytes_iter += 4096 * sizeof(uint64_t);
+            bytes_iter += 512 * 64 * 2;
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto hotretain_done;

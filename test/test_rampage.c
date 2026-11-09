@@ -262,11 +262,17 @@ static void test_size_scale(void)
 
     CHECK_INT(size_scale_for(0, 1), 1);
     CHECK_INT(size_scale_for(ref, 1), 1);
-    CHECK_INT(size_scale_for(ref + ref / 2 - 1, 1), 1);   /* rounds down */
-    CHECK_INT(size_scale_for(ref + ref / 2, 1), 2);       /* 1.5 x rounds up */
+    /* ceil(chunk / ref - 15 %): k = 1 up to 1.15 x ref, 2 up to 2.15 x ref */
+    CHECK_INT(size_scale_for(ref + SIZE_SCALE_TOL_BYTES, 1), 1);
+    CHECK_INT(size_scale_for(ref + SIZE_SCALE_TOL_BYTES + 1, 1), 2);
     CHECK_INT(size_scale_for(2 * ref, 1), 2);
-    CHECK_INT(size_scale_for(64 * GiB, 16), 1);           /* 4 GiB / thread */
-    CHECK_INT(size_scale_for(128 * GiB, 16), 2);          /* 8 GiB / thread */
+    CHECK_INT(size_scale_for(2 * ref + SIZE_SCALE_TOL_BYTES, 1), 2);
+    CHECK_INT(size_scale_for(2 * ref + SIZE_SCALE_TOL_BYTES + 1, 1), 3);
+    CHECK_INT(size_scale_for(55 * GiB, 16), 1);           /* reference, 3.44 GiB / thread */
+    CHECK_INT(size_scale_for(64 * GiB, 16), 1);           /* 4 GiB / thread, inside tol. */
+    CHECK_INT(size_scale_for(167 * GiB, 32), 2);          /* 7950X, 192 GiB: 5.2 GiB / thread */
+    CHECK_INT(size_scale_for(112 * GiB, 16), 2);          /* 7 GiB / thread */
+    CHECK_INT(size_scale_for(128 * GiB, 16), 3);          /* 8 GiB / thread */
     CHECK_INT(size_scale_for(128 * GiB, 32), 1);          /* per thread, not per machine */
     CHECK_INT(size_scale_for(ref * 4, 0), 4);             /* 0 threads = 1 */
     CHECK_INT(size_scale_for(ref * 4, -3), 4);
