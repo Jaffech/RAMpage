@@ -1909,7 +1909,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "VDD(Q) +0.02V", "" },
     { "PointerChase",     "Latency marginal",
                        "tCL +2 / tRCD +2",
-                       "VDD(Q) +0.02V", "" },
+                       "VDD(Q) +0.02V / VDDP +0.02V", "" },
     /* v0.8.0: SSOToggle logs the name of the active pattern phase instead of
      * the test name -- the four patterns indicate different causes. Same
      * approach as with SubChPairHi/Lo and NTBurstFlushInv. SSOCheck used to
@@ -1947,7 +1947,7 @@ static const DiagEntry DIAGNOSIS[] = {
      * secondary suggestion. */
     { "AddrBitReverse",  "Address-bit error, dual-channel interleave issue",
                        "tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8",
-                       "VDDIO +0.02V, VDD(Q) +0.02V",
+                       "VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V",
                        "" },
     /* v0.9.3: was "write-combining buffer error", which does not describe
      * this test -- it runs locked RMW on normal cacheable memory
