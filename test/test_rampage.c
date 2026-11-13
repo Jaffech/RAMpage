@@ -285,6 +285,34 @@ static void test_size_scale(void)
     CHECK(planned_run_secs(mask, 100, 2, 3) == (100.0 + 300.0) * 2);
 }
 
+/* v0.11.4: thread regions start on a DRAM_ROW boundary at every thread
+ * count, cover the whole buffer, and stay bit-identical to the old
+ * bufsize / nthreads at power-of-two counts (comparability of older runs). */
+static void test_thread_chunk(void)
+{
+    const size_t MiB2 = (size_t)2 << 20;
+    int bad_align = 0, bad_cover = 0, bad_pow2 = 0;
+
+    for (int n = 1; n <= 64; n++) {
+        for (size_t k = 32; k < 32 + 3000; k++) {       /* 64 MiB ... ~6 GiB */
+            size_t buf   = k * MiB2;
+            size_t chunk = thread_chunk_bytes(buf, n);
+            size_t last  = buf - (size_t)(n - 1) * chunk;
+            if (chunk % DRAM_ROW) bad_align++;
+            if (chunk > buf / (size_t)n || last < chunk ||
+                last - chunk >= (size_t)n * DRAM_ROW) bad_cover++;
+            if ((n & (n - 1)) == 0 && chunk != buf / (size_t)n) bad_pow2++;
+        }
+    }
+    CHECK_INT(bad_align, 0);
+    CHECK_INT(bad_cover, 0);
+    CHECK_INT(bad_pow2, 0);
+    /* 12 threads, 32 GiB: the old split gave 0xaaaaaaaa (682 mod 1024) */
+    CHECK(thread_chunk_bytes((size_t)32 << 30, 12) == 0xaaaaa000);
+    CHECK(thread_chunk_bytes(4096, 3) == 4096 / 3);    /* tiny: unrounded */
+    CHECK(thread_chunk_bytes(1 << 20, 0) == 1 << 20);  /* 0 threads = 1 */
+}
+
 static void test_formatters(void)
 {
     char buf[64];
@@ -1125,6 +1153,7 @@ int main(void)
     run("run order",               test_run_order);
     run("parse_menu_choice",       test_parse_menu_choice);
     run("size scale / run time",   test_size_scale);
+    run("thread region alignment", test_thread_chunk);
     run("formatters",              test_formatters);
     run("mix64",                   test_mix64);
     run("Feistel permutation",     test_feistel);

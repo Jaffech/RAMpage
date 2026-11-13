@@ -56,7 +56,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.11.3"
+#define RAMPAGE_VERSION "0.11.4"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -1519,6 +1519,26 @@ static int g_full_coverage = 0;
 #define SIZE_SCALE_REF_BYTES  ((size_t)3584 * 1024 * 1024)   /* 3.5 GiB */
 #define SIZE_SCALE_TOL_BYTES  (SIZE_SCALE_REF_BYTES / 100 * 15)
 static int g_size_scale = 1;
+
+/* v0.11.4: size of a thread region, rounded DOWN to DRAM_ROW (4 KiB); the
+ * last thread takes the remainder (main(): ctxs[t].buf = buf + t*chunk).
+ * The buffer is a multiple of 2 MiB, so bufsize / nthreads was always
+ * 64-KiB aligned at 8, 16 or 32 threads -- the rounding changes nothing
+ * there. At 6, 12 or 24 threads it was 0, 341 or 682 mod 1024 (10/20: five
+ * values, 14/28: seven), so the regions of T1+ started off any 8-byte
+ * boundary: every logged offset is relative to ctx->buf, and pin, lane,
+ * beat and burst word decoded from it (print_dq_analysis(), dq_analysis.py)
+ * were wrong for those threads; lines and rows of PartialWrite,
+ * FullRowConflict, RowHopping, FourActWindow and BusTurnaround straddled
+ * the physical boundaries, and SSOFullSwing's lanes no longer switched in
+ * the same beat. */
+static size_t thread_chunk_bytes(size_t bufsize, int nthreads)
+{
+    if (nthreads <= 0) nthreads = 1;
+    size_t chunk   = bufsize / (size_t)nthreads;
+    size_t aligned = chunk & ~((size_t)DRAM_ROW - 1);
+    return aligned ? aligned : chunk;   /* sub-4-KiB regions: leave as is */
+}
 
 static int size_scale_for(size_t bufsize, int nthreads)
 {
@@ -5460,10 +5480,10 @@ static uint64_t test_samebankcycle(ThreadCtx *ctx)
     uint64_t  err  = 0, iter = 0;
     uint8_t  *set[BANKSET_MAX];
 
-    /* Align to a cache line: chunk = bufsize/nthreads is not necessarily
-     * 64-byte aligned, and "one line" spread over two cache lines would hit
-     * two banks instead of one -- the mechanism of the test depends on
-     * that. */
+    /* Align to a cache line: "one line" spread over two cache lines would
+     * hit two banks instead of one -- the mechanism of the test depends on
+     * that. Since v0.11.4 the thread region is 4-KiB aligned already
+     * (thread_chunk_bytes()), the adjustment stays as a safety net. */
     {
         size_t adj = (size_t)(-(uintptr_t)wbuf) & (CACHE_LINE - 1);
         if (adj >= win_size) { ctx->errors += err; return err; }
@@ -7798,7 +7818,13 @@ static int sharedchain_ensure_shared(void)
                              : SHAREDCHAIN_FALLBACK_WORDS;
         if (wn > SHAREDCHAIN_MAX_WORDS) wn = SHAREDCHAIN_MAX_WORDS;
 
-        uint64_t *buf = ram_aligned_alloc(CACHE_LINE, wn * sizeof(uint64_t));
+        /* v0.11.4: page aligned (was CACHE_LINE): the logged offset is
+         * relative to this buffer, and only page alignment keeps address
+         * bits 8/9 of the DQ analysis valid. aligned_alloc() wants the
+         * size as a multiple of the alignment. */
+        size_t    bytes = (wn * sizeof(uint64_t) + PAGE_BYTES - 1)
+                        & ~((size_t)PAGE_BYTES - 1);
+        uint64_t *buf   = ram_aligned_alloc(PAGE_BYTES, bytes);
 
         if (buf) {
             /* A fixed, non-thread-specific key: the chain has to be known
@@ -9144,7 +9170,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         if (est_scale > 1 && n_scaled > 0)
             printf("  Size scale     : x%d for %d tests (%.1f GiB per thread)\n",
                    est_scale, n_scaled,
-                   (double)(est_buf / (size_t)(ncpus > 0 ? ncpus : 1))
+                   (double)thread_chunk_bytes(est_buf, ncpus)
                    / (1024.0 * 1024 * 1024));
         printf("  Iterations     : %d\n", *passes);
         printf("  Tests selected : %d / %d\n", ntests, NUM_TESTS);
@@ -9730,7 +9756,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
     int n_scaled = 0;
     for (int i = 0; i < NUM_TESTS; i++)
         if (test_mask[i] && test_is_size_scaled(i)) n_scaled++;
-    double chunk_gib = (double)(bufsize / (size_t)nthreads)
+    double chunk_gib = (double)thread_chunk_bytes(bufsize, nthreads)
                      / (1024.0 * 1024 * 1024);
     /* v0.8.5: planned time in seconds for the run ETA (Est. finish below,
      * Run remaining after every test) -- the same formula as total_mins, only
@@ -9924,7 +9950,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
     g_buf     = buf;   /* v0.7.3, see the comment at g_buf */
     g_bufsize = bufsize;
 
-    size_t    chunk  = bufsize / nthreads;
+    size_t    chunk  = thread_chunk_bytes(bufsize, nthreads);
     ThreadCtx *ctxs  = calloc(nthreads, sizeof(ThreadCtx));
     pthread_t *tids  = calloc(nthreads, sizeof(pthread_t));
     WorkItem  *works = calloc(nthreads, sizeof(WorkItem));

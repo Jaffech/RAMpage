@@ -3,6 +3,17 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.4  -  Aligned thread regions
+--------------------------------------------------------------------------------
+  - Fix: thread regions start on 4 KiB boundaries. At 6, 12 or 24 threads
+    (also 10/20, 14/28) they mostly started off even an 8-byte boundary from
+    T1 on: pin, lane, beat and burst word of the DQ analysis were wrong
+    there, lines/rows of several tests straddled, SSOFullSwing no longer
+    switched all lanes in the same beat. Unchanged at 8/16/32 threads.
+  - Fix: the SharedChain buffer is page aligned, the address quarter
+    (bits 8/9) of its errors is valid now.
+  - Diagnosis: VDDP +0.02 V for PointerChase and AddrBitReverse.
+--------------------------------------------------------------------------------
 v0.11.3  -  Size scale rounds up, HotRetain heater
 --------------------------------------------------------------------------------
   - Fix: the size scale rounds up instead of to nearest,

@@ -3,6 +3,17 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.11.4  -  Thread-Abschnitte ausgerichtet
+--------------------------------------------------------------------------------
+  - Fix: Thread-Abschnitte beginnen auf 4-KiB-Grenzen. Bei 6, 12 oder 24
+    Threads (auch 10/20, 14/28) lagen sie ab T1 meist nicht einmal auf einer
+    8-Byte-Grenze: Pin, Lane, Beat und Burst-Wort der DQ-Analyse waren dort
+    falsch, Lines/Rows mehrerer Tests lagen quer, SSOFullSwing schaltete die
+    Lanes nicht mehr im selben Beat. Bei 8/16/32 Threads unveraendert.
+  - Fix: SharedChain-Puffer seitenausgerichtet, das Adressviertel
+    (Bits 8/9) seiner Fehler ist jetzt gueltig.
+  - Diagnose: VDDP +0,02 V bei PointerChase und AddrBitReverse.
+--------------------------------------------------------------------------------
 v0.11.3  -  Groessenskalierung rundet auf, HotRetain-Heizer
 --------------------------------------------------------------------------------
   - Fix: Groessenskalierung rundet auf statt auf den naechsten Wert,
