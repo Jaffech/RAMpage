@@ -38,8 +38,8 @@ RES      = rampage_res.o
 # verteilbaren Binaries tragen Version und Plattform im Namen, damit ein
 # heruntergeladenes Release eindeutig bleibt.
 VERSION   = $(shell sed -n 's/.*RAMPAGE_VERSION "\([0-9.]*\)".*/\1/p' $(SRC) | head -1)
-LINUX_BIN = rampage_$(VERSION)_linux
-WIN_BIN   = rampage_$(VERSION)_windows.exe
+LINUX_BIN = RAMpage_v$(VERSION)
+WIN_BIN   = RAMpage_v$(VERSION).exe
 
 # User-lokale Desktop-Integration (kein root). PREFIX ueberschreibbar.
 PREFIX  ?= $(HOME)/.local

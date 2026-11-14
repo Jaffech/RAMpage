@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/RAMpage.png" alt="RAMpage Logo" width="500">
+  <img src="assets/RAMpage.png" alt="RAMpage Logo" width="256">
 </p>
 
 # RAMpage – RAM Stability Tester for Linux & Windows
@@ -21,8 +21,8 @@ Download the binary for your platform from the releases — one file each,
 nothing to install:
 
 ```
-./rampage_<version>_linux       (Linux)
-rampage_<version>_windows.exe   (Windows)
+./RAMpage_v<version>      (Linux)
+RAMpage_v<version>.exe  (Windows)
 ```
 
 The only CPU requirement is **AVX2**: every AMD Zen (Ryzen 1000 and newer) and
@@ -406,7 +406,7 @@ Only needed if you don't want the prebuilt binaries from the releases.
 
 ```bash
 make            # dev build ./rampage (-march=native, tied to this machine)
-make dist       # rampage_<version>_linux + rampage_<version>_windows.exe
+make dist       # RAMpage_v<version> + RAMpage_v<version>.exe
 make install    # ~/.local: binary, icon, .desktop starter (no root); make uninstall removes it
 ```
 
@@ -421,7 +421,7 @@ gcc-mingw-w64-x86-64`); native builds via MSYS2/MinGW-w64 work the same way.
 Without `make`:
 ```bash
 x86_64-w64-mingw32-windres assets/rampage.rc -O coff -o rampage_res.o
-x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -s -march=x86-64-v3 -o rampage_windows.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -std=c11 -static -s -march=x86-64-v3 -o RAMpage_windows.exe rampage.c rampage_res.o -lpthread -lm -ladvapi32
 ```
 
 ## Feedback
