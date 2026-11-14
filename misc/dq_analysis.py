@@ -11,11 +11,31 @@ RAMpage itself does the same for the newest log on its next start (v0.9.4);
 this script is for every log of a folder at once, e.g. one sent in by a
 tester.
 
-Usage:  python dq_analysis.py [folder]
+Usage:  python dq_analysis.py [--threads N] [--all] [folder]
         default folder: the one this script lives in
+        --threads N: thread count for logs without a Config line (< v0.8.14)
+        --all: also the logs that have a RESULT line (re-decodes their
+               DQ analysis, see below)
 The logs are only read, never written.
+
+Logs before v0.11.4 with a thread count that is not a power of two
+------------------------------------------------------------------
+Most tests log the offset relative to their own thread region, which up to
+v0.11.3 started at  T * (buffer / threads).  At 6/12/24 threads that start
+is  T * residue  bytes off a 1 KiB boundary (residue = chunk mod 1024, one of
+0/341/682; five values at 10/20 threads, seven at 14/28), so pin, lane, beat
+and burst word of thread 1+ errors cannot be read straight from the offset.
+The script places such an error at  offset + T * residue  and decodes every
+flipped bit from the byte it really sits in.  The residue comes from the
+SubChannelPair high-half errors of any thread but the last (offset mod 8 =
+(residue / 2) mod 8).  If it stays ambiguous, thread 1+ errors of the
+thread regions are left out and counted as skipped.  FalseShare (offset from
+the buffer start) and SharedChain (own buffer) are always placed as logged.
+RAMpage's own DQ analysis in such logs decoded the offset straight; --all
+recomputes it.
 """
 
+import argparse
 import math
 import os
 import re
@@ -26,26 +46,44 @@ MAX_ERRORS = 1024       # same cap as g_errlog in rampage.c
 DQ_LIST_MAX = 8         # up to this many usable errors: one line per error
 DQ_SIGNIFICANCE = 0.001
 RECOVERED_MARK = "DQ analysis recovered from this log"   # appended since v0.9.4
-ERROR_RE = re.compile(r"^ERROR\s+T\s*-?\d+\s+(\S+)\s+offset=0x([0-9a-fA-F]+)"
+ERROR_RE = re.compile(r"^ERROR\s+T\s*(-?\d+)\s+(\S+)\s+offset=0x([0-9a-fA-F]+)"
                       r"\s+exp(~?)=0x([0-9a-fA-F]+)\s+got=0x([0-9a-fA-F]+)")
 NAME_RE = re.compile(r"^errorlog_(\d\d)(\d\d)(\d\d)_(\d\d)(\d\d)\.log$")
+CONFIG_RE = re.compile(r"^Config:\s*(\d+) threads")
+VERSION_RE = re.compile(r"^RAMpage:\s*v(\d+)\.(\d+)\.(\d+)")
 # The `~` exists since v0.8.15 (for CCDCross since v0.9.9). These two are the
 # tests with a reconstructed expected value, so older logs go by name.
 RECONSTRUCTED = ("ProdCons", "CCDCross")
+# Thread regions start on 4 KiB boundaries since this version.
+ALIGNED_SINCE = (0, 11, 4)
+WHOLE_BUFFER = ("FalseShare", "ShareStorm")   # offset from the buffer start
+OWN_BUFFER = ("SharedChain", "FabChain")      # own 64-byte aligned buffer
+HI_HALF = ("SubChPairHi", "SubChPairSwHi", "TwoLaneHi", "TwoLaneSwHi")
 
 
-def read_log(path):
-    """Return (finished, aborted, errors, logged).
+def read_log(path, everything=False):
+    """Return (finished, aborted, errors, logged, threads, version).
 
-    errors as (name, offset, exp, got, reconstructed).
+    errors as (thread, name, offset, exp, got, reconstructed); threads is 0
+    without a Config line, version (0, 0, 0) without a RAMpage line.  A
+    finished log returns no errors unless `everything` is set.
     """
-    errors, logged, aborted = [], 0, False
+    errors, logged, aborted, finished = [], 0, False, False
+    threads, version = 0, (0, 0, 0)
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
             if line.startswith("RESULT:") or RECOVERED_MARK in line:
-                return True, False, [], 0
+                if not everything:
+                    return True, False, [], 0, threads, version
+                finished = True
             if line.startswith("ABORTED:"):
                 aborted = True   # v0.10.1: stopped manually, not a crash
+            m = CONFIG_RE.match(line)
+            if m:
+                threads = int(m.group(1))
+            m = VERSION_RE.match(line)
+            if m:
+                version = tuple(int(g) for g in m.groups())
             # FAIL lines repeat the first ERROR line of a test -- skip them.
             if not line.startswith("ERROR "):
                 continue
@@ -55,11 +93,71 @@ def read_log(path):
             m = ERROR_RE.match(line)
             if not m:
                 continue
-            name = m.group(1)
-            recon = m.group(3) == "~" or name in RECONSTRUCTED
-            errors.append((name, int(m.group(2), 16), int(m.group(4), 16),
-                           int(m.group(5), 16), recon))
-    return False, aborted, errors, logged
+            name = m.group(2)
+            recon = m.group(4) == "~" or name in RECONSTRUCTED
+            errors.append((int(m.group(1)), name, int(m.group(3), 16),
+                           int(m.group(5), 16), int(m.group(6), 16), recon))
+    return finished, aborted, errors, logged, threads, version
+
+
+def pow2(n):
+    return n > 0 and n & (n - 1) == 0
+
+
+def residues(n):
+    """Possible values of (buffer / n) mod 1024 for a 2-MiB-multiple buffer."""
+    return sorted({((k << 21) // n) % 1024 for k in range(n)})
+
+
+def in_region(name, recon):
+    """Errors whose offset is relative to the thread region."""
+    return not recon and name not in WHOLE_BUFFER + OWN_BUFFER
+
+
+def place_errors(errors, threads, version):
+    """Address of each logged word (only its value mod 1024 matters).
+
+    Returns (placed, note): placed as (name, start, exp, got, reconstructed)
+    with start None where the address is unknown; note is a list of lines.
+    """
+    shifted = [e for e in errors if e[0] != 0 and in_region(e[1], e[5])]
+    if version >= ALIGNED_SINCE or not shifted:
+        return [e[1:] for e in errors], []
+    if not threads:
+        note = ["  No Config line: thread 1+ errors decoded as at 8/16/32"
+                " threads (else pass --threads N)."]
+        if any(e[2] % 8 for e in shifted):
+            note.append("  Some thread 1+ offsets are not 8-byte aligned: the"
+                        " thread count was not a power of two.")
+        return [e[1:] for e in errors], note
+    if pow2(threads):
+        return [e[1:] for e in errors], []
+
+    cands = residues(threads)
+    for tid, name, off, *_ in errors:
+        if name in HI_HALF and 0 <= tid < threads - 1:
+            cands = [r for r in cands if (r // 2) % 8 == off % 8]
+    residue = cands[0] if len(cands) == 1 else None
+    placed = []
+    for tid, name, off, exp, got, recon in errors:
+        if tid == 0 or not in_region(name, recon):
+            start = off
+        elif residue is None or tid < 0:
+            start = None
+        else:
+            start = off + tid * residue
+        placed.append((name, start, exp, got, recon))
+    note = [f"  {threads} threads, log before v0.11.4: thread regions start"
+            f" thread x (chunk mod 1024) off alignment."]
+    if residue is not None:
+        note.append(f"  chunk mod 1024 = {residue} (from the SubChannelPair"
+                    " high-half offsets): thread 1+ errors decoded at that"
+                    " shift.")
+    else:
+        lost = sum(1 for p in placed if p[1] is None)
+        note.append(f"  chunk mod 1024 unknown (one of {cands}): {lost}"
+                    " thread 1+ error(s) left out.")
+    return placed, note
 
 
 # Names of logs written before the v0.10.7 renames, so that old and new logs
@@ -108,58 +206,94 @@ def binom_tail(n, k, p):
                for i in range(k, n + 1))
 
 
+def flips(start, exp, got):
+    """Every flipped bit of a word whose first byte sits at `start`.
+
+    Yields (bit, pin, beat, prior): bit b lies in byte start + b/8 of the
+    line; prior is None on an even beat or when the beat before lies outside
+    the logged word, else True if the pin toggled into that beat.  At an
+    8-byte aligned start this is bit b -> DQ(b mod 32), beat 2w + (b >= 32).
+    """
+    x = exp ^ got
+    for b in range(64):
+        if not (x >> b) & 1:
+            continue
+        addr = start + b // 8
+        prior = None
+        if addr % 8 >= 4 and b >= 32:   # odd beat, previous beat in the word
+            prior = bool(((exp >> b) ^ (exp >> (b - 32))) & 1)
+        yield b, 8 * (addr % 4) + b % 8, (addr % 64) // 4, prior
+
+
 def dq_analysis(errors):
-    """Lines of the DQ analysis, empty if no error is usable."""
+    """Lines of the DQ analysis, empty if no error is usable.
+
+    errors as (name, start, exp, got, reconstructed), start None = unknown.
+    """
     lane = [0] * 4          # errors touching that byte lane
-    bithist = [0] * 64      # flips per bit, beat kept (b = even, b+32 = odd)
+    even = [0] * 32         # flips per pin on even beats ...
+    odd = [0] * 32          # ... and on odd beats
     toggled = [0] * 32      # odd-beat flips after the pin toggled ...
     held = [0] * 32         # ... / held its level
-    base_tog = [0] * 32     # usable errors whose expected word toggles the pin
+    base_tog = [0] * 32     # beat pairs in usable words that toggle the pin
+    base_n = [0] * 32       # beat pairs of the pin inside usable words
     word = [0] * 8          # errors per word of the line
     used = skipped = single = multi = one_lane = to_zero = to_one = slip = 0
     usable = []
 
     for err in errors:
-        name, off, exp, got, recon = err
+        name, start, exp, got, recon = err
         x = exp ^ got
-        if recon or x == 0:
+        if recon or x == 0 or start is None:
             skipped += 1
             continue
         used += 1
         usable.append(err)
-        word[(off >> 3) & 7] += 1
+        fl = list(flips(start, exp, got))
+        for w in {beat // 2 for _, _, beat, _ in fl}:
+            word[w] += 1
 
         # Beat slip: the byte holds what its lane carries in the other beat
-        # of the word (bytes b and b^4 are one lane); at least two bits.
+        # of the word (address a and a^4 are one lane); at least two bits.
         lanes, slipped = set(), False
         for b in range(8):
             byte = (x >> (8 * b)) & 0xFF
             if byte:
-                lanes.add(b % 4)
-                other = ((exp >> (8 * (b ^ 4))) ^ (exp >> (8 * b))) & 0xFF
-                slipped |= byte == other and bin(byte).count("1") >= 2
+                addr = start + b
+                lanes.add(addr % 4)
+                o = (addr ^ 4) - start
+                if 0 <= o < 8:
+                    other = ((exp >> (8 * o)) ^ (exp >> (8 * b))) & 0xFF
+                    slipped |= byte == other and bin(byte).count("1") >= 2
         for ln in lanes:
             lane[ln] += 1
         slip += slipped
         one_lane += len(lanes) == 1
 
-        for p in range(32):
-            if ((exp >> p) ^ (exp >> (p + 32))) & 1:
-                base_tog[p] += 1
+        # Base rate: how often the data toggles a pin from an even to the
+        # following odd beat, over the beat pairs inside the logged word.
+        for b in range(4):
+            addr = start + b
+            if addr % 8 >= 4:
+                continue
+            for k in range(8):
+                p = 8 * (addr % 4) + k
+                base_n[p] += 1
+                if ((exp >> (8 * b + k)) ^ (exp >> (8 * b + k + 32))) & 1:
+                    base_tog[p] += 1
 
-        bits = [b for b in range(64) if (x >> b) & 1]
-        for b in bits:
-            bithist[b] += 1
-            # Odd beat: the beat before is the same pin in the low half of
-            # the same word, so its level is in the expected value.
-            if b >= 32:
-                if ((exp >> b) ^ (exp >> (b - 32))) & 1:
-                    toggled[b - 32] += 1
-                else:
-                    held[b - 32] += 1
-        if len(bits) == 1:
+        for b, p, beat, prior in fl:
+            if beat & 1:
+                odd[p] += 1
+            else:
+                even[p] += 1
+            if prior is True:
+                toggled[p] += 1
+            elif prior is False:
+                held[p] += 1
+        if len(fl) == 1:
             single += 1
-            if (exp >> bits[0]) & 1:
+            if (exp >> fl[0][0]) & 1:
                 to_zero += 1
             else:
                 to_one += 1
@@ -169,9 +303,17 @@ def dq_analysis(errors):
     if used == 0:
         return []
 
-    pinhist = [bithist[p] + bithist[p + 32] for p in range(32)]
+    pinhist = [even[p] + odd[p] for p in range(32)]
     total = sum(pinhist)
     tog_all = sum(base_tog)
+    n_all = sum(base_n)
+
+    def toggle_rate(p):
+        """Toggle rate of the OTHER 31 pins (the failing pin's own words
+        are selected by the effect)."""
+        n = n_all - base_n[p]
+        return (tog_all - base_tog[p]) / n if n else 0.5
+
     # Hit pins, strongest first, ties keep the lower pin first.
     order = sorted((p for p in range(32) if pinhist[p]),
                    key=lambda p: (-pinhist[p], p))
@@ -187,7 +329,7 @@ def dq_analysis(errors):
     row = ""
     for k in range(shown):
         p = order[k]
-        cell = f"DQ{p} {pinhist[p]} ({bithist[p]}/{bithist[p + 32]})"
+        cell = f"DQ{p} {pinhist[p]} ({even[p]}/{odd[p]})"
         row += f"{cell:<20}"
         if k % 4 == 3 or k + 1 == shown:
             label = "DQ pins     :" if k < 4 else "             "
@@ -202,15 +344,14 @@ def dq_analysis(errors):
                + "   (Wn = beats 2n/2n+1)")
 
     # Level of the pin on the beat before an odd-beat flip, against how often
-    # the data toggles a pin anyway. That base rate comes from the OTHER 31
-    # pins: the failing pin's own words are selected by the effect.
+    # the data toggles a pin anyway (toggle_rate).
     lines = 0
     for p in order[:3]:
         if not toggled[p] + held[p]:
             continue
         label = "             " if lines else "Prior beat  :"
         lines += 1
-        rate = 100.0 * (tog_all - base_tog[p]) / (31.0 * used)
+        rate = 100.0 * toggle_rate(p)
         out.append(f"    {label}  DQ{p:<2} {toggled[p]} after a toggle, "
                    f"{held[p]} after a hold   (data toggles a pin {rate:.0f}%)")
 
@@ -223,9 +364,9 @@ def dq_analysis(errors):
                    " beat's byte in a lane")
 
     # How many different tests found the strongest pin.
-    mask = (1 << order[0]) | (1 << (order[0] + 32))
     fam_all = {test_family(e[0]) for e in usable}
-    on_top = [e for e in usable if (e[2] ^ e[3]) & mask]
+    on_top = [e for e in usable
+              if any(p == order[0] for _, p, _, _ in flips(*e[1:4]))]
     fam_top = {test_family(e[0]) for e in on_top}
     if len(fam_all) > 1:
         out.append(f"    Tests       :  {len(fam_all)} different test(s), "
@@ -233,23 +374,17 @@ def dq_analysis(errors):
 
     # Few errors: no verdict, but each one on its own line.
     if used <= DQ_LIST_MAX:
-        for n, (name, off, exp, got, _) in enumerate(usable):
-            x = exp ^ got
-            w = (off >> 3) & 7
-            bits = [b for b in range(64) if (x >> b) & 1]
+        for n, (name, start, exp, got, _) in enumerate(usable):
+            fl = list(flips(start, exp, got))
             cells = []
-            for b in bits[:3]:
-                if b < 32:
-                    prior = ""
-                elif ((exp >> b) ^ (exp >> (b - 32))) & 1:
-                    prior = " after toggle"
-                else:
-                    prior = " after hold"
-                cells.append(f"DQ{b % 32} beat {2 * w + (b >= 32)} "
-                             f"{'1->0' if (exp >> b) & 1 else '0->1'}{prior}")
+            for b, p, beat, prior in fl[:3]:
+                level = {None: "", True: " after toggle",
+                         False: " after hold"}[prior]
+                cells.append(f"DQ{p} beat {beat} "
+                             f"{'1->0' if (exp >> b) & 1 else '0->1'}{level}")
             row = ", ".join(cells)
-            if len(bits) > 3:
-                row += f", +{len(bits) - 3} more"
+            if len(fl) > 3:
+                row += f", +{len(fl) - 3} more"
             label = "             " if n else "Per error   :"
             out.append(f"    {label}  {name:<12}  {row}")
 
@@ -288,23 +423,23 @@ def dq_analysis(errors):
 
     # Beat parity and prior level, per strongest pin.
     for p in order[:3]:
-        ev, od = bithist[p], bithist[p + 32]
-        odd = toggled[p] + held[p]
-        bt = (tog_all - base_tog[p]) / (31.0 * used)
+        ev, od = even[p], odd[p]
+        n_odd = toggled[p] + held[p]
+        bt = toggle_rate(p)
         if 2.0 * binom_tail(pinhist[p], max(ev, od), 0.5) < DQ_SIGNIFICANCE:
             out += [f"    => DQ{p}: {max(ev, od)} of {pinhist[p]} flips on "
                     f"{'even' if ev > od else 'odd'} beats - one half of every"
                     " beat pair,",
                     "       i.e. one DQS edge of that pin: consistent with duty"
                     " cycle / edge skew"]
-        if binom_tail(odd, toggled[p], bt) < DQ_SIGNIFICANCE:
+        if binom_tail(n_odd, toggled[p], bt) < DQ_SIGNIFICANCE:
             out += [f"    => DQ{p} fails right after changing level "
-                    f"({toggled[p]}/{odd}; the data toggles a pin "
+                    f"({toggled[p]}/{n_odd}; the data toggles a pin "
                     f"{100.0 * bt:.0f}%):",
                     "       slow edge / inter-symbol interference on that pin"]
-        elif binom_tail(odd, held[p], 1.0 - bt) < DQ_SIGNIFICANCE:
+        elif binom_tail(n_odd, held[p], 1.0 - bt) < DQ_SIGNIFICANCE:
             out += [f"    => DQ{p} fails while holding its level "
-                    f"({held[p]}/{odd}; the data holds a pin "
+                    f"({held[p]}/{n_odd}; the data holds a pin "
                     f"{100.0 * (1.0 - bt):.0f}%):",
                     "       crosstalk from switching neighbours or a Vref"
                     " offset"]
@@ -332,8 +467,16 @@ def name_key(path):
 
 
 def main():
-    folder = (Path(sys.argv[1]) if len(sys.argv) > 1
-              else Path(__file__).resolve().parent)
+    ap = argparse.ArgumentParser(
+        description="DQ analysis for RAMpage error logs without RESULT line.")
+    ap.add_argument("--threads", type=int, default=0,
+                    help="thread count for logs without a Config line")
+    ap.add_argument("--all", action="store_true",
+                    help="also analyse logs that have a RESULT line")
+    ap.add_argument("folder", nargs="?",
+                    default=str(Path(__file__).resolve().parent))
+    opt = ap.parse_args()
+    folder = Path(opt.folder)
     if not folder.is_dir():
         print(f"Not a folder: {folder}")
         return 1
@@ -341,22 +484,29 @@ def main():
     logs = sorted(folder.glob("errorlog_*.log"), key=name_key)
     unfinished = 0
     for path in logs:
-        finished, aborted, errors, logged = read_log(path)
-        if finished:
+        finished, aborted, errors, logged, threads, version = \
+            read_log(path, opt.all)
+        if finished and not opt.all:
             continue
-        unfinished += 1
+        unfinished += not finished
         cap = (f", analysis uses the first {MAX_ERRORS}"
                if logged > MAX_ERRORS else "")
-        why = ("the run was stopped manually (see its ABORTED line)"
-               if aborted else "the run did not finish")
-        print(f"\n{path.name}: no RESULT line - {why}, "
-              f"{logged} error(s) logged{cap}.")
-        lines = dq_analysis(errors)
+        if finished:
+            why = "finished"
+        elif aborted:
+            why = "no RESULT line - the run was stopped manually (see its" \
+                  " ABORTED line)"
+        else:
+            why = "no RESULT line - the run did not finish"
+        print(f"\n{path.name}: {why}, {logged} error(s) logged{cap}.")
+        placed, note = place_errors(errors, threads or opt.threads, version)
+        lines = dq_analysis(placed)
         if lines:
-            print("\n" + "\n".join(lines))
+            print("\n".join([""] + note + lines))
         elif logged:
-            print("  None of them is usable for a DQ analysis "
-                  "(reconstructed ProdCons/CCDCross values).")
+            print("\n".join(note + ["  None of them is usable for a DQ"
+                                     " analysis (reconstructed ProdCons/"
+                                     "CCDCross values or unknown address)."]))
 
     print(f"\n{unfinished} of {len(logs)} log(s) in {folder} without RESULT line.")
     return 0
