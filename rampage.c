@@ -56,7 +56,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.11.4"
+#define RAMPAGE_VERSION "0.12.0"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -603,12 +603,29 @@ static void ram_sound_test(void)
 
 #else /* Linux / POSIX */
 
+/* Advise first, populate second. With THP mode `madvise` (Ubuntu/Debian
+ * default) a MADV_HUGEPAGE on memory that MAP_POPULATE has already backed
+ * with 4 KiB pages yields no huge pages at all (0 of 512 MiB, also after
+ * 5 s; in this order 512 of 512 MiB). The whole buffer then ran on 4 KiB
+ * pages, and everything that relies on physical adjacency (bank set search,
+ * row-based tests, TLB reach of the random reads) lost its basis. Under THP
+ * `always` (CachyOS) both orders give huge pages.
+ * MADV_POPULATE_WRITE (Linux 5.14) faults the range in like MAP_POPULATE;
+ * older kernels reject it with EINVAL, then one write per 4 KiB page does
+ * the same. */
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
 static void *ram_alloc_buffer(size_t size)
 {
     void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return NULL;
     madvise(p, size, MADV_HUGEPAGE);
+    if (madvise(p, size, MADV_POPULATE_WRITE) != 0) {
+        volatile uint8_t *b = (volatile uint8_t *)p;
+        for (size_t off = 0; off < size; off += 4096) b[off] = 0;
+    }
     return p;
 }
 
@@ -2029,15 +2046,14 @@ static const DiagEntry DIAGNOSIS[] = {
     { "FourActWindow",     "Row-activate rate too high - activate window violated",
                        "tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
-    /* v0.9.3 added the write-to-write spacing here, but with the two
-     * parameters swapped. JESD79-5B: tCCD_L_WR (max(32 nCK, 20 ns)) applies
-     * when the second write is a read-modify-write (masked or BC8),
-     * tCCD_L_WR2 (max(16 nCK, 10 ns)) when it is not. The masked write this
-     * test produces is the RMW case; full-line writes (WriteFlood,
-     * WrWrStress) take tCCDL_WR2. Holds only if the IMC enables the data
-     * mask - without it, it merges the line itself and writes it in full. */
-    { "PartialWrite",       "Partial-write path - byte masking / on-die-ECC read-modify-write",
-                       "tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR +4",
+    /* v0.12.0: tCCDL_WR removed. The AM5 controller does not use the data
+     * mask: UMC counters show one CAS read plus one full CAS write per
+     * partial NT store, so no masked write and no on-die-ECC RMW reaches the
+     * DRAM (see test_partialwrite()). What remains is a write-to-read switch
+     * per line in the same bank group; the timing sweep fails it at
+     * tWTR_L -5 after 1 s. */
+    { "PartialWrite",       "Write-to-read switch on every line (IMC merges the partial store: read + full write)",
+                       "tWTR_L +2, tWTR_S +2, tWR +6",
                        "VDD(Q) +0.02V", "" },
     /* v0.9.3: tRFC added on both retention tests, and VDD on REFIBoundary
      * (today HotRetain)
@@ -2068,8 +2084,13 @@ static const DiagEntry DIAGNOSIS[] = {
     { "BusTurnaround",      "Bus collision on direction switch",
                        "tRDWR / tWRRD +2",
                        "", "" },
-    { "RdRdStress",      "Bus collision on tightly consecutive reads (sub-channel/rank switch)",
-                       "tRDRD_SC/SCL/SD/DD +1, tCCDL +4",
+    /* v0.12.0: rewritten from the timing sweep. RdRdStress is an
+     * activate-heavy random read test (1.45 reads per activate), not a
+     * tRDRD test: at tRDRD_SCL -3 it passed while six others failed; at
+     * tRCD -3 it fails after 2 s, at tRP -9 and tRAS -13 within a pass.
+     * Dense back-to-back reads come from streaming, not from here. */
+    { "RdRdStress",      "Row activate/precharge under dense random reads",
+                       "tRCD +2, tRP +2, tRAS +2",
                        "", "" },
     { "WrWrStress",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
                        "tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4",
@@ -4779,10 +4800,18 @@ hotretain_done:;
 
 
 /* --- DependentChain --------------------------------------------------------------
- * Dependent read chain: every address read determines the next one.
- * A single bit error at position N leads to a completely wrong access
- * pattern from N+1 on - errors propagate and are detected reliably.
- * Stresses IMC latency (not throughput), uncovers tCL/tRCD marginals.
+ * Dependent read chain: every address read determines the next one, so at
+ * most one read per thread is in flight (isolated reads with a pause in
+ * between, ~89 ns per step at 16 threads). Detection does NOT come from the
+ * chain: every step compares the word read with the expected successor and
+ * stops at the first mismatch, so an error is found at the corrupted word
+ * itself and nothing propagates (that argument holds for computations
+ * without a reference value per step, like y-cruncher, not here).
+ * What the timing sweep supports is the write pass: it stores in Feistel
+ * order with normal stores, i.e. scattered RFOs and write-backs. At
+ * tWTR_L -5 and tCL -2 DependentChain and PointerChase fail within 2-4 s,
+ * RdRdStress (same kind of read pass, sequential writes) does not.
+ * Review 14.11.2026, research/Review_Tests_0-4/.
  * ---------------------------------------------------------------------- */
 static uint64_t test_dependentchain(ThreadCtx *ctx)
 {
@@ -4792,21 +4821,21 @@ static uint64_t test_dependentchain(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 48M entries (v0.6.1, previously 32M). v5.10: no malloc
-     * needed any more (see the Feistel comment above) - the limit still only
-     * controls how large the window walked per iteration is (coverage of the
-     * whole buffer still comes from sliding across several
-     * iterations/passes).
-     * 48M = 3*2^24 instead of 32M = 2^25: feistel_half_bits_for() rounds the
-     * bit width up to even numbers, and at 32M that put the Feistel domain
-     * exactly at twice the value range (2^26 for 2^25) - 50% cycle walking
-     * rejection, and at exactly 50% the rejection branch is unpredictable
-     * (a pipeline flush on every second call). At 48M the domain stays 2^26,
-     * but the rejection drops to 25% (measured 54.6 ns/call at 32M against
-     * 25.3 ns/call at 48M). This grows the window from 256 to 384 MiB per
-     * thread - uncritical, the min() limit against n still applies with
-     * smaller buffers. */
-    static const size_t MAX_WINDOW = 48UL * 1024 * 1024;
+    /* Cap window to 2^26 entries = 512 MiB per thread (v0.12.0; 48M since
+     * v0.6.1, 32M before). v5.10: no malloc needed any more (see the Feistel
+     * comment above) - the limit only controls how large the window walked
+     * per iteration is (coverage of the whole buffer still comes from
+     * sliding across several iterations/passes).
+     * feistel_half_bits_for() rounds the bit width up to even numbers, so
+     * the Feistel domain is the next power of four. 32M = 2^25 put it at
+     * twice the value range - 50% cycle walking rejection with an
+     * unpredictable branch (54.6 ns/call); 48M cut that to 25%
+     * (25.3 ns/call). At exactly 2^26 domain and window coincide and the
+     * rejection is zero. Measured with 8 threads together with the carried
+     * successor below: write loop 35.4 -> 14.9 ns per element, 31% more
+     * chain steps per test time. Chunks below 512 MiB fall back to n as
+     * before (the min() below). */
+    static const size_t MAX_WINDOW = 64UL * 1024 * 1024; /* 2^26 uint64 = 512 MiB */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
     /* v5.10: the bit width depends only on wn, which no longer changes for
@@ -4857,16 +4886,23 @@ static uint64_t test_dependentchain(ThreadCtx *ctx)
          * [0, wn), reseeded per iteration. */
         #define DEPENDENTCHAIN_PERM(k) feistel_permute((uint64_t)(k), permkey, half_bits, wn)
 
-        /* Write linked list: wp[perm(k)] = perm((k+1)%wn) ^ key */
+        /* Write linked list: wp[perm(k)] = perm((k+1)%wn) ^ key.
+         * v0.12.0: the successor is carried over to the next step instead of
+         * computing every permutation twice (perm(k+1) here and again as
+         * perm(k) one step later) - the loop was compute bound and took 35%
+         * of the test time. Same stores in the same order. */
+        uint64_t cur = DEPENDENTCHAIN_PERM(0);
         for (size_t k = 0; k < wn; k++) {
             /* C-11: mid-loop deadline check, masked (0xFFFF) - wn can span up
-             * to 48M elements. */
+             * to 64M elements. */
             if ((k & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto dependentchain_done;
             }
-            wp[DEPENDENTCHAIN_PERM(k)] = DEPENDENTCHAIN_PERM((k + 1) % wn) ^ key;
+            uint64_t nxt = DEPENDENTCHAIN_PERM((k + 1) % wn);
+            wp[cur] = nxt ^ key;
+            cur = nxt;
             bytes_iter += sizeof(uint64_t);
         }
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
@@ -4924,10 +4960,11 @@ static uint64_t test_pointerchase(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 48M entries (v0.6.1, previously 32M) - see the detailed
-     * rationale in the identical comment at test_dependentchain above: halves the
-     * Feistel rejection rate from 50% to 25%. */
-    static const size_t MAX_WINDOW = 48UL * 1024 * 1024; /* 48M uint64 = 384 MiB */
+    /* Cap window to 2^26 entries (v0.12.0, 48M before) - see the detailed
+     * rationale in the comment at test_dependentchain above: domain and
+     * window coincide, no Feistel rejection (measured with 8 threads: read
+     * pass 60.3 -> 47.8 ns per read). */
+    static const size_t MAX_WINDOW = 64UL * 1024 * 1024; /* 2^26 uint64 = 512 MiB */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
 
     int half_bits = feistel_half_bits_for(wn);
@@ -4967,7 +5004,7 @@ static uint64_t test_pointerchase(ThreadCtx *ctx)
         /* Write: wp[perm(i)] = perm(i) ^ key */
         for (size_t i = 0; i < wn; i++) {
             /* C-11: mid-loop deadline check, masked (0xFFFF) - wn can span up
-             * to 48M elements. */
+             * to 64M elements. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -6506,25 +6543,41 @@ pmicloadstep_done:;
  * is evacuated as a whole 64-byte line.
  *
  * Here exactly ONE word per cache line is written deliberately via an NT
- * store and pushed out immediately with an sfence. At that moment the WC
- * buffer is only partially filled, so the transfer goes onto the bus as a
- * partial write with byte enables. For DDR5 that is the expensive special
- * case: the on-die ECC protects a complete code word, so a partial write
- * forces the device into an internal read-modify-write to recompute the ECC
- * word. That is a separate, considerably more timing-critical path than any
- * full-line write.
+ * store and pushed out immediately with an sfence, so the WC buffer leaves
+ * the core only partially filled.
  *
- * The verification checks not only the target word but explicitly also the
- * seven words of the same line that were NOT written: their corruption in
- * particular would be the symptom of a failed byte masking or ECC RMW cycle.
+ * What the memory controller makes of it (measured 14.11.2026 on AM5,
+ * 9800X3D, amd_umc CAS counters, research/Review_Tests_0-4/): NO masked
+ * write. Per partial NT store the UMC issues one CAS read and one full CAS
+ * write (1.05 / 0.98 per line; a full-line NT store: 0.00 / 1.00). The
+ * controller reads the line, merges the word and writes the whole line
+ * back, so the DRAM-internal on-die-ECC read-modify-write (tCCD_L_WR) is
+ * never entered. In the test itself CAS read/write is 1.09-1.12 (1.11
+ * expected with one read per partial store, 0.21 with masked writes).
+ * What the test does produce: per line a read and a write to the same
+ * address, then the read of the neighbouring line in the same row - a
+ * write-to-read switch in the same bank group at minimum distance, ~15 M
+ * times per second and thread. That matches the timing sweep (tWTR_L -5:
+ * FAIL after 1 s in both passes). Other platforms are unmeasured;
+ * research/Review_Tests_0-4/proto/cal.c checks them in a minute.
+ *
+ * The verification checks not only the target word but also the seven
+ * words of the same line that were NOT written. Since every round reads
+ * the whole line and writes it back, a read error in one of them is stored
+ * and found here - unlike the read tests, every transferred bit ends up
+ * verified.
  *
  * Rotating over the iterations: target word position (0-7) and mask width
  * (8 bytes via _mm_stream_si64 or 4 bytes via _mm_stream_si32), so that all
  * byte lane positions get their turn.
  *
- * The sfence per line caps the throughput hard (every store is pushed out
- * individually instead of combined) - low GB/s are expected here and not a
- * bug.
+ * The sfence per line caps the throughput hard (~20% bus utilisation) - low
+ * GB/s are expected here and not a bug. It is not what prevents combining
+ * (every store hits a different line, without the sfence it is still one
+ * read plus one write per line, only 30x faster); it makes the
+ * write-to-read switch strictly serial, which may be exactly where the
+ * sharpness comes from. Not removed without a measurement at the tWTR_L
+ * edge.
  *
  * PARTIALWRITE_ROUNDS: the partial write phase runs several times per setup.
  * Without that, the base pattern pass (writing 64 B/line) and the verify
@@ -6630,9 +6683,8 @@ static uint64_t test_partialwrite(ThreadCtx *ctx)
                     _mm_stream_si64((long long *)slot, (long long)val);
 
                 /* Forces the evacuation of the only partially filled WC
-                 * buffer - without it several partial stores would be
-                 * combined and the transfer would in the end be (almost)
-                 * complete after all. */
+                 * buffer and serialises the read/write switch per line
+                 * (see the header comment). */
                 _mm_sfence();
                 bytes_iter += narrow ? 4 : 8;
             }
@@ -6825,14 +6877,19 @@ busturnaround_done:;
 }
 
 /* --- RdRdStress ------------------------------------------------------------
- * Stresses tRDRD_SC (same chip), tRDRD_SD (same DIMM), tRDRD_DD (diff DIMM).
- * These timings govern the minimum distance between consecutive read
- * commands depending on the source (sub-channel / DIMM).
- * Values that are too tight lead to bus conflicts during fast read
- * sequences.
- * Strategy: several threads read at the same time from different memory
- * regions that represent different sub-channels / DIMMs, with minimum
- * distances between the reads.
+ * Originally meant for tRDRD_SC/SD/DD (minimum distance between consecutive
+ * reads by source). Measured (review 14.11.2026, research/Review_Tests_0-4/)
+ * it is something else: after a short sequential write pass (1.7% of the
+ * time) it reads one word from each of four regions per Feistel index, i.e.
+ * random reads over the whole chunk - 788 M CAS reads and 583 M activates
+ * per second at 16 threads, one activate per 1.45 reads. The timing sweep
+ * fits that: tRCD -3 fails after 2 s, tRP and tRAS within a pass, while at
+ * tRDRD_SCL -3 it passed and six other tests failed. Tightly consecutive
+ * reads come from streaming instead (a single sequential reader produces
+ * more CAS reads per second at 7.5 reads per activate). SD/DD do not apply
+ * with one DIMM per channel anyway. Name kept, diagnosis moved to
+ * tRCD/tRP/tRAS (v0.12.0).
+ * Open: only one of the eight words of every fetched line is verified.
  * ---------------------------------------------------------------------- */
 static uint64_t test_rdrdstress(ThreadCtx *ctx)
 {
@@ -8343,10 +8400,14 @@ static const struct {
      * Spearman rho of -0.08, so practically not at all.
      *
      * Two positions deliberately do NOT sit at their measured place:
-     * - DependentChain/PointerChase at 3/4 instead of 18/13. Their value lies in
-     *   error propagation - a flipped bit changes the next address and
-     *   amplifies itself. That is a detection quality no load metric can
-     *   see (y-cruncher class).
+     * - DependentChain/PointerChase at 3/4 instead of 18/13. Until v0.11.4
+     *   this was argued with error propagation (y-cruncher class); that
+     *   does not hold, every chain step is compared against its expected
+     *   value, so nothing propagates. What the timing sweep supports
+     *   (review 14.11.2026) is their scattered write pass: Feistel-ordered
+     *   normal stores, i.e. scattered RFOs and write-backs. At tWTR_L -5
+     *   and tCL -2 both fail within 2-4 s, RdRdStress with the same kind
+     *   of read pass but sequential writes does not. The positions stay.
      * - FalseShare (13) and HotRetain (14, REFIBoundary until v0.10.7)
      *   stand higher than measured
      *   because Quick & Dirty needs one FCLK and one tREFI test. Until
@@ -8388,11 +8449,11 @@ static const struct {
      * path (0.97 store queue), RdRdStress drives the second highest activation
      * rate. --- */
     { "LLCEvict",        "Organic LLC eviction (no clflush, write-back bursts)",            test_llcevict,        NULL },
-    { "PartialWrite",    "Partial-line writes — byte masking / on-die-ECC RMW path",        test_partialwrite,    NULL },
-    { "RdRdStress",      "Interleaved cross-region reads (tRDRD_SC/SD/DD)",                 test_rdrdstress,      NULL },
-    /* --- Error propagation, y-cruncher class (see the header) --- */
-    { "DependentChain",  "Dependent read chain (error propagation, latency stress)",        test_dependentchain,  NULL },
-    { "PointerChase",    "Random pointer-chase (scattered reads, high MLP, no prefetch)",   test_pointerchase,    NULL },
+    { "PartialWrite",    "Partial NT stores — read + full write per line (tWTR_L)",         test_partialwrite,    NULL },
+    { "RdRdStress",      "Random reads across four regions (activate-heavy, tRCD/tRP)",     test_rdrdstress,      NULL },
+    /* --- Scattered write pass + random reads (see the header) --- */
+    { "DependentChain",  "Dependent read chain after scattered writes (serial latency)",    test_dependentchain,  NULL },
+    { "PointerChase",    "Scattered writes, then independent random reads",                 test_pointerchase,    NULL },
     /* --- Strong measured values, each on its own mechanism --- */
     { "TLBWalk",         "TLB thrash + page-walk IMC load (4K page stride)",                test_tlbwalk,         NULL },
     { "AddrBitReverse",  "FFT bit-reversal pattern (addr-bit / interleave stress)",         test_addrbitreverse,  NULL },

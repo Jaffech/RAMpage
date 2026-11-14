@@ -3,6 +3,26 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.0  -  Review of tests 0-4
+--------------------------------------------------------------------------------
+  - PartialWrite diagnosis: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR removed.
+    The AM5 controller does not use the data mask: one CAS read plus one
+    full CAS write per partial NT store (UMC counters), so no masked write
+    but a write-to-read switch per line.
+  - RdRdStress diagnosis: tRCD +2, tRP +2, tRAS +2 instead of tRDRD. The
+    test is an activate-heavy random read test; it passed at tRDRD_SCL -3
+    and fails after 2 s at tRCD -3.
+  - DependentChain/PointerChase: 512 MiB window (2^26 words) instead of
+    384 MiB, Feistel domain equals the window, no more rejection.
+    DependentChain carries the successor in its write loop instead of
+    computing every permutation twice (writes 35 -> 15 ns per element).
+  - Fix (Linux): huge pages also with THP mode madvise (Ubuntu, Debian).
+    MADV_HUGEPAGE came after MAP_POPULATE and no longer took effect, the
+    buffer ran on 4 KiB pages. CachyOS (THP always) was not affected.
+  - Test descriptions of PartialWrite, RdRdStress, DependentChain and
+    PointerChase match what was measured (no byte masking, no error
+    propagation, no high MLP).
+--------------------------------------------------------------------------------
 v0.11.4  -  Aligned thread regions
 --------------------------------------------------------------------------------
   - Fix: thread regions start on 4 KiB boundaries. At 6, 12 or 24 threads

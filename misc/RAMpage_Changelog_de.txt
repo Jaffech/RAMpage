@@ -3,6 +3,27 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.0  -  Review der Tests 0-4
+--------------------------------------------------------------------------------
+  - Diagnose PartialWrite: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR gestrichen.
+    Der AM5-Controller nutzt die Datenmaske nicht: je Teil-NT-Store ein
+    CAS-Read plus ein voller CAS-Write (UMC-Zaehler), also kein maskierter
+    Write, sondern ein Write->Read-Wechsel je Line.
+  - Diagnose RdRdStress: tRCD +2, tRP +2, tRAS +2 statt tRDRD. Der Test ist
+    ein Activate-lastiger Zufalls-Lesetest; bei tRDRD_SCL -3 bestand er,
+    bei tRCD -3 faellt er nach 2 s.
+  - DependentChain/PointerChase: Fenster 512 MiB (2^26 Woerter) statt
+    384 MiB, Feistel-Domaene gleich Fenster, kein Verwurf mehr.
+    DependentChain fuehrt den Nachfolger in der Schreibschleife mit statt
+    jede Permutation doppelt zu rechnen (Schreiben 35 -> 15 ns je Element).
+  - Fix (Linux): Huge Pages auch bei THP-Modus madvise (Ubuntu, Debian).
+    MADV_HUGEPAGE kam erst nach MAP_POPULATE und wirkte dann nicht mehr,
+    der Puffer lief auf 4-KiB-Seiten. CachyOS (THP always) war nicht
+    betroffen.
+  - Testbeschreibungen von PartialWrite, RdRdStress, DependentChain und
+    PointerChase an das Gemessene angepasst (keine Byte-Maskierung, keine
+    Fehlerfortpflanzung, keine hohe MLP).
+--------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------
   - Fix: Thread-Abschnitte beginnen auf 4-KiB-Grenzen. Bei 6, 12 oder 24

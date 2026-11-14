@@ -92,7 +92,7 @@ zeigt, welcher Weg aktiv ist.
 `[10]` schaltet den Full-Coverage-Modus ein (standardmäßig aus, mit jedem
 Preset kombinierbar). Elf Tests arbeiten je Aufruf nur auf einem Fenster
 ihres Puffers (64 MiB; WrWrStress 256 MiB, DependentChain und
-PointerChase 384 MiB, AddrBitReverse der größte passende Zweierpotenz-Block, 2 GiB bei
+PointerChase 512 MiB, AddrBitReverse der größte passende Zweierpotenz-Block, 2 GiB bei
 3,4 GiB je Thread): ActBurst, RowHopping, FullRowConflict, FourActWindow,
 PMICLoadStep, PartialWrite, WrWrStress, DependentChain, PointerChase, AddrBitReverse und QueueOverflow
 (siehe *Fixe Stress-Fenster* unten). Normalerweise bleibt so ein Test je
@@ -150,10 +150,10 @@ verfügbaren Zähler sichtbar ist.
 | #  | Name            | Was wird getestet |
 |----|-----------------|-------------------|
 | 0  | LLCEvict        | Organische LLC-Evictions ohne clflush — unkontrollierte Write-Back-Bursts |
-| 1  | PartialWrite    | Partielle Line-Writes — Byte-Maskierung und der On-Die-ECC-Read-Modify-Write-Pfad |
-| 2  | RdRdStress      | Verschränkte Cross-Region-Reads — tRDRD_SC / tRDRD_SD / tRDRD_DD |
-| 3  | DependentChain  | Abhängige Lesekette — Fehler propagieren, ein Bitfehler bricht die gesamte Kette |
-| 4  | PointerChase    | Zufälliges Pointer-Chasing — gestreute, unabhängige Reads mit hoher MLP, kein Prefetch möglich |
+| 1  | PartialWrite    | Partielle NT-Stores — der Controller liest die Line und schreibt sie voll zurück, ein Write→Read-Wechsel je Line (tWTR_L) |
+| 2  | RdRdStress      | Zufalls-Reads über vier Regionen — Activate-lastig, tRCD / tRP / tRAS |
+| 3  | DependentChain  | Abhängige Lesekette nach gestreutem Schreibdurchgang — immer nur ein Read unterwegs |
+| 4  | PointerChase    | Gestreuter Schreibdurchgang, danach unabhängige Zufalls-Reads in permutierter Reihenfolge |
 | 5  | TLBWalk         | TLB-Thrashing + Page-Walk-IMC-Last — 4K-Page-Stride mit zufälliger Lesereihenfolge |
 | 6  | AddrBitReverse  | FFT-Bit-Reversal-Zugriffsmuster — stresst Adressbits und Dual-Channel-Interleave |
 | 7  | SSOToggle       | Worst-Case-Schaltmuster auf dem DQ-Bus — volle Umschaltrate, Vollhub-Stromsprung, Crosstalk-Opferleitung, Schachbrett |
@@ -284,8 +284,8 @@ Errors     : 0
 | #  | Test            | Wahrscheinliche Ursache | Timings | Voltages | Misc |
 |----|-----------------|--------------------------|---------|----------|------|
 | 0  | LLCEvict        | Write-Back-Timing-Problem | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
-| 1  | PartialWrite    | Teil-Write-Pfad — Byte-Maskierung / On-Die-ECC-Read-Modify-Write | tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR +4 | VDD(Q) +0.02V | - |
-| 2  | RdRdStress      | Bus-Kollision bei dicht aufeinanderfolgenden Reads (Sub-Channel-/Rank-Wechsel) | tRDRD_SC/SCL/SD/DD +1, tCCDL +4 | - | - |
+| 1  | PartialWrite    | Write→Read-Wechsel auf jeder Line (IMC führt den Teil-Store zusammen: Read + voller Write) | tWTR_L +2, tWTR_S +2, tWR +6 | VDD(Q) +0.02V | - |
+| 2  | RdRdStress      | Row-Activate/-Precharge unter dichten Zufalls-Reads | tRCD +2, tRP +2, tRAS +2 | - | - |
 | 3  | DependentChain  | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 4  | PointerChase    | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
 | 5  | TLBWalk         | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
@@ -403,7 +403,7 @@ gekippt sind.
   FourActWindow, PMICLoadStep, PartialWrite und WrWrStress arbeiten in einem festen Fenster
   statt den kompletten Puffer zu sweepen — 64 MiB (WrWrStress: 256 MiB,
   weil der Test vom ABSTAND seiner vier Regionen lebt).
-  DependentChain, PointerChase (384 MiB) und AddrBitReverse (größter Zweierpotenz-Block)
+  DependentChain, PointerChase (512 MiB) und AddrBitReverse (größter Zweierpotenz-Block)
   schieben ihr Fenster von Iteration zu Iteration durch den Puffer. Die
   Wiederholrate auf denselben physischen Zellen macht Retention-/Timing-Marginal-Fehler sichtbar; Coverage
   über den gesamten Puffer entsteht über verschiedene Passes (neuer Seed →

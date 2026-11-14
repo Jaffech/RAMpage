@@ -89,7 +89,7 @@ The menu line shows which path is active.
 
 `[10]` toggles full coverage mode (off by default, works with any preset).
 Eleven tests only work on one window of their buffer per invocation (64 MiB;
-WrWrStress 256 MiB, DependentChain and PointerChase 384 MiB, AddrBitReverse
+WrWrStress 256 MiB, DependentChain and PointerChase 512 MiB, AddrBitReverse
 the largest power-of-two block that fits, 2 GiB at 3.4 GiB per thread):
 ActBurst, RowHopping, FullRowConflict, FourActWindow, PMICLoadStep,
 PartialWrite, WrWrStress, DependentChain, PointerChase, AddrBitReverse and QueueOverflow (see *Fixed
@@ -144,10 +144,10 @@ justify because their stress is not visible to any available counter.
 | #  | Name            | What is being tested |
 |----|-----------------|-------------------|
 | 0  | LLCEvict        | Organic LLC evictions without clflush — uncontrolled write-back bursts |
-| 1  | PartialWrite    | Partial-line writes — byte masking and the on-die-ECC read-modify-write path |
-| 2  | RdRdStress      | Interleaved cross-region reads — tRDRD_SC / tRDRD_SD / tRDRD_DD |
-| 3  | DependentChain  | Dependent read chain — errors propagate, a single bit error breaks the entire chain |
-| 4  | PointerChase    | Random pointer-chasing — scattered, independent reads with high MLP, no prefetch possible |
+| 1  | PartialWrite    | Partial-line NT stores — the controller reads and rewrites the full line, a write-to-read switch per line (tWTR_L) |
+| 2  | RdRdStress      | Random reads across four regions — activate-heavy, tRCD / tRP / tRAS |
+| 3  | DependentChain  | Dependent read chain after a scattered write pass — one read in flight at a time |
+| 4  | PointerChase    | Scattered write pass, then independent random reads in permuted order |
 | 5  | TLBWalk         | TLB thrashing + page-walk IMC load — 4K page stride with random read order |
 | 6  | AddrBitReverse  | FFT bit-reversal access pattern — stresses address bits and dual-channel interleave |
 | 7  | SSOToggle       | Worst-case DQ switching patterns — full toggle rate, full-swing current step, crosstalk victim lane, checkerboard |
@@ -271,8 +271,8 @@ Errors     : 0
 | #  | Test            | Suspected Cause | Timings | Voltages | Misc |
 |----|-----------------|--------------------------|---------|----------|------|
 | 0  | LLCEvict        | Write-back timing issue | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
-| 1  | PartialWrite    | Partial-write path — byte masking / on-die-ECC read-modify-write | tWR +6, tWTR_S/tWTR_L +2, tCCDL_WR +4 | VDD(Q) +0.02V | - |
-| 2  | RdRdStress      | Bus collision on tightly consecutive reads (sub-channel/rank switch) | tRDRD_SC/SCL/SD/DD +1, tCCDL +4 | - | - |
+| 1  | PartialWrite    | Write-to-read switch on every line (IMC merges the partial store: read + full write) | tWTR_L +2, tWTR_S +2, tWR +6 | VDD(Q) +0.02V | - |
+| 2  | RdRdStress      | Row activate/precharge under dense random reads | tRCD +2, tRP +2, tRAS +2 | - | - |
 | 3  | DependentChain  | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 4  | PointerChase    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
 | 5  | TLBWalk         | General data corruption under combined page-walk + data access | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
@@ -386,7 +386,7 @@ value read, so it says nothing about which bits flipped.
   FourActWindow, PMICLoadStep, PartialWrite and WrWrStress work in a fixed window instead of
   sweeping the whole buffer — 64 MiB (WrWrStress: 256 MiB,
   since it lives off the *distance* between its four regions). DependentChain,
-  PointerChase (384 MiB) and AddrBitReverse (largest power-of-two block) slide
+  PointerChase (512 MiB) and AddrBitReverse (largest power-of-two block) slide
   their window through the buffer from iteration to iteration. Repeated hits
   on the same physical cells is what makes retention/timing-marginal errors
   visible; full-buffer coverage happens across passes (new seed → new window)

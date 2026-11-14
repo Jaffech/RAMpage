@@ -454,6 +454,12 @@ static void test_feistel(void)
     CHECK_INT(feistel_half_bits_for(5), 2);
     CHECK_INT(feistel_half_bits_for(16), 2);
     CHECK_INT(feistel_half_bits_for(17), 3);
+
+    /* DependentChain/PointerChase window (2^26 words): domain == window,
+     * i.e. zero cycle-walking rejection. 48M would land in the same
+     * domain with 25 % rejection. */
+    CHECK_INT(feistel_half_bits_for((uint64_t)1 << 26), 13);
+    CHECK_INT(feistel_half_bits_for(48ULL << 20), 13);
 }
 
 static void test_bit_reverse(void)
