@@ -500,6 +500,61 @@ static uint64_t rmw_apply(int phase, int sub, uint64_t v, uint64_t key)
     }
 }
 
+/* v0.12.0: SSOVictim rotation. The victim is the one bit that is set in
+ * both beats of a word (the dropped neighbour is low in both). */
+static uint32_t sso_victim_of(size_t word, uint32_t rot)
+{
+    uint64_t w = sso_word(2, word, rot);
+    uint32_t both = (uint32_t)w & (uint32_t)(w >> 32);
+    return (uint32_t)__builtin_ctz(both) | (__builtin_popcount(both) == 1 ? 0u : 64u);
+}
+
+static void test_sso_victim(void)
+{
+    /* rot 0 is the old assignment: victim = line index & 31 */
+    for (size_t line = 0; line < 64; line++)
+        CHECK_INT(sso_victim_of(line * 8, 0), (int)(line & 31));
+
+    /* 8 visits x 4 passes hit all 32 rotations exactly once */
+    uint32_t seen = 0;
+    for (int pass = 1; pass <= 4; pass++)
+        for (uint64_t v = 0; v < 8; v++)
+            seen |= 1u << sso_victim_rot(v, pass);
+    CHECK(seen == 0xFFFFFFFFu);
+
+    /* address bit 8 (index bit 2, the AM5 channel) flips on the second
+     * visit of the first pass: both channels see both halves at once */
+    CHECK((sso_victim_rot(0, 1) ^ sso_victim_rot(1, 1)) & 4u);
+
+    /* the first eight visits of a pass cover index bits 2..4 completely */
+    for (int pass = 1; pass <= 4; pass++) {
+        uint32_t hi = 0;
+        for (uint64_t v = 0; v < 8; v++)
+            hi |= 1u << (sso_victim_rot(v, pass) >> 2);
+        CHECK(hi == 0xFFu);
+    }
+
+    /* every line sees all 32 victims over 4 passes, inside one burst the
+     * eight words keep the same victim, and the other phases ignore rot */
+    for (size_t line = 0; line < 32; line++) {
+        uint32_t lines_seen = 0;
+        for (int pass = 1; pass <= 4; pass++)
+            for (uint64_t v = 0; v < 8; v++) {
+                uint32_t rot = sso_victim_rot(v, pass);
+                uint32_t vic = sso_victim_of(line * 8, rot);
+                CHECK(vic < 32);
+                lines_seen |= 1u << (vic & 31);
+                CHECK_INT(sso_victim_of(line * 8 + 7, rot), (int)vic);
+            }
+        CHECK(lines_seen == 0xFFFFFFFFu);
+    }
+    for (int ph = 0; ph < 4; ph++) {
+        if (ph == 2) continue;
+        for (size_t w = 0; w < 16; w++)
+            CHECK(sso_word(ph, w, 0) == sso_word(ph, w, 21));
+    }
+}
+
 static void test_rmwstorm_expected(void)
 {
     const uint64_t init = 0x0123456789ABCDEFULL, key = 0xF0F0F0F00FF0FF00ULL;
@@ -1164,6 +1219,7 @@ int main(void)
     run("mix64",                   test_mix64);
     run("Feistel permutation",     test_feistel);
     run("bit reverse",             test_bit_reverse);
+    run("SSOVictim rotation",      test_sso_victim);
     run("RMWStorm expectation",    test_rmwstorm_expected);
     run("binomial tail",           test_binom_tail);
     run("errorlog file name key",  test_errorlog_name_key);

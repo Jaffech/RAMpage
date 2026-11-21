@@ -149,10 +149,10 @@ justify because their stress is not visible to any available counter.
 | 3  | DependentChain  | Dependent read chain after a scattered write pass — one read in flight at a time |
 | 4  | PointerChase    | Scattered write pass, then independent random reads in permuted order |
 | 5  | TLBWalk         | TLB thrashing + page-walk IMC load — 4K page stride with random read order |
-| 6  | AddrBitReverse  | FFT bit-reversal access pattern — stresses address bits and dual-channel interleave |
+| 6  | AddrBitReverse  | Bit-reversed access order — scattered reads, then scattered stores that each cost a DRAM read plus a full write (highest activate rate of the suite) |
 | 7  | SSOToggle       | Worst-case DQ switching patterns — full toggle rate, full-swing current step, crosstalk victim lane, checkerboard |
-| 8  | RMWStorm        | Read-modify-write storm (XOR/ADD/AND/OR) — cache coherency and write-combining |
-| 9  | SubChannelPair  | Dual-buffer interleave — DDR5 sub-channel IMC (2×32 bit) |
+| 8  | RMWStorm        | Locked read-modify-write (XOR/ADD/AND/OR) on every word, thread-local — at the DRAM one read and one write-back per line |
+| 9  | SubChannelPair  | Two interleaved random-data streams per thread over the two halves of its chunk (no sub-channel targeting despite the name) |
 | 10 | WrWrStress      | Interleaved cross-region writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
 | 11 | SameBankCycle   | Row-conflict cycling within a single bank — tRP / tRAS / tRC on **measured** same-bank addresses |
 | 12 | FourActWindow   | Maximum row-activate rate — one cache line per row, tFAW / tRRD and VPP current |
@@ -276,10 +276,10 @@ Errors     : 0
 | 3  | DependentChain  | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 4  | PointerChase    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
 | 5  | TLBWalk         | General data corruption under combined page-walk + data access | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
-| 6  | AddrBitReverse  | Address-bit error, dual-channel interleave issue | tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
+| 6  | AddrBitReverse  | Scattered reads + bit-reversed scattered writes (read + write per store, highest activate rate) | tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
 | 7  | SSOToggle       | Signal integrity — toggle rate, switching current step or crosstalk (the log names the pattern: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
 | 8  | RMWStorm        | Read-modify-write on the same line — turnaround and write recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
-| 9  | SubChannelPair  | Sub-channel synchronization error (DDR5 2×32-bit IMC) (the log names the half and phase: SubChPairLo / SubChPairHi = lower / upper buffer half, SubChPairSwLo / SubChPairSwHi = the same after the halves swap their patterns) | tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log |
+| 9  | SubChannelPair  | General data corruption under two interleaved random-data streams (the log names the half and phase: SubChPairLo / SubChPairHi = lower / upper buffer half, SubChPairSwLo / SubChPairSwHi = the same after the halves swap their patterns) | tCL +2 / tRCD +2 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log |
 | 10 | WrWrStress      | Bus collision on tightly consecutive writes (sub-channel/rank switch) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4 | - | - |
 | 11 | SameBankCycle   | Refresh cycle too short (activate into a bank still refreshing); less likely row cycle within one bank too short | tRFC +15; tRP +2, tRAS +2 (tRC follows), tRCD +2 | VDD +0.02V, VPP +0.02V | Lower RAM temperature (airflow) |
 | 12 | FourActWindow   | Row-activate rate too high — activate window violated | tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |

@@ -3,7 +3,7 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.12.0  -  Review der Tests 0-4
+v0.12.0  -  Review der Tests 0-9
 --------------------------------------------------------------------------------
   - Diagnose PartialWrite: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR gestrichen.
     Der AM5-Controller nutzt die Datenmaske nicht: je Teil-NT-Store ein
@@ -23,6 +23,19 @@ v0.12.0  -  Review der Tests 0-4
   - Testbeschreibungen von PartialWrite, RdRdStress, DependentChain und
     PointerChase an das Gemessene angepasst (keine Byte-Maskierung, keine
     Fehlerfortpflanzung, keine hohe MLP).
+  - SSOVictim (SSOToggle, PMICLoadStep): die Opfer-Leitung rotiert jetzt mit
+    Iteration und Pass. Bisher hing sie fest an den Adressbits 6-10; auf
+    AM5 (Zen 4 wie Zen 5) waehlt Bit 8 den Kanal, je Kanal war so die
+    Haelfte der 32 Leitungen nie Opfer.
+  - Diagnose AddrBitReverse: Ursache ist die gestreute Schreibphase (Read +
+    Write je Store, hoechste Activate-Rate der Suite). "Dual-Channel-
+    Interleave" war nicht belegt; Timings unveraendert.
+  - Diagnose SubChannelPair: allgemeine Datenkorruption unter zwei
+    Zufallsdaten-Stroemen. Der Test hat keinen Sub-Channel-Bezug, am Bus
+    gleicht er RandomData; der Hinweis auf tRDRD/tWRWR_SD/DD entfaellt.
+  - Testbeschreibungen von AddrBitReverse, RMWStorm und SubChannelPair an
+    das Gemessene angepasst (RMWStorm: am DRAM ein Read und ein Write-back
+    je Line, kein Write-Combining).
 --------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------

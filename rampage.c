@@ -1978,11 +1978,16 @@ static const DiagEntry DIAGNOSIS[] = {
                        "Raise VDDIO slightly; note the PMIC voltage lock on some kits" },
     /* v0.9.3: cause and fix used to contradict each other -- the cause names
      * the address/command path, the fix named only the activate-rate brakes.
-     * The bit-reversal permutation walks the address bits in an unusual
-     * order, so the CA bus and the interleave decode are what is under
-     * stress; the high activate rate is a side effect and stays as the
-     * secondary suggestion. */
-    { "AddrBitReverse",  "Address-bit error, dual-channel interleave issue",
+     * v0.12.0 (review 14.11.2026): the "address-bit / dual-channel
+     * interleave" reading is not backed by measurement. Read in bit-reversed
+     * order behaves like a random order at the bus (no bank signal, Zen 4/5
+     * hash the bank bits), and the fastest-changing bits sit above the 2 MiB
+     * page and only pick a physical frame. What is the test's own is the
+     * bit-reversed write pass: every 8-byte store misses the cache, one DRAM
+     * read plus one full write per store, the highest activate rate of the
+     * suite (16 threads: ~1.1 billion ACT/s in that phase). The timing line
+     * stays, it already targeted the activate rate. */
+    { "AddrBitReverse",  "Scattered reads + bit-reversed scattered writes (read + write per store, highest activate rate)",
                        "tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V",
                        "" },
@@ -2120,25 +2125,31 @@ static const DiagEntry DIAGNOSIS[] = {
      * apart either (a DDR5 cache line comes from ONE sub-channel, so which
      * one carried it is decided by the address, not by the byte lane). What
      * the test really does is run two independent streams over the two
-     * buffer halves simultaneously, which on top of the sub-channel load
-     * maximises rank and DIMM interleaving -- hence the _SD/_DD spacings.
+     * buffer halves simultaneously.
+     * v0.12.0 (review 14.11.2026): the cause text still said "sub-channel
+     * synchronization" and the _SD/_DD hint claimed rank/DIMM interleaving.
+     * Neither holds: both halves lie in the same contiguous chunk and each
+     * spreads over all channels, sub-channels and ranks by its physical
+     * address, like every multi-threaded test. With 16 threads the test is
+     * indistinguishable from RandomData at the bus (CAS read/write 2.01 vs
+     * 2.01, 71 vs 71 % utilisation). Cause and timing line now say that.
      * The DQ analysis resolves the rest: everything inside one byte lane
      * means one device or one pin and no timing will fix it, spread over all
      * four lanes means a genuine timing/voltage marginal. */
-    { "SubChPairHi",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+    { "SubChPairHi",    "General data corruption under two interleaved random-data streams",
+                       "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
-    { "SubChPairLo",    "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+    { "SubChPairLo",    "General data corruption under two interleaved random-data streams",
+                       "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
-    { "SubChPairSwHi",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+    { "SubChPairSwHi",  "General data corruption under two interleaved random-data streams",
+                       "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
-    { "SubChPairSwLo",  "Sub-channel synchronization error (DDR5 2x32-bit IMC)",
-                       "tCL +2 / tRCD +2; with 4 DIMMs (_DD) or dual rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1",
+    { "SubChPairSwLo",  "General data corruption under two interleaved random-data streams",
+                       "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below" },
     { "ActBurst",     "Row cycle marginal in one bank - sense amp/charge restore under maximum activate rate",
@@ -3906,12 +3917,20 @@ ntburstflush_done:;
     return err;
 }
 
-/* --- 11. Two Lane ----------------------------------------------------------
- * Two halves of the buffer are written with interleaved patterns and
- * verified at the same time. Stresses the dual-channel interleave and the
- * sub-channel logic of the DDR5 IMC (every DDR5 DIMM has 2x32-bit
- * sub-channels). Uncovers errors that only appear under simultaneous load
- * on both channels.
+/* --- SubChannelPair --------------------------------------------------------
+ * Two halves of the thread's chunk are written with two independent random
+ * streams, interleaved word by word, flushed and verified; then the halves
+ * swap their streams (SubChPairSw*).
+ *
+ * Despite the name there is no sub-channel or channel targeting (corrected
+ * in v0.12.0): which channel and sub-channel a line lands on is decided by
+ * its physical address, and both halves spread over all of them. Load on all
+ * paths at once comes from every multi-threaded test. At the bus this is
+ * RandomData with two streams per thread (16 threads: identical CAS mix,
+ * activates and utilisation); with fewer threads than the bus can take, the
+ * two streams compute in parallel and the test runs ahead of RandomData.
+ * Verification is complete, every iteration checks all it writes. The name
+ * stays (logs, corpus, profiles).
  * ---------------------------------------------------------------------- */
 static uint64_t test_subchannelpair(ThreadCtx *ctx)
 {
@@ -5048,10 +5067,26 @@ pointerchase_done:;
 }
 
 /* --- AddrBitReverse -----------------------------------------------------------
- * FFT bit reversal access pattern: the address is mirrored bit by bit.
- * Stresses exactly those address bits that are decisive for the dual-channel
- * interleave and the bank mapping. y-cruncher uses this pattern internally.
- * Uncovers errors that only appear with certain address bit combinations.
+ * FFT bit reversal access pattern: the word index is mirrored bit by bit.
+ * Phase 1 writes sequentially, phase 2 reads in bit-reversed order, phase 3
+ * writes in bit-reversed order and reads back in bit-reversed order.
+ *
+ * What it does at the DRAM (review 14.11.2026, corrected in v0.12.0; the
+ * earlier header claimed address-bit / dual-channel interleave stress and
+ * that y-cruncher uses the pattern, neither is backed):
+ *  - The reads behave like a random order (1.1-1.2 activates per read, no
+ *    sign of same-bank clustering; Zen 4/5 hash the bank bits). The fastest
+ *    changing bits are the TOP bits of the window, and above the 2 MiB page
+ *    (4 KiB under Windows) they only pick an arbitrary physical frame.
+ *  - The bit-reversed write pass is the test's own: every 8-byte store hits
+ *    a line no longer in cache, one DRAM read plus one full write back, so
+ *    each line is read and written eight times. 16 threads: ~600 M reads,
+ *    450 M writes and 1.1 G activates per second in that phase, 22-27 % of
+ *    the test time; averaged over the test still the highest activate rate
+ *    of the suite (825 M/s against 650 M/s for LLCEvict).
+ *  - Only one eighth of every line read is checked, like RdRdStress and
+ *    PointerChase. Iteration time grows linearly with the window, about
+ *    12 s per GiB with 16 threads on the 9800X3D.
  * ---------------------------------------------------------------------- */
 /* Bit reversal via masks + bswap instead of a loop. The loop used here
  * previously ran `bits` times (25-28 iterations with large buffers) and sat
@@ -5156,7 +5191,8 @@ static uint64_t test_addrbitreverse(ThreadCtx *ctx)
             bytes_iter += sizeof(uint64_t);
         }
 
-        /* Phase 3: write in bit-reversed order, read sequentially */
+        /* Phase 3: write in bit-reversed order (read + write per store at the
+         * DRAM, see the header), then read back in bit-reversed order */
         if (!g_stop) {
             uint64_t key2 = ~key ^ (iter * 0xAA55AA55AA55AA55ULL);
             for (i = 0; i < n_pow2; i++) {
@@ -5209,12 +5245,26 @@ addrbitreverse_done:;
  * the comment at the thread split further below). The atomic operations
  * therefore never compete between threads - there is no MESI invalidation
  * and no fabric transfer between them.
- * The test is instead an RMW throughput test with locked operations on
- * thread-local memory: the 8 locked ops per cache line cap the throughput
- * considerably on the CPU side (measured 2.72 GB/s against 19.48 GB/s with
- * the same, non-atomic operations).
- * Uncovers errors that only arise under sustained RMW load on a cache line
- * (e.g. through interaction with the write-combining buffer).
+ * The test is instead an RMW test with locked operations on thread-local
+ * memory.
+ *
+ * What reaches the DRAM (review 14.11.2026, corrected in v0.12.0): there is
+ * no read-modify-write at the DRAM. A line is read once, modified eight
+ * times in L1 and written back once - the same traffic as any normal store
+ * (the write passes of LLCEvict, RandomData and SubChannelPair produce it
+ * too). No write-combining buffer is involved, the stores are cacheable.
+ * The `lock` prefix only costs CPU time, 4.6-4.8 ns per op regardless of
+ * the thread count: with 8 threads that caps the bus at ~35 % (53 % without
+ * lock), with 16 threads the bus is the limit anyway (62 % against 69 %).
+ * What sets it apart from RandomData with 16 threads is the share of write
+ * passes with reads and writes interleaved (~69 % of its time, CAS
+ * read/write 1.4 instead of 2.0). Whether that explains its detection rate
+ * (best detector in the corpus) is open.
+ *
+ * A lock that straddles a cache line is a split lock and stalls the bus for
+ * all cores (~600 ns against ~4 ns aligned). Until v0.11.3 thread chunks at
+ * 6/12/24 threads were not 8-byte aligned, which is what made RMWStorm
+ * collapse to ~1 GB/s on the 8400F; v0.11.4 aligns the chunks.
  * ---------------------------------------------------------------------- */
 /* v0.8.15: expected value of a single word for a possibly INCOMPLETE RMW
  * phase, so that an iteration cut short by the deadline can still be
@@ -5277,7 +5327,9 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
          * double XOR) were then never verified in ANY pass. That is not
          * hypothetical: measured on a 6-core with 31.5 GiB (Ryzen 5 8400F,
          * tester logs), RMWStorm gets through about 1.2 iterations per
-         * 120 s call, so only the XOR phase ever ran. This violates
+         * 120 s call, so only the XOR phase ever ran. (That slowdown was
+         * split locks from unaligned chunks, fixed in v0.11.4; the rotation
+         * stays for slow machines.) This violates
          * criterion K2 (iterations >= cycle length of the iter-driven
          * variants, RMWStorm 4); the machine misses it by a factor of 3.
          *
@@ -6229,7 +6281,20 @@ writeflood_done:;
  * sub-channel; eight words are one BL16 burst. Only phase 1 varies inside
  * the burst, the others repeat the same two beats.
  */
-static inline uint64_t sso_word(int phase, size_t word)
+/* v0.12.0: rotation of the SSOVictim victim line, see sso_word() phase 2.
+ * `visit` counts the SSOVictim visits of this test call (iter / SSO_PHASES),
+ * `pass` is ctx->pass. The visit counter is spread over the victim index by
+ * a 5-bit rotate-left by 2: visits 0..7 of a pass walk index bits 2..4 first
+ * (bit 2 = address bit 8 = channel on AM5, the bit that used to pin half of
+ * the 32 lines per channel out of the victim role), the pass then moves bits
+ * 0..1. Four passes of eight visits each XOR every line with all 32 values. */
+static inline uint32_t sso_victim_rot(uint64_t visit, int pass)
+{
+    uint32_t k = (uint32_t)visit + (uint32_t)(pass > 0 ? pass - 1 : 0) * 8u;
+    return ((k << 2) | (k >> 3)) & 31u;
+}
+
+static inline uint64_t sso_word(int phase, size_t word, uint32_t rot)
 {
     uint32_t a, b;   /* beat n (temporally earlier) and beat n+1 */
 
@@ -6262,10 +6327,18 @@ static inline uint64_t sso_word(int phase, size_t word)
          * over the line index so all 32 positions get their turn - this is
          * also the only phase with an address-dependent expected value.
          *
+         * v0.12.0: the line index alone is address bits 6..10, and every
+         * line kept the same victim forever. On AM5 address bit 8 (index
+         * bit 2) selects the channel, so on each channel half of the 32
+         * lines were never a victim (the same holds for Zen 4; Intel hashes
+         * the channel and is unmeasured). XOR with `rot` from
+         * sso_victim_rot() makes the assignment independent of the
+         * controller's address mapping.
+         *
          * Six neighbours, not seven: that came from the v0.8.16 four-ones
          * rule (see above) and is kept so the pattern stays the one that
          * was measured. The inv pass pins the victim to the opposite level. */
-        uint32_t victim = (uint32_t)((word / (CACHE_LINE / sizeof(uint64_t))) & 31);
+        uint32_t victim = (uint32_t)(((word / (CACHE_LINE / sizeof(uint64_t))) ^ rot) & 31);
         uint32_t bit    = 1u << victim;
         uint32_t lane   = victim & ~7u;          /* bit 0 of the victim lane */
 
@@ -6328,6 +6401,7 @@ static uint64_t test_ssotoggle(ThreadCtx *ctx)
 
     do {
         int      phase      = (int)(iter % SSO_PHASES);
+        uint32_t rot        = sso_victim_rot(iter / SSO_PHASES, ctx->pass);
         uint64_t bytes_iter = 0;
         size_t   i;
 
@@ -6340,7 +6414,7 @@ static uint64_t test_ssotoggle(ThreadCtx *ctx)
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                     goto ssotoggle_done;
                 }
-                uint64_t val = sso_word(phase, i);
+                uint64_t val = sso_word(phase, i, rot);
                 if (inv) val = ~val;
                 _mm_stream_si64((long long *)(p + i), (long long)val);
                 bytes_iter += sizeof(uint64_t);
@@ -6356,7 +6430,7 @@ static uint64_t test_ssotoggle(ThreadCtx *ctx)
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                     goto ssotoggle_done;
                 }
-                uint64_t exp = sso_word(phase, i);
+                uint64_t exp = sso_word(phase, i, rot);
                 if (inv) exp = ~exp;
                 uint64_t got = *(volatile uint64_t *)(p + i);
                 if (got != exp) {
@@ -6457,6 +6531,7 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
         double period    = (double)period_ns / 1e9;
         double half      = period / 2.0;
         int    phase     = (int)(iter % SSO_PHASES);
+        uint32_t rot     = sso_victim_rot(iter / SSO_PHASES, ctx->pass);
 
         uint64_t bytes_iter = 0;
         size_t   idx        = 0;   /* write position in the window          */
@@ -6476,7 +6551,7 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
             if (fmod(now, period) < half) {
                 /* Burst: full NT store load with maximum switching current */
                 for (size_t k = 0; k < PMICLOADSTEP_CHUNK_WORDS; k++) {
-                    uint64_t val = sso_word(phase, idx);
+                    uint64_t val = sso_word(phase, idx, rot);
                     _mm_stream_si64((long long *)(p + idx), (long long)val);
                     if (++idx >= n) idx = 0;
                 }
@@ -6511,7 +6586,7 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto pmicloadstep_done;
             }
-            uint64_t exp = sso_word(phase, i);
+            uint64_t exp = sso_word(phase, i, rot);
             uint64_t got = *(volatile uint64_t *)(p + i);
             if (got != exp) {
                 log_error(ctx->thread_id, "PMICLoadStep",
@@ -8456,10 +8531,10 @@ static const struct {
     { "PointerChase",    "Scattered writes, then independent random reads",                 test_pointerchase,    NULL },
     /* --- Strong measured values, each on its own mechanism --- */
     { "TLBWalk",         "TLB thrash + page-walk IMC load (4K page stride)",                test_tlbwalk,         NULL },
-    { "AddrBitReverse",  "FFT bit-reversal pattern (addr-bit / interleave stress)",         test_addrbitreverse,  NULL },
+    { "AddrBitReverse",  "Bit-reversed scattered reads + read-for-write stores",            test_addrbitreverse,  NULL },
     { "SSOToggle",       "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssotoggle,       NULL },
-    { "RMWStorm",        "Read-modify-write storm (atomic throughput, thread-local)",       test_rmwstorm,        NULL },
-    { "SubChannelPair",  "Dual-buffer interleave (DDR5 sub-channel IMC)",                   test_subchannelpair,  NULL },
+    { "RMWStorm",        "Locked RMW on every word (read + write-back per line)",           test_rmwstorm,        NULL },
+    { "SubChannelPair",  "Two interleaved random-data streams per thread",                  test_subchannelpair,  NULL },
     /* --- Row and write load: high activation rates, but a mechanism
      * several tests share --- */
     { "WrWrStress",      "Interleaved cross-region writes (tWRWR_SC/SD/DD)",                test_wrwrstress,      NULL },

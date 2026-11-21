@@ -155,10 +155,10 @@ verfügbaren Zähler sichtbar ist.
 | 3  | DependentChain  | Abhängige Lesekette nach gestreutem Schreibdurchgang — immer nur ein Read unterwegs |
 | 4  | PointerChase    | Gestreuter Schreibdurchgang, danach unabhängige Zufalls-Reads in permutierter Reihenfolge |
 | 5  | TLBWalk         | TLB-Thrashing + Page-Walk-IMC-Last — 4K-Page-Stride mit zufälliger Lesereihenfolge |
-| 6  | AddrBitReverse  | FFT-Bit-Reversal-Zugriffsmuster — stresst Adressbits und Dual-Channel-Interleave |
+| 6  | AddrBitReverse  | Bit-Reversal-Zugriffsfolge — gestreute Reads, danach gestreute Stores, die je einen DRAM-Read plus vollen Write kosten (höchste Activate-Rate der Suite) |
 | 7  | SSOToggle       | Worst-Case-Schaltmuster auf dem DQ-Bus — volle Umschaltrate, Vollhub-Stromsprung, Crosstalk-Opferleitung, Schachbrett |
-| 8  | RMWStorm        | Read-Modify-Write Sturm (XOR/ADD/AND/OR) — Cache-Coherency und Write-Combining |
-| 9  | SubChannelPair  | Dual-Buffer-Interleave — DDR5 Sub-Channel-IMC (2×32 bit) |
+| 8  | RMWStorm        | Gelocktes Read-Modify-Write (XOR/ADD/AND/OR) auf jedem Wort, thread-lokal — am DRAM ein Read und ein Write-back je Line |
+| 9  | SubChannelPair  | Zwei verschränkte Zufallsdaten-Ströme je Thread über die beiden Hälften seines Abschnitts (trotz des Namens kein gezielter Sub-Channel-Test) |
 | 10 | WrWrStress      | Verschränkte Cross-Region-Writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
 | 11 | SameBankCycle   | Row-Konflikte innerhalb EINER Bank — tRP / tRAS / tRC auf **gemessenen** Same-Bank-Adressen |
 | 12 | FourActWindow   | Maximale Row-Aktivierungsrate — eine Cache-Line je Row, tFAW / tRRD und VPP-Strom |
@@ -289,10 +289,10 @@ Errors     : 0
 | 3  | DependentChain  | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 4  | PointerChase    | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
 | 5  | TLBWalk         | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
-| 6  | AddrBitReverse  | Adressbit-Fehler, Dual-Channel-Interleave-Problem | tCL +2 / tRCD +2; gegen die Activate-Rate tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
+| 6  | AddrBitReverse  | Gestreute Reads + Bit-Reversal-gestreute Writes (Read + Write je Store, höchste Activate-Rate) | tCL +2 / tRCD +2; gegen die Activate-Rate tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
 | 7  | SSOToggle       | Signalintegrität — Umschaltrate, Stromsprung beim Schalten oder Übersprechen (das Log nennt das Muster: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
 | 8  | RMWStorm        | Read-Modify-Write auf derselben Line — Turnaround und Write-Recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
-| 9  | SubChannelPair  | Sub-Channel-Synchronisationsfehler (DDR5 2×32-bit-IMC) (das Log nennt Hälfte und Phase: SubChPairLo / SubChPairHi = untere / obere Pufferhälfte, SubChPairSwLo / SubChPairSwHi = dasselbe, nachdem die Hälften ihre Muster getauscht haben) | tCL +2 / tRCD +2; bei 4 DIMMs (_DD) oder Dual Rank (_SD) tRDRD_SD/DD, tWRWR_SD/DD +1 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen |
+| 9  | SubChannelPair  | Allgemeine Datenkorruption unter zwei verschränkten Zufallsdaten-Strömen (das Log nennt Hälfte und Phase: SubChPairLo / SubChPairHi = untere / obere Pufferhälfte, SubChPairSwLo / SubChPairSwHi = dasselbe, nachdem die Hälften ihre Muster getauscht haben) | tCL +2 / tRCD +2 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen |
 | 10 | WrWrStress      | Bus-Kollision bei dicht aufeinanderfolgenden Writes (Sub-Channel-/Rank-Wechsel) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4 | - | - |
 | 11 | SameBankCycle   | Refresh-Zyklus zu kurz (Activate in eine Bank, die noch refresht); seltener Row-Zyklus innerhalb einer Bank zu kurz | tRFC +15; tRP +2, tRAS +2 (tRC folgt), tRCD +2 | VDD +0.02V, VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 12 | FourActWindow   | Row-Aktivierungsrate zu hoch — Activate-Fenster verletzt | tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |

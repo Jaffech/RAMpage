@@ -3,7 +3,7 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.12.0  -  Review of tests 0-4
+v0.12.0  -  Review of tests 0-9
 --------------------------------------------------------------------------------
   - PartialWrite diagnosis: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR removed.
     The AM5 controller does not use the data mask: one CAS read plus one
@@ -22,6 +22,19 @@ v0.12.0  -  Review of tests 0-4
   - Test descriptions of PartialWrite, RdRdStress, DependentChain and
     PointerChase match what was measured (no byte masking, no error
     propagation, no high MLP).
+  - SSOVictim (SSOToggle, PMICLoadStep): the victim line now rotates with
+    iteration and pass. It used to be fixed by address bits 6-10; on AM5
+    (Zen 4 and Zen 5) bit 8 selects the channel, so on each channel half
+    of the 32 lines were never a victim.
+  - AddrBitReverse diagnosis: the cause is the scattered write pass (read +
+    write per store, highest activate rate of the suite). "Dual-channel
+    interleave" was not backed; timings unchanged.
+  - SubChannelPair diagnosis: general data corruption under two random-data
+    streams. The test has no sub-channel targeting and looks like RandomData
+    at the bus; the tRDRD/tWRWR_SD/DD hint is gone.
+  - Test descriptions of AddrBitReverse, RMWStorm and SubChannelPair match
+    what was measured (RMWStorm: one read and one write-back per line at
+    the DRAM, no write combining).
 --------------------------------------------------------------------------------
 v0.11.4  -  Aligned thread regions
 --------------------------------------------------------------------------------
