@@ -36,6 +36,8 @@ v0.12.0  -  Review der Tests 0-9
   - Testbeschreibungen von AddrBitReverse, RMWStorm und SubChannelPair an
     das Gemessene angepasst (RMWStorm: am DRAM ein Read und ein Write-back
     je Line, kein Write-Combining).
+  - Das Pixel-Logo aus v0.9.7 steht wieder ueber der Menue-Titelzeile; die
+    Copyright-Zeile darunter bleibt.
 --------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------
