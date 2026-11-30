@@ -5460,7 +5460,8 @@ addrbitreverse_done:;
 
 /* --- RMWStorm --------------------------------------------------------------
  * Read-modify-write storm: atomic 64-bit operations under full load, with
- * alternating operations (XOR, ADD, AND, OR).
+ * alternating operations (XOR, ADD, then AND with ~key followed by XOR with
+ * key).
  * Not a cache coherency test (corrected in v0.6.1): every thread works on
  * its own disjoint memory region (main(): ctxs[t].buf = buf + t*chunk, see
  * the comment at the thread split further below). The atomic operations
