@@ -489,13 +489,13 @@ static void test_bit_reverse(void)
 }
 
 /* Independent model of what the RMW loops do to a word. phase 0: XOR,
- * 1: ADD, 2: AND ~key then OR key, 3: XOR then XOR. */
+ * 1: ADD, 2: AND ~key then XOR key, 3: XOR then XOR. */
 static uint64_t rmw_apply(int phase, int sub, uint64_t v, uint64_t key)
 {
     switch (phase) {
     case 0: return v ^ key;
     case 1: return v + key;
-    case 2: return sub == 0 ? (v & ~key) : (v | key);
+    case 2: return sub == 0 ? (v & ~key) : (v ^ key);
     default: return v ^ key;
     }
 }

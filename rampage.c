@@ -2227,7 +2227,7 @@ static const DiagEntry DIAGNOSIS[] = {
     { "QueueOverflow",  "IMC command-queue overflow",
                        "tRC +2, tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "", "Lower RAM temperature (airflow)" },
-    { "LLCEvict",   "Write-back timing issue",
+    { "LLCEvict",   "Data corruption on cache write-back + read-back under heavy bus load (no single timing isolated)",
                        "tWTR_S +2 / tWTR_L +2",
                        "VDD(Q) +0.02V / VDDP +0.02V", "" },
     { "WriteFlood",   "IMC write-queue overflow under sustained write pressure",
@@ -2320,7 +2320,7 @@ static const DiagEntry DIAGNOSIS[] = {
     { "FullRowConflict",    "Possibly precharge/activate cycle too short under repeated same-bank access (rarely fails alone)",
                        "tRP/tRAS +1 and tRC +1/2",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
-    { "TLBWalk",    "General data corruption under combined page-walk + data access",
+    { "TLBWalk",    "General data corruption (sequential write, sparse random read-back)",
                        "tCL +2, tRCD/tRP +2",
                        "VDD(Q) +0.02V", "" },
     { "NTBurstFlush",     "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
@@ -4159,7 +4159,7 @@ static uint64_t test_subchannelpair(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* Write both halves with complementary patterns */
+        /* Write both halves, each with its own independent xorshift stream */
         uint64_t sl = seed_lo, sh = seed_hi;
         for (i = 0; i < n; i++) {
             /* C-11: mid-loop deadline check, masked (0xFFFF) - a single step
@@ -4546,7 +4546,7 @@ queueoverflow_done:
     return err;
 }
 
-/* --- 13. LLCEvict --------------------------------------------------------
+/* --- LLCEvict ------------------------------------------------------------
  * Writes more data than the LLC can hold, without an explicit clflush.
  * The cache evicts itself by exceeding its capacity. This gives the IMC
  * organic, unpredictable write-back bursts at undefined points in time -
@@ -4571,8 +4571,9 @@ static uint64_t test_llcevict(ThreadCtx *ctx)
 
     /* Split buffer into two windows. Precondition: every window > LLC
      * (typ. 32-64 MiB), not checked here (D-09, see the function comment
-     * above). Writing window A while window B is being read forces organic
-     * evictions. */
+     * above). Each window is written in full and only read back after the
+     * other window's write pass has pushed it out of the cache - the passes
+     * run one after another, never interleaved. */
     size_t half = n / 2;
     uint64_t *winA = p;
     uint64_t *winB = p + half;
@@ -4630,7 +4631,10 @@ static uint64_t test_llcevict(ThreadCtx *ctx)
             bytes_iter += sizeof(uint64_t);
         }
 
-        /* Phase 4: Re-read B while writing A again (cross-eviction) */
+        /* Phase 4: write A again in full (pattern sa2, never verified - the
+         * next iteration's phase 1 overwrites it), then read B back. The two
+         * passes are sequential, not a cross-eviction (Review Tests 0-4,
+         * points 5 and 9, open). */
         if (!g_stop) {
             uint64_t sa2 = seed_a ^ 0xDEAD000000000000ULL;
             s = sa2;
@@ -5102,11 +5106,10 @@ static uint64_t test_dependentchain(ThreadCtx *ctx)
          * contains the pass number (see main()), so the whole sequence
          * shifts per pass. Same idiom as compute_stress_window(); the iter
          * slide itself is unchanged. */
-        size_t span = (n > wn) ? (n - wn) : 1;
-        size_t window_start = (n > wn)
-            ? (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
-                       % (uint64_t)span)
-            : 0;
+        size_t span = n - wn + 1;   /* wn <= n; same form as PointerChase */
+        size_t window_start =
+            (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
+                     % (uint64_t)span);
         if (cw.ntiles) window_start = cov_off / sizeof(uint64_t);
         uint64_t *wp = p + window_start;
 
@@ -5508,7 +5511,7 @@ static inline uint64_t rmwstorm_expected(int phase, int stage, size_t done,
     }
     if (stage >= 2 && i < done) {
         switch (phase) {
-        case 2:  v |= key;  break;   /* OR,  second sub-loop               */
+        case 2:  v ^= key;  break;   /* XOR, second sub-loop (key bits 0)  */
         case 3:  v ^= key;  break;   /* XOR, second sub-loop               */
         default: break;
         }
@@ -5608,7 +5611,11 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
                 }
                 rmw_done = i;
                 break;
-            case 2: /* AND storm (clears bits) then OR (restores) */
+            case 2: /* AND storm (clears the key bits), then XOR sets them
+                     * again. v0.12.0: XOR instead of OR - after a correct AND
+                     * both give the same value, but OR forced the key bits
+                     * to 1 and thereby masked any error in them, XOR passes
+                     * it on to the verification. */
                 rmw_stage = 1;
                 for (i = 0; i < n; i++) {
                     if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
@@ -5622,7 +5629,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
                     for (i = 0; i < n; i++) {
                         if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                             deadline_passed(&ctx->deadline)) { aborted = 1; break; }
-                        __atomic_fetch_or(p + i, key, __ATOMIC_RELAXED);
+                        __atomic_fetch_xor(p + i, key, __ATOMIC_RELAXED);
                         bytes_iter += 2 * sizeof(uint64_t);
                     }
                     rmw_done = i;
@@ -6237,13 +6244,16 @@ fouractwindow_done:;
 }
 
 /* --- TLBWalk -------------------------------------------------------------
- * Stresses the TLB through accesses to many different 4K pages.
- * With a lot of RAM the buffer exceeds the TLB capacity by far (typically
- * 1024-4096 entries = 4-16 MiB coverage).
- * Every TLB miss forces a page walk, which in turn loads the IMC (page
- * tables live in RAM). Uncovers errors that only arise under a combined
- * page walk + data access load.
- * Access pattern: jumps through the buffer in 4K page steps.
+ * Sequential write pass over the whole buffer, then one word per 4K page
+ * read back in scattered (Feistel) order.
+ * Despite the name this is NOT a page-walk test: on Linux the buffer sits
+ * on 2 MiB huge pages and a thread's chunk fits the L2 TLB, so no page walk
+ * happens at all. On Windows (4K pages) the walks do run, but the page
+ * tables of a GiB-sized chunk stay in the cache and add no DRAM reads
+ * (Review Tests 5-9, point 13). What reaches the DRAM is a full sequential
+ * write (normal stores, read + write per line) and a sparse random read.
+ * Only 1/512 of the written words is checked per iteration (word_off
+ * rotates, so the whole page is covered over many iterations).
  * ---------------------------------------------------------------------- */
 static uint64_t test_tlbwalk(ThreadCtx *ctx)
 {
@@ -6291,13 +6301,12 @@ static uint64_t test_tlbwalk(ThreadCtx *ctx)
          * Now: a Feistel bijection over n_pages (as in DependentChain/PointerChase) -
          * every page is guaranteed to be visited exactly once, the order
          * stays scattered. Only ONE word is read per visited page instead of
-         * all 512, which forces a TLB miss per access (measured 79.51
-         * ns/access, a factor of 66 over the old pattern). The word position
-         * within the page rotates per iteration (word_off), so that the
-         * complete page is still covered across several iterations. Huge
-         * page hints (madvise) are of secondary importance (C-15 point 2)
-         * and deliberately left open: with the current one-word pattern the
-         * effect only really takes hold. */
+         * all 512 (measured 79.51 ns/access in v0.7.0; that is DRAM latency
+         * of serialized reads behind the Feistel arithmetic, not a TLB
+         * effect - on huge pages there is no TLB miss, see the function
+         * comment). The word position within the page rotates per iteration
+         * (word_off), so that the complete page is still covered across
+         * several iterations. */
         uint64_t permkey  = seed ^ 0x7157B0FE7157B0FEULL;
         size_t   word_off = (size_t)((seed >> 16) % page_words);
         for (size_t i = 0; i < n_pages && !g_stop; i++) {
@@ -7185,10 +7194,10 @@ static uint64_t test_rdrdstress(ThreadCtx *ctx)
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    /* Split buffer into 4 regions to simulate SC/SD/DD access patterns.
-     * In practice userspace can't control physical bank/rank mapping, but
-     * rapid interleaved reads across distant regions forces the IMC to
-     * schedule tRDRD delays between them. */
+    /* Split buffer into 4 regions and read one word from each per step.
+     * Userspace can't control the physical bank/rank mapping, so this does
+     * not target tRDRD_SC/SD/DD: the result is dense random reads with
+     * about one activate per 1.45 reads (see the function comment). */
     size_t region = n / 4;
     if (region < 1024) { ctx->errors += err; return err; }
 
@@ -8743,7 +8752,7 @@ static const struct {
     { "DependentChain",  "Dependent read chain after scattered writes (serial latency)",    test_dependentchain,  NULL },
     { "PointerChase",    "Scattered writes, then independent random reads",                 test_pointerchase,    NULL },
     /* --- Strong measured values, each on its own mechanism --- */
-    { "TLBWalk",         "TLB thrash + page-walk IMC load (4K page stride)",                test_tlbwalk,         NULL },
+    { "TLBWalk",         "Sequential write, one scattered read per 4K page", test_tlbwalk,         NULL },
     { "AddrBitReverse",  "Bit-reversed scattered reads + read-for-write stores",            test_addrbitreverse,  NULL },
     { "SSOToggle",       "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssotoggle,       NULL },
     { "RMWStorm",        "Locked RMW on every word (read + write-back per line)",           test_rmwstorm,        NULL },

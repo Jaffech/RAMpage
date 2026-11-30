@@ -38,6 +38,15 @@ v0.12.0  -  Review der Tests 0-9
     je Line, kein Write-Combining).
   - Das Pixel-Logo aus v0.9.7 steht wieder ueber der Menue-Titelzeile; die
     Copyright-Zeile darunter bleibt.
+  - TLBWalk-Beschreibung und -Diagnose: kein Page-Walk-Test. Unter Linux
+    liegt der Puffer auf Huge Pages, es findet kein Page Walk statt; unter
+    Windows bleiben die Seitentabellen im Cache. Timings unveraendert.
+  - LLCEvict-Diagnose: tWTR war im Timing-Sweep nicht gestuetzt, der
+    Ursachentext nennt es nicht mehr; Timings bis zur Messung unveraendert.
+  - RMWStorm: die AND/OR-Phase setzt die Schluesselbits mit XOR statt OR
+    zurueck. Gleicher Sollwert, aber OR hat Fehler in diesen Bits verdeckt.
+  - DependentChain: das letzte Wort des Abschnitts liegt jetzt im
+    Fensterbereich (Spanne n - wn + 1 wie bei PointerChase, vorher n - wn).
 --------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------

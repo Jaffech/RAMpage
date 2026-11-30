@@ -154,10 +154,10 @@ verfügbaren Zähler sichtbar ist.
 | 2  | RdRdStress      | Zufalls-Reads über vier Regionen — Activate-lastig, tRCD / tRP / tRAS |
 | 3  | DependentChain  | Abhängige Lesekette nach gestreutem Schreibdurchgang — immer nur ein Read unterwegs |
 | 4  | PointerChase    | Gestreuter Schreibdurchgang, danach unabhängige Zufalls-Reads in permutierter Reihenfolge |
-| 5  | TLBWalk         | TLB-Thrashing + Page-Walk-IMC-Last — 4K-Page-Stride mit zufälliger Lesereihenfolge |
+| 5  | TLBWalk         | Sequentiell schreiben, dann je 4K-Seite ein Wort in Zufallsreihenfolge zurücklesen (kein Page-Walk-Test: der Puffer liegt auf Huge Pages) |
 | 6  | AddrBitReverse  | Bit-Reversal-Zugriffsfolge — gestreute Reads, danach gestreute Stores, die je einen DRAM-Read plus vollen Write kosten (höchste Activate-Rate der Suite) |
 | 7  | SSOToggle       | Worst-Case-Schaltmuster auf dem DQ-Bus — volle Umschaltrate, Vollhub-Stromsprung, Crosstalk-Opferleitung, Schachbrett |
-| 8  | RMWStorm        | Gelocktes Read-Modify-Write (XOR/ADD/AND/OR) auf jedem Wort, thread-lokal — am DRAM ein Read und ein Write-back je Line |
+| 8  | RMWStorm        | Gelocktes Read-Modify-Write (XOR/ADD/AND) auf jedem Wort, thread-lokal — am DRAM ein Read und ein Write-back je Line |
 | 9  | SubChannelPair  | Zwei verschränkte Zufallsdaten-Ströme je Thread über die beiden Hälften seines Abschnitts (trotz des Namens kein gezielter Sub-Channel-Test) |
 | 10 | WrWrStress      | Verschränkte Cross-Region-Writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
 | 11 | SameBankCycle   | Row-Konflikte innerhalb EINER Bank — tRP / tRAS / tRC auf **gemessenen** Same-Bank-Adressen |
@@ -283,12 +283,12 @@ Errors     : 0
 
 | #  | Test            | Wahrscheinliche Ursache | Timings | Voltages | Misc |
 |----|-----------------|--------------------------|---------|----------|------|
-| 0  | LLCEvict        | Write-Back-Timing-Problem | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
+| 0  | LLCEvict        | Datenkorruption bei Cache-Write-back + Zurücklesen unter hoher Buslast (kein einzelnes Timing isoliert) | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
 | 1  | PartialWrite    | Write→Read-Wechsel auf jeder Line (IMC führt den Teil-Store zusammen: Read + voller Write) | tWTR_L +2, tWTR_S +2, tWR +6 | VDD(Q) +0.02V | - |
 | 2  | RdRdStress      | Row-Activate/-Precharge unter dichten Zufalls-Reads | tRCD +2, tRP +2, tRAS +2 | - | - |
 | 3  | DependentChain  | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 4  | PointerChase    | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
-| 5  | TLBWalk         | Allgemeine Datenkorruption unter kombiniertem Page-Walk + Datenzugriff | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
+| 5  | TLBWalk         | Allgemeine Datenkorruption (sequentielles Schreiben, dünnes Zufalls-Zurücklesen) | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
 | 6  | AddrBitReverse  | Gestreute Reads + Bit-Reversal-gestreute Writes (Read + Write je Store, höchste Activate-Rate) | tCL +2 / tRCD +2; gegen die Activate-Rate tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
 | 7  | SSOToggle       | Signalintegrität — Umschaltrate, Stromsprung beim Schalten oder Übersprechen (das Log nennt das Muster: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
 | 8  | RMWStorm        | Read-Modify-Write auf derselben Line — Turnaround und Write-Recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |

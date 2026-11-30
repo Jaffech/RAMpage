@@ -37,6 +37,15 @@ v0.12.0  -  Review of tests 0-9
     the DRAM, no write combining).
   - The pixel logo from v0.9.7 is back above the menu title line; the
     copyright line below it stays.
+  - TLBWalk description and diagnosis: no page-walk test. On Linux the
+    buffer sits on huge pages, no page walk happens; on Windows the page
+    tables stay in the cache. Timings unchanged.
+  - LLCEvict diagnosis: tWTR was not backed by the timing sweep, the cause
+    text no longer names it; timings unchanged until measured.
+  - RMWStorm: the AND/OR phase sets the key bits again with XOR instead of
+    OR. Same expected value, but OR masked errors in those bits.
+  - DependentChain: the last word of the chunk is now part of the window
+    range (span n - wn + 1 as in PointerChase, was n - wn).
 --------------------------------------------------------------------------------
 v0.11.4  -  Aligned thread regions
 --------------------------------------------------------------------------------
