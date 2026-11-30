@@ -60,6 +60,9 @@ v0.12.0  -  Review der Tests 0-19
   - Testbeschreibungen von FalseShare (feste Arena von doppelter L3-Groesse,
     hohe Schreib-Wiederholrate) und FullRowConflict (die geratenen Abstaende
     treffen auf AM5 keine gleiche Bank) an das Gemessene angepasst.
+  - Ursachentext FullRowConflict: Datenfehler in gepaarten 4K-Seiten mit
+    inversen Mustern statt wiederholtem Zugriff auf dieselbe Bank (gemessen
+    0,0 % der Paare in gleicher Bank, anderer Row); Timings unveraendert.
   - Fix ProdCons: schlug das Anlegen der Thread-Tabellen fehl, gab der
     Fehlerpfad den Hauptpuffer frei.
 --------------------------------------------------------------------------------

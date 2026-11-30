@@ -300,7 +300,7 @@ Errors     : 0
 | 14 | HotRetain       | Retention bei voller Hitze — tREFI zu lang für die schwächsten Zellen | tREFI -5000, tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
 | 15 | ProdCons        | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 | 16 | CCDCross        | FCLK/IOD-Marginal — Coherency-Pfad über die CCD-Grenze instabil | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; UCLK=MCLK-Kopplung prüfen; PBO/CO zurücknehmen |
-| 17 | FullRowConflict | Möglicherweise Precharge/Activate-Zyklus zu kurz bei wiederholtem Zugriff auf dieselbe Bank (fällt selten allein aus) | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 17 | FullRowConflict | Datenfehler in gepaarten 4K-Seiten mit inversen Mustern (kein gemessener Bank-Konflikt; fällt selten allein aus) | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 18 | RandomData      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - |
 | 19 | PMICLoadStep    | Spannungseinbruch bei Lastsprüngen — Regler kann nicht folgen | - | VDD/VDDQ +0.02V | VDDIO leicht anheben; PMIC-Spannungssperre mancher Kits beachten |
 | 20 | RowHopping      | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
@@ -412,7 +412,9 @@ gekippt sind.
   Runden auf demselben gemessenen Bank-Set.
 - **Windows:** ohne Linux-typische Huge Pages gilt die Row-/Bank-Adjazenz-
   Annahme (`DRAM_ROW`), auf die FullRowConflict/RowHopping setzen, nicht so
-  zuverlässig wie unter Linux — Testtiefe ist ansonsten identisch. SameBankCycle
+  zuverlässig wie unter Linux — Testtiefe ist ansonsten identisch. (Auch unter
+  Linux treffen die geratenen Abstände von FullRowConflict auf dem gemessenen
+  AM5-Mapping nicht dieselbe Bank.) SameBankCycle
   (11), ActBurst (23) und QueueOverflow (25) sind davon nicht betroffen: sie
   messen, welche Adressen tatsächlich dieselbe Bank treffen
   (Row-Conflict-Latenzkanal), und arbeiten auf beiden Plattformen gleich.

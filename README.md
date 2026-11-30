@@ -287,7 +287,7 @@ Errors     : 0
 | 14 | HotRetain       | Retention at full heat — tREFI too long for the weakest cells | tREFI -5000, tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
 | 15 | ProdCons        | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 16 | CCDCross        | FCLK/IOD marginal — cross-CCD coherency path unstable | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO |
-| 17 | FullRowConflict | Possibly precharge/activate cycle too short under repeated same-bank access (rarely fails alone) | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
+| 17 | FullRowConflict | Data corruption in paired 4K pages with inverse patterns (no measured bank conflict; rarely fails alone) | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 18 | RandomData      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - |
 | 19 | PMICLoadStep    | Voltage droop under load transients — regulator cannot follow | - | VDD/VDDQ +0.02V | Raise VDDIO slightly; note the PMIC voltage lock on some kits |
 | 20 | RowHopping      | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
@@ -395,7 +395,9 @@ value read, so it says nothing about which bits flipped.
   measured bank set instead.
 - **Windows:** without Linux-style huge pages, the row/bank adjacency
   assumption (`DRAM_ROW`) that FullRowConflict/RowHopping rely on doesn't hold as
-  reliably as on Linux — test depth is otherwise identical. SameBankCycle (11),
+  reliably as on Linux — test depth is otherwise identical. (Even on Linux the
+  guessed distances of FullRowConflict do not land in the same bank on the
+  measured AM5 mapping.) SameBankCycle (11),
   ActBurst (23) and QueueOverflow (25) are unaffected: they measure which
   addresses actually share a bank (row-conflict latency channel) and work the
   same on both platforms.

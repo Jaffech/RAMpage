@@ -59,6 +59,9 @@ v0.12.0  -  Review of tests 0-19
   - Test descriptions of FalseShare (fixed arena of twice the L3, high
     write repetition rate) and FullRowConflict (the guessed distances hit
     no common bank on AM5) match what was measured.
+  - Cause text FullRowConflict: data corruption in paired 4K pages with
+    inverse patterns instead of repeated same-bank access (measured 0.0 %
+    of the pairs in the same bank, other row); timings unchanged.
   - Fix ProdCons: if allocating the thread tables failed, the error path
     freed the main buffer.
 --------------------------------------------------------------------------------

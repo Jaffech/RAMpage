@@ -2321,8 +2321,13 @@ static const DiagEntry DIAGNOSIS[] = {
     /* v0.11.0: cause weakened. In the timing sweep tRP -9, tRAS -13 and
      * tRC -18 each broke ~20 tests, FullRowConflict not among them (Apollo
      * system at tRP -4: one hit after 119 s). As the only failing test it
-     * still points at the row cycle, next to others it says little. */
-    { "FullRowConflict",    "Possibly precharge/activate cycle too short under repeated same-bank access (rarely fails alone)",
+     * still points at the row cycle, next to others it says little.
+     * v0.12.0: cause text without "same-bank access". On the measured AM5
+     * mapping no pair lands in the same bank in another row (0.0 %,
+     * review of tests 15-19); the test writes paired 4 KiB pages with
+     * inverse patterns and reads them back column-wise. The timing line
+     * stays until the sweep says more. */
+    { "FullRowConflict",    "Data corruption in paired 4K pages with inverse patterns (no measured bank conflict; rarely fails alone)",
                        "tRP/tRAS +1 and tRC +1/2",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     { "TLBWalk",    "General data corruption (sequential write, sparse random read-back)",
