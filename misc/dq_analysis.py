@@ -160,14 +160,14 @@ def place_errors(errors, threads, version):
     return placed, note
 
 
-# Names of logs written before the v0.10.7 renames, so that old and new logs
-# in one folder count the same test once.
+# Names of logs written before the v0.10.7 and v0.12.0 renames, so that old
+# and new logs in one folder count the same test once.
 LEGACY_NAMES = {
     "CacheEvict": "LLCEvict", "MaskWr": "PartialWrite",
     "RdRdStr": "RdRdStress", "DepChain": "DependentChain",
     "PtrChase": "PointerChase", "TLBStress": "TLBWalk",
-    "BitReversal": "AddrBitReverse", "WrWrStr": "WrWrStress",
-    "RowCycle": "SameBankCycle", "FAWStorm": "FourActWindow",
+    "BitReversal": "AddrBitReverse", "WrWrStr": "RandomRowMix",
+    "RowCycle": "SameBankCycle", "FAWStorm": "RowActSweep",
     "ShareStorm": "FalseShare", "RefreshStr": "REFIBoundary",
     "BankConfl": "FullRowConflict", "Random": "RandomData",
     "LoadStep": "PMICLoadStep", "RowCross": "RowHopping",
@@ -175,6 +175,8 @@ LEGACY_NAMES = {
     "ActStorm": "ActBurst", "HammerStorm": "QueueOverflow",
     "LLCThrash": "BidirectFabric", "BusTurn": "BusTurnaround",
     "FabChain": "SharedChain",
+    # v0.12.0
+    "WrWrStress": "RandomRowMix", "FourActWindow": "RowActSweep",
 }
 
 

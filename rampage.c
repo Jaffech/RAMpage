@@ -445,11 +445,6 @@ static void *ram_aligned_alloc(size_t alignment, size_t size)
     return _aligned_malloc(size, alignment);
 }
 
-static void ram_aligned_free(void *p)
-{
-    _aligned_free(p);
-}
-
 /* Windows consoles only support ANSI escape codes after an explicit opt-in
  * (Windows 10+). Without it the color codes show up as raw text.
  * On top of that: the output code page is NOT UTF-8 by default (usually
@@ -1000,11 +995,6 @@ static void *ram_aligned_alloc(size_t alignment, size_t size)
     return aligned_alloc(alignment, size);
 }
 
-static void ram_aligned_free(void *p)
-{
-    free(p);
-}
-
 static void ram_enable_ansi_console(void)
 {
     /* Linux terminals understand ANSI natively anyway, nothing to do. */
@@ -1284,11 +1274,13 @@ static int ram_build_l3_map(RamL3Map *m)
  * per individual window (which comes from spreading across passes). */
 #define STRESS_WINDOW_BYTES     (64UL * 1024 * 1024)
 
-/* WrWrStress needs a larger window than the row tests: the test lives on the
- * DISTANCE between its four regions (tWRWR_SC/SD/DD differ by whether two
- * consecutive writes hit the same sub-channel, the same DIMM or different
- * ones). With STRESS_WINDOW_BYTES the four regions would only be 16 MiB
- * apart, with 256 MiB they stay 64 MiB apart.
+/* RandomRowMix (WrWrStress until v0.12.0) keeps its 256 MiB window, four
+ * regions of 64 MiB. The old rationale -- the test lives on the DISTANCE
+ * between the regions (tWRWR_SC/SD/DD) -- does not hold: the channel is
+ * address bit 8 (UMC counters, review of tests 10-14, 15.11.2026), every
+ * region holds both channels in equal parts, and four stores into four
+ * regions look like four random stores into one at the bus. What the larger
+ * window changes against STRESS_WINDOW_BYTES is not measured, so it stays.
  * It is windowed at all because it was the only write test running
  * scattered (Feistel-permuted) over the WHOLE chunk: measured 56.7 s per
  * iteration at 2x32 GiB, so only 2 completed iterations per 120 s
@@ -1296,7 +1288,7 @@ static int ram_build_l3_map(RamL3Map *m)
  * nothing at all any more. With the window it is about 3 s per iteration,
  * and the repetition rate per row rises by roughly a factor of 19 (same
  * rationale as at STRESS_WINDOW_BYTES). */
-#define WRWR_WINDOW_BYTES       (256UL * 1024 * 1024)
+#define RANDOMROWMIX_WINDOW_BYTES (256UL * 1024 * 1024)
 
 /* -------------------------------------------------------------------------
  * ANSI colours
@@ -1759,7 +1751,7 @@ static int g_size_scale = 1;
  * boundary: every logged offset is relative to ctx->buf, and pin, lane,
  * beat and burst word decoded from it (print_dq_analysis(), dq_analysis.py)
  * were wrong for those threads; lines and rows of PartialWrite,
- * FullRowConflict, RowHopping, FourActWindow and BusTurnaround straddled
+ * FullRowConflict, RowHopping, RowActSweep and BusTurnaround straddled
  * the physical boundaries, and SSOFullSwing's lanes no longer switched in
  * the same beat. */
 static size_t thread_chunk_bytes(size_t bufsize, int nthreads)
@@ -2197,10 +2189,11 @@ static const DiagEntry DIAGNOSIS[] = {
      * hash the bank bits), and the fastest-changing bits sit above the 2 MiB
      * page and only pick a physical frame. What is the test's own is the
      * bit-reversed write pass: every 8-byte store misses the cache, one DRAM
-     * read plus one full write per store, the highest activate rate of the
-     * suite (16 threads: ~1.1 billion ACT/s in that phase). The timing line
-     * stays, it already targeted the activate rate. */
-    { "AddrBitReverse",  "Scattered reads + bit-reversed scattered writes (read + write per store, highest activate rate)",
+     * read plus one full write per store (16 threads: ~1.1 billion ACT/s in
+     * that phase; averaged over the test 825-855 million/s, second behind
+     * RandomRowMix). The timing line stays, it already targeted the
+     * activate rate. */
+    { "AddrBitReverse",  "Scattered reads + bit-reversed scattered writes (read + write per store, very high activate rate)",
                        "tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V",
                        "" },
@@ -2213,12 +2206,12 @@ static const DiagEntry DIAGNOSIS[] = {
     { "RMWStorm",     "Read-modify-write on the same line - turnaround and write recovery",
                        "tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2",
                        "VDD(Q) +0.02V", "" },
-    /* v0.9.3: the whole activate family (FourActWindow, FullRowConflict, RowHopping,
+    /* v0.9.3: the whole activate family (RowActSweep, FullRowConflict, RowHopping,
      * ActBurst, QueueOverflow, SameBankCycle) now carries the temperature hint.
      * Charge restore and sense-amp settling are temperature dependent on all
      * of them; previously only SameBankCycle said so.
      *
-     * v0.11.0: tRRD_S and tFAW moved to the end (here and in FourActWindow,
+     * v0.11.0: tRRD_S and tFAW moved to the end (here and in RowActSweep,
      * RowHopping, AddrBitReverse). In the timing sweep (Preset 50, 9800X3D,
      * 6000 MT/s) tRRD_S -3 and tFAW down to 8 never produced an error, while
      * tRRD_L -2 broke every test within seconds. QueueOverflow was the only
@@ -2261,7 +2254,11 @@ static const DiagEntry DIAGNOSIS[] = {
                        "",
                        "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
                        "FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO" },
-    { "FourActWindow",     "Row-activate rate too high - activate window violated",
+    /* v0.12.0: renamed from FourActWindow. 567 million ACT/s at 16 threads,
+     * 38 % of the bound from tRRD_S and tFAW: the activate window is never
+     * reached (review of tests 10-14). The cause names what the test does;
+     * the timing line stays until the sweep says more. */
+    { "RowActSweep",     "Row activate/precharge under a high activate rate (one line per row)",
                        "tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     /* v0.12.0: tCCDL_WR removed. The AM5 controller does not use the data
@@ -2310,7 +2307,15 @@ static const DiagEntry DIAGNOSIS[] = {
     { "RdRdStress",      "Row activate/precharge under dense random reads",
                        "tRCD +2, tRP +2, tRAS +2",
                        "", "" },
-    { "WrWrStress",      "Bus collision on tightly consecutive writes (sub-channel/rank switch)",
+    /* v0.12.0: renamed from WrWrStress. Not a write-write test: 72 % of the
+     * time random reads, every 8-byte store costs a DRAM read plus a full
+     * line write, 2.5 reads per write and the highest activate rate of the
+     * measured tests (1.1 billion/s at 16 threads, review of tests 10-14).
+     * In the timing sweep tWRWR_SCL went down to 1 without a hit, while the
+     * test fails at most settings that break anything (tCL -2 at +0.06 V:
+     * the only one). The cause names what the test does; the timing line
+     * stays until the sweep says more. */
+    { "RandomRowMix",      "Row activate/precharge under random reads and partial-line stores (highest activate rate)",
                        "tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4",
                        "", "" },
     /* v0.11.0: cause weakened. In the timing sweep tRP -9, tRAS -13 and
@@ -2446,8 +2451,8 @@ static void format_speed_de_csv(double gbps, char *out, size_t outsz)
  * asked, since a stored error stays stored whatever the bus does.
  *
  * Partial-line writes known so far: PartialWrite, RMWStorm, FalseShare, and
- * WrWrStress (8-byte cacheable stores). On a tester's 8700F the same fault came
- * out of WrWrStress once as 8/0/0 and once as 0/8/0 -- the RFO bake-in seen on
+ * RandomRowMix (8-byte cacheable stores). On a tester's 8700F the same fault came
+ * out of RandomRowMix once as 8/0/0 and once as 0/8/0 -- the RFO bake-in seen on
  * real hardware. LLCEvict writes whole lines, its "same wrong" is a stored
  * error. The other tests are not audited for this, so the result stays a
  * count and carries no verdict.
@@ -3713,7 +3718,7 @@ random_done:;
  *
  * Bandwidth is low by construction (1.8 GB/s against 5.2 GB/s of the old
  * Hammer): the verification area is deliberately small and targeted instead
- * of large and ineffective. As with FourActWindow and SameBankCycle the
+ * of large and ineffective. As with RowActSweep and SameBankCycle the
  * figure of merit is the activation rate, not GB/s.
  * ---------------------------------------------------------------------- */
 
@@ -5298,8 +5303,8 @@ pointerchase_done:;
  *    a line no longer in cache, one DRAM read plus one full write back, so
  *    each line is read and written eight times. 16 threads: ~600 M reads,
  *    450 M writes and 1.1 G activates per second in that phase, 22-27 % of
- *    the test time; averaged over the test still the highest activate rate
- *    of the suite (825 M/s against 650 M/s for LLCEvict).
+ *    the test time; averaged over the test 825 M/s against 650 M/s for
+ *    LLCEvict, second only to RandomRowMix (1.1 G/s, review of tests 10-14).
  *  - Only one eighth of every line read is checked, like RdRdStress and
  *    PointerChase. Iteration time grows linearly with the window, about
  *    12 s per GiB with 16 threads on the 9800X3D.
@@ -5718,11 +5723,10 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * INSIDE one bank.
  *
  * Distinction from the existing row tests:
- *   - FourActWindow drives the highest activation rate of the suite, but
- *     deliberately bank-parallel (ascending scan over many pages). That is
- *     exactly right for tFAW/tRRD_S/tRRD_L and exactly wrong for
- *     tRP/tRAS/tRC: a bank is only touched again once all the others have
- *     had their turn.
+ *   - RowActSweep drives a high activation rate, but deliberately
+ *     bank-parallel (ascending scan over many pages): a bank is only
+ *     touched again once all the others have had their turn, which is
+ *     wrong for tRP/tRAS/tRC.
  *   - FullRowConflict/RowHopping/Hammer assume the bank conflict via a guessed
  *     address distance (see the bankset_discover() comment for why that does
  *     not hold) and additionally write full 4 KiB rows -- 64 cache lines run
@@ -5733,6 +5737,17 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * therefore lie in the same bank and different rows -- every single one
  * forces precharge + activate.
  *
+ * Measured (review of tests 10-14, 15./16.11.2026, 9800X3D, UMC counters):
+ * single-threaded every further set line costs 28 ns against 14 ns for
+ * random lines -- the accesses really do queue at the bank. Up to one
+ * thread per core 31 ns per line; with 16 threads 86 ns, 123 million ACT/s
+ * and 42 % of the time in the search. The drop is not an SMT limit (8
+ * threads on 4 cores reach 95 % of 8 threads on 8 cores; 12 threads 139,
+ * 16 threads 125 million ACT/s), most likely the same per-channel bound as
+ * in ActBurst. The 255 million ACT/s and 62.8 ns of the old ranking
+ * (before v0.9.2, 32 lines per set, two thirds of them no real partners)
+ * were no tRC cycle.
+ *
  * Data pattern: neighboring set entries carry INVERSE patterns of each
  * other. That is the worst case for a tight tRP: after too short a
  * precharge the bitlines are still biased towards the row activated last,
@@ -5742,7 +5757,7 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  * same direction at the same time.
  *
  * The throughput is very low by construction (64 bytes per activation, plus
- * the measurement phase) -- expected and not a bug, as with FourActWindow.
+ * the measurement phase) -- expected and not a bug, as with RowActSweep.
  * ---------------------------------------------------------------------- */
 
 /* Read storm rounds per bank set found.
@@ -5854,7 +5869,7 @@ static uint64_t test_samebankcycle(ThreadCtx *ctx)
             }
             /* Evict all lines first, then read -- this way the next
              * activation is not queued behind a clflush (same rationale as
-             * in FourActWindow). */
+             * in RowActSweep). */
             for (int k = 0; k < nset; k++) _mm_clflush(set[k]);
             _mm_mfence();
 
@@ -5915,12 +5930,19 @@ samebankcycle_done:;
 }
 
 /* --- FullRowConflict ----------------------------------------------------------
- * Targeted accesses to the same DRAM bank from different rows.
- * Forces maximum tRC/tRAS load: every access requires a precharge of the old
- * row + an activate of the new row in the same bank.
- * Stresses tRC, tRAS, tRP under continuous conflict load.
- * Bank mapping: typically bits 13-15 of the physical address -> we use
- * multiples of the DRAM row size to land in the same bank on purpose.
+ * Pairs of 4 KiB pages at 8, 16, 32 or 64 pages distance (one distance per
+ * iteration): write page A, write page B with the inverse pattern, then
+ * flush the window and verify all pairs column-wise.
+ * Built to hit the same DRAM bank in a different row (tRC/tRAS/tRP), with
+ * the bank bits guessed as "typically bits 13-15". Measured against the
+ * AM5 mapping (review of tests 15-19, 15.11.2026, 9800X3D, 2x16 GiB 1Rx8):
+ * a 4 KiB page spreads over 8 banks; distance 8 (address bit 15) always
+ * lands in another bank, 16/32/64 (bits 16-18, column bits) in 53-86 % of
+ * the pairs in the same bank AND the same row, otherwise another bank.
+ * "Same bank, other row" occurs in 0.0 % of the pairs; the counters show
+ * 0.07-0.11 activates per pair round against 2.05 for a real partner. Only
+ * pages whose number is a multiple of 8 are touched (87.5 % of the window
+ * never), and 73 % of the time goes into the window flush.
  *
  * Important for context: this bank conflict is GUESSED, not measured -- why
  * the guessed distance only hits statistically without huge pages and under
@@ -6038,9 +6060,11 @@ static uint64_t test_fullrowconflict(ThreadCtx *ctx)
          * amps had settled) therefore had only 1/64 of the opportunities to
          * make it into a comparison at all.
          *
-         * In column order every single access is a row miss: the outer loop
-         * runs over the cache line position within the row, the inner one
-         * over the rows. The volume read and the bytes checked are
+         * In column order the outer loop runs over the cache line position
+         * within the row, the inner one over the rows. Measured that is
+         * 0.15-0.58 activates per line read, not "every access a row miss",
+         * but seven to ten times the 0.02-0.06 of the row-wise order (review
+         * of tests 15-19). The volume read and the bytes checked are
          * identical, only the order changes. The distance between two
          * consecutive accesses is at least stride_rows * DRAM_ROW
          * (>= 32 KiB), so outside any prefetch range. */
@@ -6100,8 +6124,9 @@ fullrowconflict_done:;
     return err;
 }
 
-/* --- FourActWindow --------------------------------------------------------------
- * Maximum activation rate instead of maximum data traffic.
+/* --- RowActSweep (FourActWindow until v0.12.0) -----------------------------
+ * Activation rate instead of data traffic: one line per row, flushed and
+ * read back, sweeping the window with rotating strides.
  *
  * Distinction from the existing row tests: RowHopping and FullRowConflict each write
  * FULL 4 KiB rows. Both are therefore dominated by data traffic - 4096 bytes
@@ -6112,12 +6137,18 @@ fullrowconflict_done:;
  * than in RowHopping.
  *
  * What this hits:
- *   - tFAW: the window in which at most four activations may lie. Only
- *     reachable at all with a high ACT rate.
- *   - tRRD_S/tRRD_L: minimum distance between two activations.
- *   - Power delivery: every activate draws a pulse from VPP/VDD. A high ACT
- *     rate is the most current-spiky operating state DRAM knows -
- *     considerably more impulsive than a sustained write load.
+ *   - Row activate/precharge at a high rate: every read of the storm opens
+ *     a row. In the timing sweep it fails at tRAS -13, tRRD_L -2 and
+ *     tRCD -3 after about 1 s.
+ *   - Power delivery: every activate draws a pulse from VPP/VDD.
+ *
+ * Measured (review of tests 10-14, 15.11.2026, 16 threads, UMC counters):
+ * 567 million ACT/s, 1.24 CAS per ACT, bus 47 %; time split setup 10 %,
+ * clflush 22 %, read storm 68 %. That is 38 % of the bound from tRRD_S and
+ * tFAW -- the four-activate window is never reached (tFAW down to 8 left
+ * the test clean in the sweep), and it is not the highest rate of the
+ * suite either (RandomRowMix 1096, AddrBitReverse 855, RdRdStress 817
+ * million/s). Hence the name since v0.12.0.
  *
  * The order of the rows runs over rotating strides (1-16 rows) to hit
  * different bank/bank group combinations. As already with
@@ -6127,8 +6158,8 @@ fullrowconflict_done:;
  * strides used therefore deliberately stay below 2 MiB; the hit accuracy is
  * statistical, not exact, as with the other row tests.
  *
- * The ACT storm is repeated FAW_ROUNDS times per iteration so that the
- * one-off write setup does not dominate the runtime. Within a round all
+ * The ACT storm is repeated ROWACTSWEEP_ROUNDS times per iteration so that
+ * the one-off write setup does not dominate the runtime. Within a round all
  * target lines are flushed first and read afterwards (not alternating
  * flush/read): this way the next row activation is not queued behind a
  * clflush, and several ACTs are in flight at the same time.
@@ -6137,12 +6168,12 @@ fullrowconflict_done:;
  * expected and not a bug, as with ActBurst.
  * ---------------------------------------------------------------------- */
 
-#define FAW_ROUNDS 4   /* ACT storm repetitions per write setup */
+#define ROWACTSWEEP_ROUNDS 4   /* ACT storm repetitions per write setup */
 
-static const size_t faw_strides[] = { 1, 2, 4, 8, 16 };  /* in DRAM_ROW */
-#define FAW_N_STRIDES ((int)(sizeof(faw_strides)/sizeof(faw_strides[0])))
+static const size_t rowactsweep_strides[] = { 1, 2, 4, 8, 16 };  /* in DRAM_ROW */
+#define ROWACTSWEEP_N_STRIDES ((int)(sizeof(rowactsweep_strides)/sizeof(rowactsweep_strides[0])))
 
-static inline uint64_t faw_word(uint64_t key, size_t row, size_t word)
+static inline uint64_t rowactsweep_word(uint64_t key, size_t row, size_t word)
 {
     uint64_t x = key ^ ((uint64_t)row * 0x9E3779B97F4A7C15ULL)
                      ^ ((uint64_t)word * 0xC2B2AE3D27D4EB4FULL);
@@ -6151,7 +6182,7 @@ static inline uint64_t faw_word(uint64_t key, size_t row, size_t word)
     return x;
 }
 
-static uint64_t test_fouractwindow(ThreadCtx *ctx)
+static uint64_t test_rowactsweep(ThreadCtx *ctx)
 {
     size_t win_off, win_size;
     CoverWalk cw;
@@ -6168,7 +6199,7 @@ static uint64_t test_fouractwindow(ThreadCtx *ctx)
     do {
         if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off))
             wbuf = ctx->buf + win_off;
-        size_t   stride = faw_strides[iter % FAW_N_STRIDES];
+        size_t   stride = rowactsweep_strides[iter % ROWACTSWEEP_N_STRIDES];
         /* The column position within the row rotates along, so that not
          * always the same cache line of every row is tested. */
         size_t   col    = (size_t)(iter % COLS_PER_ROW) * CACHE_LINE;
@@ -6182,16 +6213,16 @@ static uint64_t test_fouractwindow(ThreadCtx *ctx)
             if ((r & 0xFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto fouractwindow_done;
+                goto rowactsweep_done;
             }
             uint64_t *line = (uint64_t *)(wbuf + r * DRAM_ROW + col);
             for (size_t w = 0; w < CL_WORDS; w++)
-                line[w] = faw_word(key, r, w);
+                line[w] = rowactsweep_word(key, r, w);
             bytes_iter += CACHE_LINE;
         }
 
         /* --- ACT storm -------------------------------------------------- */
-        for (int round = 0; round < FAW_ROUNDS && !g_stop; round++) {
+        for (int round = 0; round < ROWACTSWEEP_ROUNDS && !g_stop; round++) {
             /* Evict all target lines first: after that every read access
              * below is guaranteed to be a real DRAM access with a row
              * activate. */
@@ -6199,7 +6230,7 @@ static uint64_t test_fouractwindow(ThreadCtx *ctx)
                 if ((r & 0xFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto fouractwindow_done;
+                    goto rowactsweep_done;
                 }
                 _mm_clflush(wbuf + r * DRAM_ROW + col);
             }
@@ -6213,15 +6244,15 @@ static uint64_t test_fouractwindow(ThreadCtx *ctx)
                 if ((r & 0xFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto fouractwindow_done;
+                    goto rowactsweep_done;
                 }
                 volatile uint64_t *line =
                     (volatile uint64_t *)(wbuf + r * DRAM_ROW + col);
                 for (size_t w = 0; w < CL_WORDS; w++) {
-                    uint64_t exp = faw_word(key, r, w);
+                    uint64_t exp = rowactsweep_word(key, r, w);
                     uint64_t got = line[w];
                     if (got != exp) {
-                        log_error(ctx->thread_id, "FourActWindow",
+                        log_error(ctx->thread_id, "RowActSweep",
                                   (uint64_t)(win_off + r * DRAM_ROW + col + w * 8),
                                   exp, got,
                                   &line[w]);
@@ -6236,7 +6267,7 @@ static uint64_t test_fouractwindow(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-fouractwindow_done:;
+rowactsweep_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
@@ -6357,7 +6388,7 @@ tlbwalk_done:;
  * read phases are completely separate per iteration (first a complete NT
  * store pass over the whole chunk, only then the read verify pass) - tWTR
  * needs a tight, immediate write-to-read turnaround on the same row, which
- * this test does not produce this way (see BusTurnaround/RdRdStress/WrWrStress for real
+ * this test does not produce this way (see BusTurnaround/RdRdStress/RandomRowMix for real
  * bus timing tests).
  * ---------------------------------------------------------------------- */
 static uint64_t test_writeflood(ThreadCtx *ctx)
@@ -6715,6 +6746,13 @@ ssotoggle_done:;
  *
  * The throughput is about half of SSOToggle by construction (50% duty cycle)
  * - that is expected and not a bug.
+ *
+ * Verification density: within one load phase a thread writes its window
+ * a good five times over; only the last pass is verified, the earlier four
+ * fifths are checked by nobody (review of tests 15-19, 15.11.2026). The
+ * period index hangs on iter, so the threads drift apart over a run (all
+ * writers on the same period: 81 % of the time in the first third, 13 % in
+ * the last).
  * ---------------------------------------------------------------------- */
 
 /* Half a period = burst duration. The lower bound of 50us is deliberately
@@ -7281,22 +7319,34 @@ rdrdstress_done:;
     return err;
 }
 
-/* --- WrWrStress ------------------------------------------------------------
- * Stresses tWRWR_SC (same chip), tWRWR_SD (same DIMM), tWRWR_DD (diff DIMM).
- * Analogous to RdRdStress, but for write-to-write scheduling delays.
- * tWRWR values that are too tight lead to write bus collisions: two writes
- * land on the bus at the same time and overlap - the classic symptom is
- * errors that only appear with parallel write accesses.
- * Strategy: rapid interleaved writes into 4 regions, then verify.
+/* --- RandomRowMix (WrWrStress until v0.12.0) ------------------------------
+ * Per step one random index, one 8-byte store into each of four 64 MiB
+ * regions (Feistel order); then flush and verify every word in another
+ * random order; the same again with inverted data.
+ *
+ * Built as a tWRWR_SC/SD/DD test, measured as something else (review of
+ * tests 10-14, 15.11.2026, 16 threads, UMC counters):
+ *   - Every cacheable 8-byte store misses: one DRAM read plus one full line
+ *     write. Per step 4.9 reads and 2.0 writes, 2.5 reads per write; 72 %
+ *     of the time is the random verify pass. Dense back-to-back writes are
+ *     rarer here than in most other tests.
+ *   - 1096 million ACT/s at 1.03 CAS per ACT, bus 76 %: the highest
+ *     activate rate of the measured tests -- nearly every access opens a
+ *     new row.
+ *   - The distance between the regions has no effect on the channel
+ *     (address bit 8), see RANDOMROWMIX_WINDOW_BYTES. tWRWR_SCL went down to
+ *     1 in the timing sweep without a hit.
+ *   - The throughput display counts 32 bytes per step, the bus moves about
+ *     442 -- per-TB comparisons with other tests are a counting artifact.
  * ---------------------------------------------------------------------- */
-static uint64_t test_wrwrstress(ThreadCtx *ctx)
+static uint64_t test_randomrowmix(ThreadCtx *ctx)
 {
-    /* A window instead of the whole chunk, see WRWR_WINDOW_BYTES. The access
-     * pattern, the region split and the verification stay unchanged - only
+    /* A window instead of the whole chunk, see RANDOMROWMIX_WINDOW_BYTES.
+     * The access pattern, the region split and the verification stay unchanged - only
      * the region they run over shrinks. */
     size_t win_off, win_size;
     CoverWalk cw;
-    stress_window_begin(ctx, &cw, WRWR_WINDOW_BYTES, &win_off, &win_size);
+    stress_window_begin(ctx, &cw, RANDOMROWMIX_WINDOW_BYTES, &win_off, &win_size);
     uint64_t *p   = (uint64_t *)(ctx->buf + win_off);
     size_t    n   = win_size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
@@ -7341,7 +7391,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto wrwrstress_done;
+                goto randomrowmix_done;
             }
             size_t idx = (size_t)feistel_permute(i, permkey1, half_bits, region);
             *(volatile uint64_t *)(r0 + idx) = (uint64_t)idx ^ key;
@@ -7361,7 +7411,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto wrwrstress_done;
+                goto randomrowmix_done;
             }
             size_t idx = (size_t)feistel_permute(i, permkey2, half_bits, region);
             uint64_t e0 = (uint64_t)idx ^ key;
@@ -7374,10 +7424,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
             uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
             uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-            if (g0 != e0) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
+            if (g0 != e0) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+            if (g1 != e1) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+            if (g2 != e2) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+            if (g3 != e3) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
             bytes_iter += 4 * sizeof(uint64_t);
         }
 
@@ -7389,7 +7439,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto wrwrstress_done;
+                    goto randomrowmix_done;
                 }
                 size_t idx = (size_t)feistel_permute(i, permkey3, half_bits, region);
                 *(volatile uint64_t *)(r0 + idx) = ~((uint64_t)idx ^ key);
@@ -7406,7 +7456,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                     deadline_passed(&ctx->deadline)) {
                     __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto wrwrstress_done;
+                    goto randomrowmix_done;
                 }
                 size_t idx = (size_t)feistel_permute(i, permkey4, half_bits, region);
                 uint64_t e0 = ~((uint64_t)idx ^ key);
@@ -7419,10 +7469,10 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
                 uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
                 uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
 
-                if (g0 != e0) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
-                if (g1 != e1) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
-                if (g2 != e2) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
-                if (g3 != e3) { log_error(ctx->thread_id, "WrWrStress", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
+                if (g0 != e0) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + idx*8), e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
+                if (g1 != e1) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + (region+idx)*8), e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
+                if (g2 != e2) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + (region*2+idx)*8), e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
+                if (g3 != e3) { log_error(ctx->thread_id, "RandomRowMix", (uint64_t)(win_off + (region*3+idx)*8), e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
                 bytes_iter += 4 * sizeof(uint64_t);
             }
         }
@@ -7431,7 +7481,7 @@ static uint64_t test_wrwrstress(ThreadCtx *ctx)
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-wrwrstress_done:;
+randomrowmix_done:;
     cover_end(ctx, &cw, iter);
 
     ctx->errors += err;
@@ -7668,14 +7718,14 @@ static void *pc_worker(void *arg)
 {
     /* C-11: deliberately WITHOUT an additional mid-loop deadline check inside
      * the for loops below. Unlike in the other tests, the loop length here
-     * does NOT depend on ctx->size/RAM% but is fixed at ns = g_pc_nslots =
-     * 64K slots (4 MiB) (see test_prodcons()). A full traversal therefore
-     * structurally takes only a few hundred microseconds, so the overshoot
+     * does NOT depend on ctx->size/RAM% but on ns = g_pc_nslots, the 2x L3
+     * arena (see test_prodcons(); 3.1 million slots on a 96 MiB L3). A full
+     * traversal takes 54-56 ms there (measured 15.11.2026), so the overshoot
      * risk (double-digit seconds with AddrBitReverse/RMWStorm on a large chunk)
      * does not exist here in the first place. The deadline is already
      * enforced by the driver test_prodcons() via a 50ms poll (g_pc_running),
      * which limits the maximum overshoot to one slot traversal + 50ms -
-     * uncritical. */
+     * uncritical (all threads were done 0.03 s after the stop signal). */
     PCThreadArg *a = (PCThreadArg *)arg;
     uint64_t err   = 0;
     /* v0.7.3: a global key instead of one derived per thread -- see the
@@ -7837,7 +7887,11 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
     PCThreadArg *args      = calloc(npc, sizeof(PCThreadArg));
     pthread_t   *tids      = calloc(npc, sizeof(pthread_t));
     if (!args || !tids || !cpu_order) {
-        ram_aligned_free(slots); free(args); free(tids); free(cpu_order);
+        /* slots is g_buf, not an allocation of its own -- never free it. */
+        free(args); free(tids); free(cpu_order);
+        g_pc_running = 0;
+        g_pc_slots   = NULL;
+        g_pc_nslots  = 0;
         return err;
     }
     int norder = ram_build_cpu_order(cpu_order, npc);
@@ -8501,6 +8555,16 @@ bidirectfabric_done:;
  * (every store needs the line exclusively, regardless of whether the content
  * changes), but it makes the verification independent of how many rounds a
  * block managed before the deadline exit.
+ *
+ * Measured on a single-CCD CPU (review of tests 10-14, 15.11.2026, 9800X3D,
+ * 16 threads, UMC counters): the threads of a group run apart after the
+ * first iteration -- thread 0 was alone in its block 57 % of the time, on
+ * average 1.6 of 8 threads shared a block, and sharing costs only 16 % per
+ * store. At the bus it is a DRAM test: 421 million reads and 229 million
+ * writes per second (bus 44 %) on the same fixed arena at the start of the
+ * buffer (192 MiB here), every line of it written back to DRAM ~73 times a
+ * second -- about 25x RandomData. No other test rewrites the same cells
+ * that often. Nothing is measured for multi-CCD CPUs.
  * ---------------------------------------------------------------------- */
 
 #define SHARE_LANES          8      /* 8-byte words per 64-byte cache line       */
@@ -8759,20 +8823,22 @@ static const struct {
     { "SubChannelPair",  "Two interleaved random-data streams per thread",                  test_subchannelpair,  NULL },
     /* --- Row and write load: high activation rates, but a mechanism
      * several tests share --- */
-    { "WrWrStress",      "Interleaved cross-region writes (tWRWR_SC/SD/DD)",                test_wrwrstress,      NULL },
+    { "RandomRowMix",    "Random reads + scattered 8-byte stores (highest activate rate)",  test_randomrowmix,    NULL },
     /* --- Measured in only after the fact (v0.8.8 appended it at 29 because
-     * no measurement existed yet, v0.9.1 sorted it in): 255 million row
-     * activations/s and 62.8 ns per access and thread on the 9800X3D at
-     * 6000 MT/s -- a full tRC cycle, the accesses really do serialize at the
-     * bank. Second on the activation axis behind FourActWindow, which drives more
-     * of them (589 million/s) but bank-PARALLEL. Coverage uniqueness 1.0:
-     * the only test of the suite producing row conflicts INSIDE one bank
-     * (tRP/tRAS/tRC), which is what lifts it past FourActWindow here. --- */
+     * no measurement existed yet, v0.9.1 sorted it in): ranked at 255
+     * million row activations/s and 62.8 ns per access and thread on the
+     * 9800X3D at 6000 MT/s, second on the activation axis behind
+     * RowActSweep (589 million/s, bank-PARALLEL). Those figures predate the
+     * v0.9.2 search and were no tRC cycle; measured again on 15.11.2026:
+     * 28 ns per set line single-threaded, 123 million ACT/s at 16 threads
+     * (see test_samebankcycle()). Coverage uniqueness 1.0: the only test of
+     * the suite producing row conflicts INSIDE one bank (tRP/tRAS/tRC),
+     * which is what lifts it past RowActSweep here. --- */
     { "SameBankCycle",   "Same-bank row-conflict cycling (tRP/tRAS/tRC, measured banks)",   test_samebankcycle,   NULL },
-    { "FourActWindow",   "Maximum row-activate rate (tFAW / tRRD, VPP current)",            test_fouractwindow,   NULL },
+    { "RowActSweep",     "One line per row, flushed + read back (activate rate, VPP)",      test_rowactsweep,     NULL },
     /* --- Secures the requirements for Quick & Dirty: two FCLK tests
      * (FalseShare here, BidirectFabric at 26) and one tREFI test --- */
-    { "FalseShare",      "False-sharing storm — MESI invalidation cascade (FCLK)",          test_falseshare,      NULL },
+    { "FalseShare",      "False sharing on a fixed 2x L3 arena (high DRAM rewrite rate)",   test_falseshare,      NULL },
     { "HotRetain",       "Retention at full heat (solid patterns, rest > tREFW)",           test_hotretain,       NULL },
     { "ProdCons",        "Producer/Consumer coherency storm — Fabric invalidation",         test_prodcons,        NULL },
     /* ===== ProdCons is where the Quick & Dirty range used to end (0-14).
@@ -8781,7 +8847,7 @@ static const struct {
      * run_interactive_menu(). Neither ProdCons nor SameBankCycle is part of it. ===== */
     { "CCDCross",        "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",         test_ccdcross,        ccdcross_avail },
     /* --- Midfield --- */
-    { "FullRowConflict", "DRAM bank-conflict stress (tRC/tRAS/tRP under conflict)",         test_fullrowconflict, NULL },
+    { "FullRowConflict", "Paired 4K rows, inverse patterns (guessed bank distances)",       test_fullrowconflict, NULL },
     { "RandomData",      "Pseudo-random data (new seed each iter)",                         test_randomdata,      NULL },
     { "PMICLoadStep",    "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)",   test_pmicloadstep,    NULL },
     { "RowHopping",      "Cross-row activate stress (tRAS / tRC / tRRD)",                   test_rowhopping,      NULL },
@@ -8816,7 +8882,7 @@ static int test_is_size_scaled(int ti)
     TestFn f = TESTS[ti].fn;
     return f == test_partialwrite   || f == test_dependentchain   ||
            f == test_pointerchase    || f == test_addrbitreverse ||
-           f == test_wrwrstress  || f == test_fouractwindow   ||
+           f == test_randomrowmix  || f == test_rowactsweep   ||
            f == test_fullrowconflict ||
            f == test_pmicloadstep    || f == test_rowhopping   ||
            f == test_actburst    || f == test_rdrdstress;
@@ -8884,9 +8950,9 @@ static const int QD_ORDER[] = {
     26,  /* BidirectFabric   49 % */
     21,  /* WriteFlood  36 % */
      8,  /* RMWStorm    31 % */
-    10,  /* WrWrStress     30 % */
+    10,  /* RandomRowMix 30 % (as WrWrStress) */
      9,  /* SubChannelPair     26 % */
-    12,  /* FourActWindow    26 % */
+    12,  /* RowActSweep  26 % (as FourActWindow) */
     13,  /* FalseShare  26 % */
      0,  /* LLCEvict  21 % */
      6,  /* AddrBitReverse 19 % */
@@ -9637,7 +9703,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * from those to 55 GiB):
                  * - Full sweep tests cover the chunk completely per iteration
                  *   anyway, FalseShare works in a fixed arena.
-                 * - The window tests (PartialWrite, FourActWindow, WrWrStress)
+                 * - The window tests (PartialWrite, RowActSweep, RandomRowMix)
                  *   gain a second window placement with the second pass. That
                  *   only takes effect, however, since the placement is
                  *   determined via mix64(seed) instead of seed % span (see
@@ -9652,7 +9718,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  *   gets aborted.
                  * The only thing against it is that every pass costs one
                  * started, unverified final iteration. At 2x32 GiB that
-                 * measurably affects only AddrBitReverse and WrWrStress and changes
+                 * measurably affects only AddrBitReverse and RandomRowMix and changes
                  * exactly one completed iteration over the whole run. */
         {
             *mem_pct   = DEFAULT_MEM_PERCENT;
@@ -9675,7 +9741,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                  * runtime 1.2 h shorter at the same time. The lower bound for
                  * test_secs is around 122 s (below that AddrBitReverse, with 24 s
                  * per iteration, falls under a fifth of the window); this
-                 * only became possible once WrWrStress was windowed, before that
+                 * only became possible once RandomRowMix was windowed, before that
                  * the bound was 283 s.
                  * DEFAULT_PASSES/DEFAULT_TEST_SECS carry these values because
                  * the start configuration of the menu is exactly this preset

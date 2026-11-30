@@ -152,8 +152,8 @@ static void test_families(void)
 static void test_presets(void)
 {
     static const char *const qd_want[] = {
-        "BidirectFabric", "WriteFlood", "RMWStorm", "WrWrStress",
-        "SubChannelPair", "FourActWindow", "FalseShare", "LLCEvict",
+        "BidirectFabric", "WriteFlood", "RMWStorm", "RandomRowMix",
+        "SubChannelPair", "RowActSweep", "FalseShare", "LLCEvict",
         "AddrBitReverse", "HotRetain", "DependentChain", "RdRdStress",
         "SSOToggle", "PointerChase", "PartialWrite", NULL
     };
@@ -166,7 +166,7 @@ static void test_presets(void)
     };
     static const char *const scaled_want[] = {
         "PartialWrite", "DependentChain", "PointerChase", "AddrBitReverse",
-        "WrWrStress", "FourActWindow", "FullRowConflict", "PMICLoadStep",
+        "RandomRowMix", "RowActSweep", "FullRowConflict", "PMICLoadStep",
         "RowHopping", "ActBurst", "RdRdStress", NULL
     };
 

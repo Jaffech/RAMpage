@@ -3,7 +3,7 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.12.0  -  Review der Tests 0-9
+v0.12.0  -  Review der Tests 0-19
 --------------------------------------------------------------------------------
   - Diagnose PartialWrite: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR gestrichen.
     Der AM5-Controller nutzt die Datenmaske nicht: je Teil-NT-Store ein
@@ -28,7 +28,7 @@ v0.12.0  -  Review der Tests 0-9
     AM5 (Zen 4 wie Zen 5) waehlt Bit 8 den Kanal, je Kanal war so die
     Haelfte der 32 Leitungen nie Opfer.
   - Diagnose AddrBitReverse: Ursache ist die gestreute Schreibphase (Read +
-    Write je Store, hoechste Activate-Rate der Suite). "Dual-Channel-
+    Write je Store, sehr hohe Activate-Rate). "Dual-Channel-
     Interleave" war nicht belegt; Timings unveraendert.
   - Diagnose SubChannelPair: allgemeine Datenkorruption unter zwei
     Zufallsdaten-Stroemen. Der Test hat keinen Sub-Channel-Bezug, am Bus
@@ -47,6 +47,21 @@ v0.12.0  -  Review der Tests 0-9
     zurueck. Gleicher Sollwert, aber OR hat Fehler in diesen Bits verdeckt.
   - DependentChain: das letzte Wort des Abschnitts liegt jetzt im
     Fensterbereich (Spanne n - wn + 1 wie bei PointerChase, vorher n - wn).
+  - Umbenannt: WrWrStress heisst RandomRowMix, FourActWindow heisst
+    RowActSweep. Indizes unveraendert; Log und CSV fuehren die neuen Namen,
+    dq_analysis.py ordnet die alten zu.
+  - RandomRowMix ist kein Write-Write-Test: 72 % der Zeit Zufalls-Reads,
+    jeder 8-Byte-Store kostet einen DRAM-Read plus vollen Write, hoechste
+    Activate-Rate der gemessenen Tests (UMC-Zaehler). Beschreibung und
+    Ursachentext angepasst, Timings unveraendert.
+  - RowActSweep erreicht tFAW nicht (38 % der Grenze aus tRRD_S und tFAW)
+    und hat nicht die hoechste Activate-Rate der Suite. Beschreibung und
+    Ursachentext angepasst, Timings unveraendert.
+  - Testbeschreibungen von FalseShare (feste Arena von doppelter L3-Groesse,
+    hohe Schreib-Wiederholrate) und FullRowConflict (die geratenen Abstaende
+    treffen auf AM5 keine gleiche Bank) an das Gemessene angepasst.
+  - Fix ProdCons: schlug das Anlegen der Thread-Tabellen fehl, gab der
+    Fehlerpfad den Hauptpuffer frei.
 --------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------

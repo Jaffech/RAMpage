@@ -3,7 +3,7 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.12.0  -  Review of tests 0-9
+v0.12.0  -  Review of tests 0-19
 --------------------------------------------------------------------------------
   - PartialWrite diagnosis: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR removed.
     The AM5 controller does not use the data mask: one CAS read plus one
@@ -27,7 +27,7 @@ v0.12.0  -  Review of tests 0-9
     (Zen 4 and Zen 5) bit 8 selects the channel, so on each channel half
     of the 32 lines were never a victim.
   - AddrBitReverse diagnosis: the cause is the scattered write pass (read +
-    write per store, highest activate rate of the suite). "Dual-channel
+    write per store, very high activate rate). "Dual-channel
     interleave" was not backed; timings unchanged.
   - SubChannelPair diagnosis: general data corruption under two random-data
     streams. The test has no sub-channel targeting and looks like RandomData
@@ -46,6 +46,21 @@ v0.12.0  -  Review of tests 0-9
     OR. Same expected value, but OR masked errors in those bits.
   - DependentChain: the last word of the chunk is now part of the window
     range (span n - wn + 1 as in PointerChase, was n - wn).
+  - Renamed: WrWrStress is now RandomRowMix, FourActWindow is now
+    RowActSweep. Indices unchanged; log and CSV carry the new names,
+    dq_analysis.py maps the old ones.
+  - RandomRowMix is not a write-write test: 72 % of the time random reads,
+    every 8-byte store costs a DRAM read plus a full write, the highest
+    activate rate of the measured tests (UMC counters). Description and
+    cause text adjusted, timings unchanged.
+  - RowActSweep does not reach tFAW (38 % of the bound from tRRD_S and
+    tFAW) and does not have the highest activate rate of the suite.
+    Description and cause text adjusted, timings unchanged.
+  - Test descriptions of FalseShare (fixed arena of twice the L3, high
+    write repetition rate) and FullRowConflict (the guessed distances hit
+    no common bank on AM5) match what was measured.
+  - Fix ProdCons: if allocating the thread tables failed, the error path
+    freed the main buffer.
 --------------------------------------------------------------------------------
 v0.11.4  -  Aligned thread regions
 --------------------------------------------------------------------------------

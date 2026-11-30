@@ -89,10 +89,10 @@ The menu line shows which path is active.
 
 `[10]` toggles full coverage mode (off by default, works with any preset).
 Eleven tests only work on one window of their buffer per invocation (64 MiB;
-WrWrStress 256 MiB, DependentChain and PointerChase 512 MiB, AddrBitReverse
+RandomRowMix 256 MiB, DependentChain and PointerChase 512 MiB, AddrBitReverse
 the largest power-of-two block that fits, 2 GiB at 3.4 GiB per thread):
-ActBurst, RowHopping, FullRowConflict, FourActWindow, PMICLoadStep,
-PartialWrite, WrWrStress, DependentChain, PointerChase, AddrBitReverse and QueueOverflow (see *Fixed
+ActBurst, RowHopping, FullRowConflict, RowActSweep, PMICLoadStep,
+PartialWrite, RandomRowMix, DependentChain, PointerChase, AddrBitReverse and QueueOverflow (see *Fixed
 stress windows* below). Normally such a test stays on one window per
 invocation and reaches the rest of the buffer only through further passes —
 about 10 % per 64 MiB test after an Overnight run. With the mode on, the window
@@ -149,18 +149,18 @@ justify because their stress is not visible to any available counter.
 | 3  | DependentChain  | Dependent read chain after a scattered write pass — one read in flight at a time |
 | 4  | PointerChase    | Scattered write pass, then independent random reads in permuted order |
 | 5  | TLBWalk         | Sequential write, then one word per 4K page read back in random order (no page-walk test: the buffer sits on huge pages) |
-| 6  | AddrBitReverse  | Bit-reversed access order — scattered reads, then scattered stores that each cost a DRAM read plus a full write (highest activate rate of the suite) |
+| 6  | AddrBitReverse  | Bit-reversed access order — scattered reads, then scattered stores that each cost a DRAM read plus a full write (very high activate rate) |
 | 7  | SSOToggle       | Worst-case DQ switching patterns — full toggle rate, full-swing current step, crosstalk victim lane, checkerboard |
 | 8  | RMWStorm        | Locked read-modify-write (XOR/ADD/AND) on every word, thread-local — at the DRAM one read and one write-back per line |
 | 9  | SubChannelPair  | Two interleaved random-data streams per thread over the two halves of its chunk (no sub-channel targeting despite the name) |
-| 10 | WrWrStress      | Interleaved cross-region writes — tWRWR_SC / tWRWR_SD / tWRWR_DD |
+| 10 | RandomRowMix    | Random reads plus scattered 8-byte stores (each a DRAM read plus a full write) over four regions — the highest activate rate of the suite (WrWrStress until v0.12.0) |
 | 11 | SameBankCycle   | Row-conflict cycling within a single bank — tRP / tRAS / tRC on **measured** same-bank addresses |
-| 12 | FourActWindow   | Maximum row-activate rate — one cache line per row, tFAW / tRRD and VPP current |
-| 13 | FalseShare      | False-sharing storm — MESI invalidation cascade (FCLK) |
+| 12 | RowActSweep     | One cache line per row, flushed and read back — high activate rate and VPP current, bank-parallel (FourActWindow until v0.12.0) |
+| 13 | FalseShare      | False sharing on a fixed arena of twice the L3 — eight threads per line; on a single-CCD CPU mainly a DRAM test with a very high rewrite rate on the same cells |
 | 14 | HotRetain       | Retention at full heat — solid patterns rest four refresh windows while the other half of the buffer is streamed |
 | 15 | ProdCons        | Producer/consumer coherency storm — Fabric invalidations (FCLK) |
 | 16 | CCDCross        | Cross-CCD coherency storm — every transfer forced over IOD/Fabric (FCLK, multi-CCD only) |
-| 17 | FullRowConflict | DRAM bank-conflict stress — tRC/tRAS/tRP under continuous conflict load |
+| 17 | FullRowConflict | Pairs of 4K rows with inverse patterns at guessed distances — on the measured AM5 mapping the pairs do not land in the same bank |
 | 18 | RandomData      | Pseudo-random data patterns, new seed every iteration |
 | 19 | PMICLoadStep    | Duty-cycled load transients (1–20 kHz sweep) — voltage droop when the regulator cannot follow |
 | 20 | RowHopping      | Cross-row activations — stresses tRAS, tRC, tRRD_S/tRRD_L |
@@ -214,7 +214,7 @@ expected. Typical values on a 9800X3D with 8 threads at 6000 MT/s:
 
 - Dependent-chain and latency-bound tests (DependentChain, PointerChase, SharedChain,
   BusTurnaround): around 1 GB/s by design.
-- Partial writes, row conflicts, bank/row cycling (PartialWrite, WrWrStress, RdRdStress,
+- Partial writes, row conflicts, bank/row cycling (PartialWrite, RandomRowMix, RdRdStress,
   AddrBitReverse, SameBankCycle, ActBurst, FullRowConflict): a few GB/s up to roughly 10. For
   the row-activation tests the figure of merit is the activation rate.
 - Everything else (LLCEvict, SSOToggle, SubChannelPair, WriteFlood, NTBurstFlush,
@@ -276,13 +276,13 @@ Errors     : 0
 | 3  | DependentChain  | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
 | 4  | PointerChase    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
 | 5  | TLBWalk         | General data corruption (sequential write, sparse random read-back) | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
-| 6  | AddrBitReverse  | Scattered reads + bit-reversed scattered writes (read + write per store, highest activate rate) | tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
+| 6  | AddrBitReverse  | Scattered reads + bit-reversed scattered writes (read + write per store, very high activate rate) | tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
 | 7  | SSOToggle       | Signal integrity — toggle rate, switching current step or crosstalk (the log names the pattern: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
 | 8  | RMWStorm        | Read-modify-write on the same line — turnaround and write recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
 | 9  | SubChannelPair  | General data corruption under two interleaved random-data streams (the log names the half and phase: SubChPairLo / SubChPairHi = lower / upper buffer half, SubChPairSwLo / SubChPairSwHi = the same after the halves swap their patterns) | tCL +2 / tRCD +2 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log |
-| 10 | WrWrStress      | Bus collision on tightly consecutive writes (sub-channel/rank switch) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4 | - | - |
+| 10 | RandomRowMix    | Row activate/precharge under random reads and partial-line stores (highest activate rate) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4 | - | - |
 | 11 | SameBankCycle   | Refresh cycle too short (activate into a bank still refreshing); less likely row cycle within one bank too short | tRFC +15; tRP +2, tRAS +2 (tRC follows), tRCD +2 | VDD +0.02V, VPP +0.02V | Lower RAM temperature (airflow) |
-| 12 | FourActWindow   | Row-activate rate too high — activate window violated | tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
+| 12 | RowActSweep     | Row activate/precharge under a high activate rate (one line per row) | tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 13 | FalseShare      | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 14 | HotRetain       | Retention at full heat — tREFI too long for the weakest cells | tREFI -5000, tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
 | 15 | ProdCons        | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
@@ -359,7 +359,7 @@ DRAM drive strength, ProcODT). Mixed means the read path is marginal for
 exactly this data. The same wrong value every time means it is stored wrong:
 write path (controller drive, RTT_WR/RTT_PARK) or a cell, but also a read error
 that got written back, because tests that store only part of a cache line
-(PartialWrite, RMWStorm, FalseShare, WrWrStress) first fetch the whole line. The
+(PartialWrite, RMWStorm, FalseShare, RandomRowMix) first fetch the whole line. The
 analysis therefore only counts and gives no verdict on it. ProdCons and
 CCDCross have no re-read.
 
@@ -383,9 +383,9 @@ value read, so it says nothing about which bits flipped.
 - Order: each pass runs through the selected tests completely before the next
   pass begins — later passes run on warmed-up DIMMs
 - **Fixed stress windows:** ActBurst, QueueOverflow, FullRowConflict, RowHopping,
-  FourActWindow, PMICLoadStep, PartialWrite and WrWrStress work in a fixed window instead of
-  sweeping the whole buffer — 64 MiB (WrWrStress: 256 MiB,
-  since it lives off the *distance* between its four regions). DependentChain,
+  RowActSweep, PMICLoadStep, PartialWrite and RandomRowMix work in a fixed window instead of
+  sweeping the whole buffer — 64 MiB (RandomRowMix: 256 MiB, four regions
+  of 64 MiB). DependentChain,
   PointerChase (512 MiB) and AddrBitReverse (largest power-of-two block) slide
   their window through the buffer from iteration to iteration. Repeated hits
   on the same physical cells is what makes retention/timing-marginal errors
