@@ -280,7 +280,7 @@ Errors     : 0
 | 7  | SSOToggle       | Signal integrity — toggle rate, switching current step or crosstalk (the log names the pattern: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
 | 8  | RMWStorm        | Read-modify-write on the same line — turnaround and write recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
 | 9  | SubChannelPair  | General data corruption under two interleaved random-data streams (the log names the half and phase: SubChPairLo / SubChPairHi = lower / upper buffer half, SubChPairSwLo / SubChPairSwHi = the same after the halves swap their patterns) | tCL +2 / tRCD +2 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log |
-| 10 | RandomRowMix    | Row activate/precharge under random reads and partial-line stores (highest activate rate) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4 | - | - |
+| 10 | RandomRowMix    | Row activate/precharge under random reads and partial-line stores (highest activate rate) | tRCD +2, tRP +2, tRAS +2 | - | - |
 | 11 | SameBankCycle   | Refresh cycle too short (activate into a bank still refreshing); less likely row cycle within one bank too short | tRFC +15; tRP +2, tRAS +2 (tRC follows), tRCD +2 | VDD +0.02V, VPP +0.02V | Lower RAM temperature (airflow) |
 | 12 | RowActSweep     | Row activate/precharge under a high activate rate (one line per row) | tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 13 | FalseShare      | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |

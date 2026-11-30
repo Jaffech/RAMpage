@@ -293,7 +293,7 @@ Errors     : 0
 | 7  | SSOToggle       | Signalintegrität — Umschaltrate, Stromsprung beim Schalten oder Übersprechen (das Log nennt das Muster: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
 | 8  | RMWStorm        | Read-Modify-Write auf derselben Line — Turnaround und Write-Recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
 | 9  | SubChannelPair  | Allgemeine Datenkorruption unter zwei verschränkten Zufallsdaten-Strömen (das Log nennt Hälfte und Phase: SubChPairLo / SubChPairHi = untere / obere Pufferhälfte, SubChPairSwLo / SubChPairSwHi = dasselbe, nachdem die Hälften ihre Muster getauscht haben) | tCL +2 / tRCD +2 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen |
-| 10 | RandomRowMix    | Row-Activate/Precharge unter Zufalls-Reads und Teil-Line-Stores (höchste Activate-Rate) | tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4 | - | - |
+| 10 | RandomRowMix    | Row-Activate/Precharge unter Zufalls-Reads und Teil-Line-Stores (höchste Activate-Rate) | tRCD +2, tRP +2, tRAS +2 | - | - |
 | 11 | SameBankCycle   | Refresh-Zyklus zu kurz (Activate in eine Bank, die noch refresht); seltener Row-Zyklus innerhalb einer Bank zu kurz | tRFC +15; tRP +2, tRAS +2 (tRC folgt), tRCD +2 | VDD +0.02V, VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 12 | RowActSweep     | Row-Activate/Precharge bei hoher Activate-Rate (eine Line je Row) | tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 13 | FalseShare      | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |

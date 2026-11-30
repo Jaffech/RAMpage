@@ -2313,10 +2313,13 @@ static const DiagEntry DIAGNOSIS[] = {
      * measured tests (1.1 billion/s at 16 threads, review of tests 10-14).
      * In the timing sweep tWRWR_SCL went down to 1 without a hit, while the
      * test fails at most settings that break anything (tCL -2 at +0.06 V:
-     * the only one). The cause names what the test does; the timing line
-     * stays until the sweep says more. */
+     * the only one). The cause names what the test does. Timing line
+     * like RdRdStress: the load is random reads that open a new row
+     * almost every time, so tRCD/tRP/tRAS instead of tWRWR/tCCDL_WR2
+     * (tWRWR_SCL goes down to 1 without a hit on the Hynix kits measured,
+     * so it does not belong here either way). */
     { "RandomRowMix",      "Row activate/precharge under random reads and partial-line stores (highest activate rate)",
-                       "tWRWR_SC/SCL/SD/DD +1, tCCDL_WR2 +4",
+                       "tRCD +2, tRP +2, tRAS +2",
                        "", "" },
     /* v0.11.0: cause weakened. In the timing sweep tRP -9, tRAS -13 and
      * tRC -18 each broke ~20 tests, FullRowConflict not among them (Apollo

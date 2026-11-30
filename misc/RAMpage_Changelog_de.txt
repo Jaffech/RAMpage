@@ -53,7 +53,8 @@ v0.12.0  -  Review der Tests 0-19
   - RandomRowMix ist kein Write-Write-Test: 72 % der Zeit Zufalls-Reads,
     jeder 8-Byte-Store kostet einen DRAM-Read plus vollen Write, hoechste
     Activate-Rate der gemessenen Tests (UMC-Zaehler). Beschreibung und
-    Ursachentext angepasst, Timings unveraendert.
+    Ursachentext angepasst; Timings wie RdRdStress tRCD/tRP/tRAS +2 statt
+    tWRWR_SC/SCL/SD/DD und tCCDL_WR2.
   - RowActSweep erreicht tFAW nicht (38 % der Grenze aus tRRD_S und tFAW)
     und hat nicht die hoechste Activate-Rate der Suite. Beschreibung und
     Ursachentext angepasst, Timings unveraendert.
