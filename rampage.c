@@ -2336,11 +2336,14 @@ static const DiagEntry DIAGNOSIS[] = {
     { "TLBWalk",    "General data corruption (sequential write, sparse random read-back)",
                        "tCL +2, tRCD/tRP +2",
                        "VDD(Q) +0.02V", "" },
-    { "NTBurstFlush",     "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
-                       "tRFC +15",
+    /* v0.12.0: same load as WriteFlood (review of tests 25-29), so the same
+     * diagnosis. The old "refresh cycle too short / tRFC +15" had no basis:
+     * no flush, nothing refresh related, tRFC -15 stays clean. */
+    { "NTBurstFlush",     "IMC write-queue overflow under sustained write pressure (same load as WriteFlood)",
+                       "tWR +6, tCCDL_WR2 +4",
                        "", "" },
-    { "NTBurstFlushInv",  "Refresh cycle too short - IMC write buffer overflows during the refresh pause",
-                       "tRFC +15",
+    { "NTBurstFlushInv",  "IMC write-queue overflow under sustained write pressure (same load as WriteFlood)",
+                       "tWR +6, tCCDL_WR2 +4",
                        "", "" },
     { "RowHopping",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
                        "tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8",
@@ -4044,10 +4047,17 @@ rowhopping_done:;
     return err;
 }
 
-/* --- 10. Sequential Storm -------------------------------------------------
- * Non-temporal stores (bypass cache) followed by normal reads.
- * Maximum throughput pressure on the IMC - stresses tRFC, tREFI and the
- * write buffer of the IMC. NT stores force all data into DRAM immediately.
+/* --- NTBurstFlush (Sequential Storm until v0.10.7) ------------------------
+ * Non-temporal stores of random data over the whole chunk, then a
+ * sequential read-back; the same again with inverted data
+ * (log name NTBurstFlushInv).
+ * v0.12.0 (review of tests 25-29, point 81): functionally this is
+ * WriteFlood -- same loops, same phase times, same bus counters (65 vs 68 %
+ * bus, ~490 million CAS reads and writes/s each), fails in the same sweep
+ * runs. The flush of the name went away with the clflush fix below, and
+ * nothing here touches refresh: tRFC -15 (the boot limit of the kit) stays
+ * clean. Kept as a second runtime of the WriteFlood load (point 92, option
+ * a); its texts and diagnosis now say so instead of tRFC/tREFI.
  * ---------------------------------------------------------------------- */
 static uint64_t test_ntburstflush(ThreadCtx *ctx)
 {
@@ -5941,7 +5951,7 @@ samebankcycle_done:;
 /* --- FullRowConflict ----------------------------------------------------------
  * Pairs of 4 KiB pages at 8, 16, 32 or 64 pages distance (one distance per
  * iteration): write page A, write page B with the inverse pattern, then
- * flush the window and verify all pairs column-wise.
+ * flush the written pages and verify all pairs column-wise.
  * Built to hit the same DRAM bank in a different row (tRC/tRAS/tRP), with
  * the bank bits guessed as "typically bits 13-15". Measured against the
  * AM5 mapping (review of tests 15-19, 15.11.2026, 9800X3D, 2x16 GiB 1Rx8):
@@ -5949,9 +5959,17 @@ samebankcycle_done:;
  * lands in another bank, 16/32/64 (bits 16-18, column bits) in 53-86 % of
  * the pairs in the same bank AND the same row, otherwise another bank.
  * "Same bank, other row" occurs in 0.0 % of the pairs; the counters show
- * 0.07-0.11 activates per pair round against 2.05 for a real partner. Only
- * pages whose number is a multiple of 8 are touched (87.5 % of the window
- * never), and 73 % of the time goes into the window flush.
+ * 0.07-0.11 activates per pair round against 2.05 for a real partner.
+ *
+ * v0.12.0 (review points 52/53): until then only pages whose number is a
+ * multiple of 8 were touched (87.5 % of the window never), and 73 % of the
+ * time went into flushing the whole window before the verification. Now
+ * the row offset moves by one every 16 iterations (one full round of the
+ * 4 distances x 4 patterns), so every row of the window gets its turn, and
+ * only the rows written in this iteration are flushed: 4.1 times the
+ * iterations, bus 12 -> 46 %, 37 -> 205 million ACT/s (prototype, 16
+ * threads). Whether a real same-bank partner makes the test fail at
+ * tRP/tRAS is open (point 58).
  *
  * Important for context: this bank conflict is GUESSED, not measured -- why
  * the guessed distance only hits statistically without huge pages and under
@@ -6017,9 +6035,15 @@ static uint64_t test_fullrowconflict(ThreadCtx *ctx)
          * with pattern 0) and would give only 4 instead of 16
          * combinations. */
         int      phase = (int)((iter / (uint64_t)n_strides) & 3);
+        /* Row offset: pairs start at row_off, row_off + 2 * stride, ...
+         * and cover the rows == row_off (mod stride). Moving it once per
+         * 16 iterations keeps every distance/pattern combination on each
+         * offset; with ~300 iterations/s every offset of the largest
+         * distance comes up within a few seconds. */
+        size_t   row_off = (size_t)((iter / 16) % stride_rows);
 
         /* Phase 1: write alternating rows in same bank */
-        for (size_t r = 0; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
+        for (size_t r = row_off; r + stride_rows < rows && !g_stop; r += stride_rows * 2) {
             /* C-11: mid-loop deadline check (pattern as in test_rowhammer) -
              * already 2 full DRAM rows of work per step, unmasked as in the
              * model. FullRowConflict is named explicitly in the plan: considerably
@@ -6057,7 +6081,13 @@ static uint64_t test_fullrowconflict(ThreadCtx *ctx)
 
             bytes_iter += 2ULL * wpr * sizeof(uint64_t) + sizeof(uint64_t);
         }
-        flush_buffer(wbuf, win_size);
+        /* Flush only the rows of this iteration (the re-read line of rowA
+         * and whatever the prefetcher pulled next to it). Flushing the
+         * whole window cost 73 % of the time for rows nobody touched. */
+        for (size_t r = row_off; r + stride_rows < rows; r += stride_rows * 2) {
+            flush_buffer(wbuf + r * DRAM_ROW, DRAM_ROW);
+            flush_buffer(wbuf + (r + stride_rows) * DRAM_ROW, DRAM_ROW);
+        }
 
         /* Phase 2: verify -- COLUMN-WISE, not row-wise.
          *
@@ -6084,7 +6114,7 @@ static uint64_t test_fullrowconflict(ThreadCtx *ctx)
             size_t chk = 0;
 
             for (size_t ln = 0; ln < LINES_PER_ROW && !g_stop; ln++) {
-                for (size_t r = 0; r + stride_rows < rows && !g_stop;
+                for (size_t r = row_off; r + stride_rows < rows && !g_stop;
                      r += stride_rows * 2) {
                     /* Masked instead of per step: a step here covers only 2 cache
                      * lines instead of 2 full rows, and unmasked
@@ -8875,7 +8905,7 @@ static const struct {
      * idle). --- */
     { "BidirectFabric",  "Simultaneous LLC eviction + NT-write flood — bidirectional",      test_bidirectfabric,  NULL },
     { "BusTurnaround",   "Read↔Write bus turnaround stress (tRDWR / tWRRD)",                test_busturnaround,   NULL },
-    { "NTBurstFlush",    "NT-store burst + flush (IMC write buffer / tRFC)",                test_ntburstflush,    NULL },
+    { "NTBurstFlush",    "NT-store write flood + inverted pass (as WriteFlood)",            test_ntburstflush,    NULL },
     { "SharedChain",     "Dependent chain through shared region — Fabric retry stress",     test_sharedchain,     NULL },
 };
 

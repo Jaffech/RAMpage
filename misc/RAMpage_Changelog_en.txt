@@ -63,6 +63,14 @@ v0.12.0  -  Review of tests 0-19
   - Cause text FullRowConflict: data corruption in paired 4K pages with
     inverse patterns instead of repeated same-bank access (measured 0.0 %
     of the pairs in the same bank, other row); timings unchanged.
+  - FullRowConflict: the row offset moves on every 16 iterations, so every
+    row of the window gets its turn (before only every eighth page). Before
+    the verification only the written rows are flushed instead of the whole
+    window: about 4x the iterations, bus 12 -> 46 %.
+  - NTBurstFlush is functionally WriteFlood (same loops, bus load and sweep
+    hits; no flush, nothing refresh related) and stays as a second runtime
+    of that load. Description, cause text and timings like WriteFlood
+    (tWR +6, tCCDL_WR2 +4 instead of tRFC +15).
   - Fix ProdCons: if allocating the thread tables failed, the error path
     freed the main buffer.
 --------------------------------------------------------------------------------

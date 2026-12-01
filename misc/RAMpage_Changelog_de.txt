@@ -64,6 +64,14 @@ v0.12.0  -  Review der Tests 0-19
   - Ursachentext FullRowConflict: Datenfehler in gepaarten 4K-Seiten mit
     inversen Mustern statt wiederholtem Zugriff auf dieselbe Bank (gemessen
     0,0 % der Paare in gleicher Bank, anderer Row); Timings unveraendert.
+  - FullRowConflict: der Row-Versatz wandert alle 16 Iterationen weiter,
+    damit jede Row des Fensters drankommt (vorher nur jede achte Seite).
+    Vor der Pruefung werden nur noch die beschriebenen Rows geleert statt
+    des ganzen Fensters: rund 4x so viele Iterationen, Bus 12 -> 46 %.
+  - NTBurstFlush ist funktional WriteFlood (gleiche Schleifen, Buslast und
+    Sweep-Treffer; kein Flush, kein Refresh-Bezug) und bleibt als zweite
+    Laufzeit dieser Last. Beschreibung, Ursachentext und Timings wie
+    WriteFlood (tWR +6, tCCDL_WR2 +4 statt tRFC +15).
   - Fix ProdCons: schlug das Anlegen der Thread-Tabellen fehl, gab der
     Fehlerpfad den Hauptpuffer frei.
 --------------------------------------------------------------------------------

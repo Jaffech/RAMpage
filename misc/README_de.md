@@ -177,7 +177,7 @@ verfügbaren Zähler sichtbar ist.
 | 25 | QueueOverflow   | Row-Konflikte auf gemessenem Bank-Set + simultaner Random-Write — maximaler IMC-Command-Queue-Stress |
 | 26 | BidirectFabric  | Simultaner LLC-Eviction + NT-Write-Flood — bidirektionaler Fabric-Stress (FCLK) |
 | 27 | BusTurnaround   | Read↔Write Bus-Turnaround-Stress — tRDWR / tWRRD |
-| 28 | NTBurstFlush    | NT-Store-Burst + Flush — IMC-Write-Buffer und tRFC unter Volllast |
+| 28 | NTBurstFlush    | NT-Store-Schreibflut mit invertiertem Durchgang — dieselbe Last wie WriteFlood, eine zweite Laufzeit dafür (kein Flush, kein Refresh-Bezug) |
 | 29 | SharedChain     | Abhängige Ketten durch geteilte Region — Fabric Retry-Stress (FCLK) |
 
 Die 6 FCLK-Tests (13, 15, 16, 22, 26, 29) teilen sich einen Belastungsmechanismus,
@@ -311,7 +311,7 @@ Errors     : 0
 | 25 | QueueOverflow   | IMC-Command-Queue-Überlauf | tRC +2, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | - | RAM-Temperatur senken (Airflow) |
 | 26 | BidirectFabric  | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 | 27 | BusTurnaround   | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - |
-| 28 | NTBurstFlush    | Refresh-Zyklus zu kurz — IMC-Write-Buffer läuft während der Refresh-Pause über (das Log nennt NTBurstFlushInv für die Phase mit invertiertem Muster) | tRFC +15 | - | - |
+| 28 | NTBurstFlush    | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck, dieselbe Last wie WriteFlood (das Log nennt NTBurstFlushInv für die Phase mit invertiertem Muster) | tWR +6, tCCDL_WR2 +4 | - | - |
 | 29 | SharedChain     | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 
 ## DQ-Analyse
