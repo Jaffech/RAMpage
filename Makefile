@@ -4,6 +4,7 @@ LDFLAGS = -lpthread -lm
 
 WINCC      = x86_64-w64-mingw32-gcc
 WINDRES    = x86_64-w64-mingw32-windres
+WINOBJDUMP = x86_64-w64-mingw32-objdump
 WINLDFLAGS = -lpthread -lm -ladvapi32
 
 # Gemeinsame Flags aller verteilbaren Binaries (Linux + Windows): voll
@@ -24,6 +25,35 @@ DISTFLAGS = -O2 -Wall -Wextra -std=c11 -static -s
 # ausserhalb der Streuung. Der AVX-512-Build brachte also null Haerte, kostete
 # aber zwei Artefakte je Release und das SIGILL-Risiko bei Fehlgriff.
 DISTISA = -march=x86-64-v3
+
+# Das Linux-Binary linkt musl statt glibc. Die libc.a der CachyOS-znver4-
+# Repos ist selbst mit AVX-512 uebersetzt, und ihr Startup-Code
+# (_dl_aux_init) laeuft vor main: alle statischen Linux-Releases 0.8.13 bis
+# 0.12.0 starben auf Zen 3 sofort per SIGILL. DISTISA greift nur fuer den
+# eigenen Code. musl hat keine solche Startup-Falle; die Stressschleifen
+# rufen keine libc-Speicherfunktionen auf, die Tests laufen also identisch.
+# Arch: pacman -S musl, Debian/Ubuntu: apt install musl-tools.
+MUSLCC = musl-gcc
+
+# musl bringt die Kernel-Header nicht mit (linux/input.h fuer den Buzzer):
+# ein Build-Verzeichnis mit Symlinks auf die des Systems. Debian legt asm/
+# unter dem Multiarch-Pfad ab.
+KHDR = /usr/include
+KASM = $(firstword $(wildcard $(KHDR)/asm $(KHDR)/x86_64-linux-gnu/asm))
+KINC = .musl-kinc
+
+# Wache gegen den Rueckfall: ein verteilbares Binary mit auch nur einem
+# EVEX-codierten Befehl (AVX-512) stirbt auf Zen 1-3 und Intel ohne
+# AVX-512 per SIGILL. 0x62 leitet im 64-Bit-Modus immer EVEX ein (BOUND
+# gibt es dort nicht). $(call no_evex,<objdump>,<binary>)
+EVEX_RE = ^\s+[0-9a-f]+:\t((26|2e|36|3e|64|65|67) )*62 [0-9a-f ]*\t\S
+define no_evex
+	@n=$$($(1) -d --insn-width=15 $(2) | grep -cP '$(EVEX_RE)'); \
+	if [ "$$n" != 0 ]; then \
+	  echo "ERROR: $(2) contains $$n AVX-512 (EVEX) instructions - would SIGILL on Zen 3"; \
+	  rm -f $(2); exit 1; \
+	fi
+endef
 
 TARGET   = rampage
 SRC      = rampage.c
@@ -60,7 +90,13 @@ $(TARGET): $(SRC)
 static: $(LINUX_BIN)
 
 $(LINUX_BIN): $(SRC)
-	$(CC) $(DISTFLAGS) $(DISTISA) -o $@ $< $(LDFLAGS)
+	@command -v $(MUSLCC) >/dev/null || { echo "ERROR: $(MUSLCC) not found (Arch: pacman -S musl, Debian/Ubuntu: apt install musl-tools)"; exit 1; }
+	@test -n "$(KASM)" || { echo "ERROR: kernel headers not found under $(KHDR) (Arch: linux-api-headers, Debian/Ubuntu: linux-libc-dev)"; exit 1; }
+	rm -rf $(KINC) && mkdir -p $(KINC)
+	ln -s $(KHDR)/linux $(KHDR)/asm-generic $(KASM) $(KINC)/
+	$(MUSLCC) $(DISTFLAGS) $(DISTISA) -isystem $(KINC) -o $@ $< $(LDFLAGS)
+	rm -rf $(KINC)
+	$(call no_evex,objdump,$@)
 	@echo "Static Linux build OK: ./$@"
 
 # --- Verteilbares Windows-Binary (Cross-Build inkl. Icon-Ressource) --------
@@ -72,6 +108,7 @@ $(RES): $(RC) $(ICO) $(MANIFEST)
 
 $(WIN_BIN): $(SRC) $(RES)
 	$(WINCC) $(DISTFLAGS) $(DISTISA) -o $@ $(SRC) $(RES) $(WINLDFLAGS)
+	$(call no_evex,$(WINOBJDUMP),$@)
 	@echo "Windows build OK: ./$@"
 
 # Beide verteilbaren Binaries auf einen Schlag.
@@ -110,3 +147,4 @@ $(TESTBIN): test/test_rampage.c $(SRC)
 
 clean:
 	rm -f $(TARGET) $(LINUX_BIN) $(WIN_BIN) $(RES) $(TESTBIN)
+	rm -rf $(KINC)

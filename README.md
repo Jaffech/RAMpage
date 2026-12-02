@@ -418,6 +418,11 @@ other CPUs). There is deliberately no AVX-512 build: all DRAM traffic goes
 through SSE2 intrinsics that compile identically at every ISA level, and across
 all 30 tests an AVX-512 build was indistinguishable.
 
+The Linux binary links against musl (`musl-gcc`; Arch `musl`, Debian/Ubuntu
+`musl-tools`): a static glibc may itself be built for a newer CPU and then
+crash with `SIGILL` before `main`. The build fails if either binary contains
+an AVX-512 instruction.
+
 The Windows `.exe` is cross-compiled with MinGW-w64 (`sudo apt install
 gcc-mingw-w64-x86-64`); native builds via MSYS2/MinGW-w64 work the same way.
 Without `make`:

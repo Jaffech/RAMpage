@@ -436,6 +436,11 @@ DRAM-Verkehr läuft über SSE2-Intrinsics, die auf jedem ISA-Level identisch
 compilieren, und über alle 30 Tests war ein AVX-512-Build nicht zu
 unterscheiden.
 
+Das Linux-Binary linkt gegen musl (`musl-gcc`; Arch `musl`, Debian/Ubuntu
+`musl-tools`): eine statische glibc kann selbst für eine neuere CPU übersetzt
+sein und stürzt dann schon vor `main` per `SIGILL` ab. Der Build bricht ab,
+sobald eines der beiden Binaries einen AVX-512-Befehl enthält.
+
 Die Windows-`.exe` wird mit MinGW-w64 cross-compiliert (`sudo apt install
 gcc-mingw-w64-x86-64`); native Builds über MSYS2/MinGW-w64 funktionieren genauso.
 Ohne `make`:

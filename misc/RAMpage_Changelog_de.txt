@@ -74,6 +74,10 @@ v0.12.0  -  Review der Tests 0-19
     WriteFlood (tWR +6, tCCDL_WR2 +4 statt tRFC +15).
   - Fix ProdCons: schlug das Anlegen der Thread-Tabellen fehl, gab der
     Fehlerpfad den Hauptpuffer frei.
+  - Fix (Linux): das Release-Binary startet wieder auf Zen 3 und anderen
+    CPUs ohne AVX-512. Die statisch gelinkte glibc der Build-Maschine fuehrte
+    schon vor main AVX-512 aus (SIGILL seit 0.8.13); gelinkt wird jetzt
+    gegen musl, der Build bricht ab, sobald ein AVX-512-Befehl im Binary ist.
 --------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------

@@ -73,6 +73,10 @@ v0.12.0  -  Review of tests 0-19
     (tWR +6, tCCDL_WR2 +4 instead of tRFC +15).
   - Fix ProdCons: if allocating the thread tables failed, the error path
     freed the main buffer.
+  - Fix (Linux): the release binary starts again on Zen 3 and other CPUs
+    without AVX-512. The statically linked glibc of the build machine ran
+    AVX-512 code before main (SIGILL since 0.8.13); it now links against
+    musl, and the build fails as soon as the binary holds an AVX-512 opcode.
 --------------------------------------------------------------------------------
 v0.11.4  -  Aligned thread regions
 --------------------------------------------------------------------------------
