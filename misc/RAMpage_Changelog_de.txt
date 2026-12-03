@@ -3,6 +3,22 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.1  -  Pruefluecken geschlossen
+--------------------------------------------------------------------------------
+  - ProdCons/CCDCross: der Producer prueft das Wort, das er ueberschreibt.
+    Die Consumer allein sahen nur 22-42 % der falschen Werte, die meisten
+    waren ueberschrieben, bevor ein Consumer hinkam; mit der Vorabpruefung
+    99,97 % (eingeschleuste Fehler). Der Read kommt mit dem Line-Fetch des
+    Stores.
+  - CCDCross: gleiche Fehlerzeilen mehrerer Consumer erscheinen einmal,
+    wie bei ProdCons.
+  - PMICLoadStep: Periode, Muster und Ende der Lastphase kommen aus
+    Abschnitten der Uhr (0,30 s) statt aus dem Iterationszaehler je Thread.
+    Die Threads liefen ueber den Lauf auseinander, die Ruhehaelfte trug nach
+    20 s 50-65 % der Burst-Last; jetzt bleiben sie im Gleichlauf. Kein Flush
+    vor der Pruefung (jede gepruefte Line wurde gerade per NT-Store
+    geschrieben).
+--------------------------------------------------------------------------------
 v0.12.0  -  Gemessene Diagnosen, Pruefung ganzer Lines
 --------------------------------------------------------------------------------
   - Diagnose PartialWrite: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR gestrichen.

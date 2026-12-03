@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.1  -  Closing check gaps
+--------------------------------------------------------------------------------
+  - ProdCons/CCDCross: the producer checks the word it is about to
+    overwrite. The consumers alone saw only 22-42 % of the corrupted values,
+    most were rewritten before a consumer got there; with the pre-check
+    99.97 % (injected errors). The read comes with the store's line fetch.
+  - CCDCross: identical error lines from several consumers are reported
+    once, as in ProdCons.
+  - PMICLoadStep: period, pattern and load end come from slots of the
+    clock (0.30 s) instead of each thread's iteration count. The threads
+    drifted apart over a run, the idle half carried 50-65 % of the burst
+    load after 20 s; now they stay in step. No flush before the
+    verification (every checked line was just NT-stored).
+--------------------------------------------------------------------------------
 v0.12.0  -  Measured diagnoses, whole-line checks
 --------------------------------------------------------------------------------
   - PartialWrite diagnosis: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR removed.

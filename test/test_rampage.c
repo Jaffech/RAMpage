@@ -503,6 +503,43 @@ static uint64_t rmw_apply(int phase, int sub, uint64_t v, uint64_t key)
     }
 }
 
+/* v0.12.1: PMICLoadStep slots. A thread works in the current slot of the
+ * clock unless less than VERIFY + LATE is left of it, then in the next one;
+ * threads arriving at different times inside one slot agree on it. */
+static void test_pmic_slot(void)
+{
+    CHECK(pmicloadstep_slot(0.00) == 0);
+    CHECK(pmicloadstep_slot(0.10) == 0);
+    CHECK(pmicloadstep_slot(0.22) == 0);      /* 0.30 - 0.05 - 0.02 = 0.23 */
+    CHECK(pmicloadstep_slot(0.24) == 1);      /* too late: next slot */
+    CHECK(pmicloadstep_slot(0.299) == 1);
+    CHECK(pmicloadstep_slot(0.30) == 1);
+    CHECK(pmicloadstep_slot(3000.10) == 10000);
+    CHECK(pmicloadstep_slot(3000.25) == 10001);
+    /* the load phase of the chosen slot always has LATE seconds left */
+    for (double t = 0.0; t < 3.0; t += 0.001) {
+        uint64_t s = pmicloadstep_slot(t);
+        double load_end = (double)(s + 1) * PMICLOADSTEP_SLOT_SECS
+                          - PMICLOADSTEP_VERIFY_SECS;
+        CHECK(load_end - t >= PMICLOADSTEP_LATE_SECS - 1e-9);
+        CHECK(load_end - t <= PMICLOADSTEP_SLOT_SECS + PMICLOADSTEP_LATE_SECS + 1e-9);
+    }
+}
+
+/* v0.12.1: ProdCons/CCDCross pre-check. pc_expect() accepts every valid
+ * payload and rejects single bit flips in either half. */
+static void test_pc_expect(void)
+{
+    uint64_t key = 0xCAFEBABE12345678ULL;
+    for (uint64_t idx = 0; idx < 64; idx++)
+        for (uint64_t seq = 0; seq < 64; seq++) {
+            uint64_t v = pc_payload(seq * 977, idx, key);
+            CHECK(pc_expect(v, idx, key) == v);
+            for (int b = 0; b < 64; b += 7)
+                CHECK(pc_expect(v ^ (1ULL << b), idx, key) != (v ^ (1ULL << b)));
+        }
+}
+
 /* v0.12.0: SSOVictim rotation. The victim is the one bit that is set in
  * both beats of a word (the dropped neighbour is low in both). */
 static uint32_t sso_victim_of(size_t word, uint32_t rot)
@@ -1223,6 +1260,8 @@ int main(void)
     run("Feistel permutation",     test_feistel);
     run("bit reverse",             test_bit_reverse);
     run("SSOVictim rotation",      test_sso_victim);
+    run("PMICLoadStep slots",      test_pmic_slot);
+    run("ProdCons pre-check",      test_pc_expect);
     run("RMWStorm expectation",    test_rmwstorm_expected);
     run("binomial tail",           test_binom_tail);
     run("errorlog file name key",  test_errorlog_name_key);

@@ -56,7 +56,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.12.0"
+#define RAMPAGE_VERSION "0.12.1"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -2121,8 +2121,8 @@ static void stress_window_begin(ThreadCtx *ctx, CoverWalk *cw,
     *out_size   = cw->win;
 }
 
-/* Likely cause + possible fix per test - a mirror of the README table "What
- * the test name reveals about an error", so that it no longer has to be
+/* Likely cause + possible fix per test - a mirror of the table "What the
+ * test name reveals on an error" in misc/Details.md, so that it no longer has to be
  * looked up manually. Exact string comparison (no prefix heuristic), since
  * e.g. "SSO" would otherwise wrongly match all four SSOToggle phases.
  * Sub-variants
@@ -6769,12 +6769,23 @@ ssotoggle_done:;
  * The throughput is about half of SSOToggle by construction (50% duty cycle)
  * - that is expected and not a bug.
  *
+ * v0.12.1 -- ITERATIONS ON CLOCK SLOTS, do not revert. The fmod() edge
+ * alone only keeps the threads in step if they also share the period, the
+ * pattern and the time they verify. Until v0.12.0 all three hung on the
+ * thread's own iter, and the threads drifted apart: all writers on the same
+ * period 81 % of the time in the first third of a run, 13 % in the last; the
+ * idle half carried 50-65 % of the burst rate after 20 s instead of 3-18 %
+ * (review of tests 15-19, 15.11.2026, CAS counters sampled every 4.5 us).
+ * Now an iteration is a slot of the absolute clock (PMICLOADSTEP_SLOT_SECS):
+ * slot number -> period and pattern, load until the slot end minus the
+ * verify budget, verification in the rest. A thread that arrives too late
+ * for a slot idles to the next one instead of starting out of step. Still
+ * no shared state and no barrier (rationale above). Prototype: 100 % in
+ * step over the whole run.
+ *
  * Verification density: within one load phase a thread writes its window
  * a good five times over; only the last pass is verified, the earlier four
- * fifths are checked by nobody (review of tests 15-19, 15.11.2026). The
- * period index hangs on iter, so the threads drift apart over a run (all
- * writers on the same period: 81 % of the time in the first third, 13 % in
- * the last).
+ * fifths are checked by nobody (review of tests 15-19, 15.11.2026).
  * ---------------------------------------------------------------------- */
 
 /* Half a period = burst duration. The lower bound of 50us is deliberately
@@ -6792,8 +6803,26 @@ static const long PMICLOADSTEP_PERIODS_NS[] = {
  * eat half of the burst time. */
 #define PMICLOADSTEP_CHUNK_WORDS 256
 
-/* Duration of the load step phase per iteration, verification follows. */
-#define PMICLOADSTEP_ITER_SECS   0.25
+/* One iteration = one slot of the absolute clock: load step phase until
+ * PMICLOADSTEP_VERIFY_SECS before the slot end, verification in the rest
+ * (20 ms measured for a 64 MiB window with 16 threads). A thread that
+ * arrives later than PMICLOADSTEP_LATE_SECS before the load end skips to
+ * the next slot. */
+#define PMICLOADSTEP_SLOT_SECS   0.30
+#define PMICLOADSTEP_VERIFY_SECS 0.05
+#define PMICLOADSTEP_LATE_SECS   0.02
+
+/* Slot a thread arriving at `now` works in: the current one, or the next if
+ * too little of the current load phase is left. Pure function of the clock,
+ * so all threads agree without talking to each other. */
+static uint64_t pmicloadstep_slot(double now)
+{
+    uint64_t s = (uint64_t)(now / PMICLOADSTEP_SLOT_SECS);
+    if (now > (double)(s + 1) * PMICLOADSTEP_SLOT_SECS
+              - PMICLOADSTEP_VERIFY_SECS - PMICLOADSTEP_LATE_SECS)
+        s++;
+    return s;
+}
 
 static uint64_t test_pmicloadstep(ThreadCtx *ctx)
 {
@@ -6809,16 +6838,26 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
     do {
         if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off))
             p = (uint64_t *)(ctx->buf + win_off);
-        long   period_ns = PMICLOADSTEP_PERIODS_NS[iter % PMICLOADSTEP_N_PERIODS];
+        /* Slot from the clock (see pmicloadstep_slot()); if it is the next
+         * one, idle until it starts -- no memory access, like the idle half
+         * of the square wave. */
+        uint64_t slot = pmicloadstep_slot(now_secs());
+        double   t_slot = (double)slot * PMICLOADSTEP_SLOT_SECS;
+        while (!g_stop && now_secs() < t_slot &&
+               !(ctx->use_deadline && deadline_passed(&ctx->deadline)))
+            _mm_pause();
+
+        long   period_ns = PMICLOADSTEP_PERIODS_NS[slot % PMICLOADSTEP_N_PERIODS];
         double period    = (double)period_ns / 1e9;
         double half      = period / 2.0;
-        int    phase     = (int)(iter % SSO_PHASES);
-        uint32_t rot     = sso_victim_rot(iter / SSO_PHASES, ctx->pass);
+        int    phase     = (int)(slot % SSO_PHASES);
+        uint32_t rot     = sso_victim_rot(slot / SSO_PHASES, ctx->pass);
 
         uint64_t bytes_iter = 0;
         size_t   idx        = 0;   /* write position in the window          */
         size_t   written    = 0;   /* total words written                   */
-        double   t_end      = now_secs() + PMICLOADSTEP_ITER_SECS;
+        double   t_end      = t_slot + PMICLOADSTEP_SLOT_SECS
+                                     - PMICLOADSTEP_VERIFY_SECS;
         size_t   i;
 
         /* --- Load step phase ------------------------------------------- */
@@ -6855,12 +6894,12 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
          * [0, min(written, n)). */
         size_t vn = (written < n) ? written : n;
 
-        /* The verify reads of the PREVIOUS iteration are still in the
-         * cache; the NT stores above did invalidate them, but only for the
-         * lines actually written. Flush over the whole region to be checked,
-         * therefore, otherwise the verification may read a cache copy
-         * instead of the DRAM cell. */
-        flush_buffer((const uint8_t *)p, vn * sizeof(uint64_t));
+        /* No flush (v0.12.1): every line of the prefix was NT-stored in THIS
+         * iteration, and an NT store invalidates any cached copy, including
+         * the verify reads of the previous iteration. Lines outside the
+         * prefix may still be cached, but they are not verified. Measured
+         * 0.996 DRAM reads per verified line without the flush, the
+         * verification 20 instead of 31 ms (review of tests 15-19). */
 
         for (i = 0; i < vn && !g_stop; i++) {
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
@@ -7681,6 +7720,32 @@ static inline uint64_t pc_payload(uint64_t seq, uint64_t idx, uint64_t key)
     return (pc_check32(s32, idx, key) << 32) | s32;
 }
 
+/* The value a slot word SHOULD hold, reconstructed from the word itself:
+ * keeps its sequence number, recomputes the check field. got == pc_expect()
+ * <=> the word is a valid payload of slot idx. */
+static inline uint64_t pc_expect(uint64_t got, uint64_t idx, uint64_t key)
+{
+    uint64_t s32 = got & 0xFFFFFFFFULL;
+    return (pc_check32(s32, idx, key) << 32) | s32;
+}
+
+/* v0.12.1 -- PRODUCER PRE-CHECK, do not revert.
+ *
+ * The consumers alone see only a fraction of the corrupted values: a wrong
+ * value lives until the next producer passes the slot, and the consumers
+ * sweep in a pack, so most slots are rewritten before any consumer gets
+ * there. Measured with injected errors (review of tests 15-19, 15.11.2026,
+ * 9800X3D, 16 threads): the consumers found 22-42 % of them in four runs.
+ * The producer therefore checks the word it is about to overwrite -- the
+ * store fetches the line anyway (RFO), so the read costs no extra DRAM
+ * access. With it 99.97 % of the injected errors were found, producer speed
+ * unchanged, consumers -6 %. Producer finds go through the same log line and
+ * the same de-duplication as consumer finds.
+ *
+ * Several producers write the same slot concurrently; an aligned 8-byte
+ * store is atomic, so the word read is always SOME producer's valid payload
+ * and the check cannot produce a false positive from the race. */
+
 /* v0.8.15 -- CONSUMER FAN-OUT DE-DUPLICATION, do not revert.
  *
  * Every consumer sweeps the WHOLE arena, and a corrupted slot survives until
@@ -7792,7 +7857,17 @@ static void *pc_worker(void *arg)
         while (!g_stop && g_pc_running) {
             size_t i = start;
             for (size_t j = 0; j < ns && !g_stop; j++) {
-                /* Write self-validating value (see pc_payload() above) */
+                /* Pre-check: verify the value about to be overwritten (see
+                 * pc_expect() above), then write the self-validating value
+                 * (see pc_payload()). */
+                uint64_t old = *(volatile uint64_t *)&g_pc_slots[i].seq;
+                uint64_t oexp = pc_expect(old, (uint64_t)i, key);
+                if (old != oexp && !pc_dedup_seen((uint64_t)i, old)) {
+                    log_error_ex(a->thread_id, "ProdCons",
+                                 (uint64_t)i * sizeof(ProdConsSlot),
+                                 oexp, old, 1);
+                    err++;
+                }
                 g_pc_slots[i].seq = pc_payload(seq, (uint64_t)i, key);
                 /* CLFLUSH is already ordered with respect to preceding writes
                  * to THE SAME cache line -- the _mm_sfence() that used to be
@@ -7823,8 +7898,7 @@ static void *pc_worker(void *arg)
             size_t i = start;
             for (size_t j = 0; j < ns && !g_stop; j++) {
                 uint64_t got = *(volatile uint64_t *)&g_pc_slots[i].seq;
-                uint64_t s32 = got & 0xFFFFFFFFULL;
-                uint64_t exp = (pc_check32(s32, (uint64_t)i, key) << 32) | s32;
+                uint64_t exp = pc_expect(got, (uint64_t)i, key);
                 if (got != exp && !pc_dedup_seen((uint64_t)i, got)) {
                     /* exp is RECONSTRUCTED from the word read (see
                      * pc_payload()) -- passed on as such so the log marks it
@@ -8069,6 +8143,16 @@ static void *cc_worker(void *arg)
         while (!g_stop && g_cc_running) {
             size_t i = start;
             for (size_t j = 0; j < ns && !g_stop; j++) {
+                /* Producer pre-check as in pc_worker() (rationale at
+                 * pc_expect()). */
+                uint64_t old = *(volatile uint64_t *)&g_cc_slots[i].seq;
+                uint64_t oexp = pc_expect(old, (uint64_t)i, key);
+                if (old != oexp && !pc_dedup_seen((uint64_t)i, old)) {
+                    log_error_ex(a->thread_id, "CCDCross",
+                                 (uint64_t)i * sizeof(ProdConsSlot),
+                                 oexp, old, 1);
+                    err++;
+                }
                 g_cc_slots[i].seq = pc_payload(seq, (uint64_t)i, key);
                 _mm_clflush(&g_cc_slots[i]);
                 i += g_cc_stride; if (i >= ns) i -= ns;
@@ -8084,9 +8168,11 @@ static void *cc_worker(void *arg)
             size_t i = start;
             for (size_t j = 0; j < ns && !g_stop; j++) {
                 uint64_t got = *(volatile uint64_t *)&g_cc_slots[i].seq;
-                uint64_t s32 = got & 0xFFFFFFFFULL;
-                uint64_t exp = (pc_check32(s32, (uint64_t)i, key) << 32) | s32;
-                if (got != exp) {
+                uint64_t exp = pc_expect(got, (uint64_t)i, key);
+                /* De-duplication shared with ProdCons (see pc_dedup_seen());
+                 * the tests run one after another, test_ccdcross() resets
+                 * the table per pass. */
+                if (got != exp && !pc_dedup_seen((uint64_t)i, got)) {
                     log_error_ex(a->thread_id, "CCDCross",
                                  (uint64_t)i * sizeof(ProdConsSlot),
                                  exp, got, 1);
@@ -8139,6 +8225,8 @@ static uint64_t test_ccdcross(ThreadCtx *ctx)
 
     ProdConsSlot *slots = (ProdConsSlot *)g_buf;
     g_cc_key = ctx->seed ^ 0x5CD0C0DE5CD0C0DEULL;
+    /* Fresh de-duplication table per pass, as in ProdCons. */
+    pc_dedup_reset();
 
     /* Pre-fill the arena so that EVERY value read is checkable from the
      * start (see the rationale at pc_worker()). */
