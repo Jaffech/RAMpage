@@ -66,9 +66,10 @@ RES      = rampage_res.o
 
 # Version aus rampage.c (#define RAMPAGE_VERSION "0.8.13"). Die beiden
 # verteilbaren Binaries tragen Version und Plattform im Namen, damit ein
-# heruntergeladenes Release eindeutig bleibt.
+# heruntergeladenes Release eindeutig bleibt. Linux mit Suffix _linux: endet
+# der Name auf ".0", halten Browser und Dateimanager ihn fuer eine Manpage.
 VERSION   = $(shell sed -n 's/.*RAMPAGE_VERSION "\([0-9.]*\)".*/\1/p' $(SRC) | head -1)
-LINUX_BIN = RAMpage_v$(VERSION)
+LINUX_BIN = RAMpage_v$(VERSION)_linux
 WIN_BIN   = RAMpage_v$(VERSION).exe
 
 # User-lokale Desktop-Integration (kein root). PREFIX ueberschreibbar.

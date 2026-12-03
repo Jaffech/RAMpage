@@ -319,7 +319,7 @@ Only needed if you don't want the prebuilt binaries from the releases.
 
 ```bash
 make            # dev build ./rampage (-march=native, tied to this machine)
-make dist       # RAMpage_v<version> + RAMpage_v<version>.exe
+make dist       # RAMpage_v<version>_linux + RAMpage_v<version>.exe
 make install    # ~/.local: binary, icon, .desktop starter (no root); make uninstall removes it
 ```
 

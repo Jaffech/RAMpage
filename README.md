@@ -26,8 +26,8 @@ Download the binary for your platform from the releases — one file each,
 nothing to install:
 
 ```
-./RAMpage_v<version>      (Linux)
-RAMpage_v<version>.exe  (Windows)
+./RAMpage_v<version>_linux  (Linux)
+RAMpage_v<version>.exe      (Windows)
 ```
 
 - The only CPU requirement is **AVX2**: every AMD Zen (Ryzen 1000 and newer)

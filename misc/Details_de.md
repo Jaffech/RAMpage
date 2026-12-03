@@ -334,7 +334,7 @@ Nur nötig, wenn man die fertigen Binaries aus den Releases nicht nutzen will.
 
 ```bash
 make            # Entwicklungsbuild ./rampage (-march=native, an diese Maschine gebunden)
-make dist       # RAMpage_v<version> + RAMpage_v<version>.exe
+make dist       # RAMpage_v<version>_linux + RAMpage_v<version>.exe
 make install    # ~/.local: Binary, Icon, .desktop-Starter (kein root); make uninstall entfernt sie
 ```
 
