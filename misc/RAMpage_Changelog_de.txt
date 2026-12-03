@@ -80,8 +80,8 @@ v0.12.0  -  Review der Tests 0-19
     gegen musl, der Build bricht ab, sobald ein AVX-512-Befehl im Binary ist.
   - FullRowConflict-Texte: faellt mit dem wandernden Row-Versatz bei tRP -9
     (3 von 4 Passes) und tRAS -13 (4 von 4) allein, die alte Fassung bestand
-    alle 8. Ursachentext ohne "faellt selten allein aus", Beschreibung ohne
-    "geratene Bank-Abstaende"; Timings unveraendert.
+    alle 8. Ursachentext ohne Klammerzusatz, Beschreibung ohne "geratene
+    Bank-Abstaende"; Timings unveraendert.
 --------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------

@@ -2336,7 +2336,7 @@ static const DiagEntry DIAGNOSIS[] = {
      * wrong (re-read 0/8/0). A real same-bank partner (page ^ 0x84000)
      * added nothing (tRP -9 0 of 4), so the cause stays without bank
      * conflict and the timing line now has its evidence. */
-    { "FullRowConflict",    "Data corruption in paired 4K pages with inverse patterns (no measured bank conflict; fails alone at tRP/tRAS edges)",
+    { "FullRowConflict",    "Data corruption in paired 4K pages with inverse patterns",
                        "tRP/tRAS +1 and tRC +1/2",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     { "TLBWalk",    "General data corruption (sequential write, sparse random read-back)",

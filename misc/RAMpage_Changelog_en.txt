@@ -79,7 +79,7 @@ v0.12.0  -  Review of tests 0-19
     musl, and the build fails as soon as the binary holds an AVX-512 opcode.
   - FullRowConflict texts: with the moving row offset it fails on its own at
     tRP -9 (3 of 4 passes) and tRAS -13 (4 of 4), the old version passed all
-    8. Cause text without "rarely fails alone", description without
+    8. Cause text without the bracketed remark, description without
     "guessed bank distances"; timings unchanged.
 --------------------------------------------------------------------------------
 v0.11.4  -  Aligned thread regions

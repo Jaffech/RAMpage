@@ -160,7 +160,7 @@ justify because their stress is not visible to any available counter.
 | 14 | HotRetain       | Retention at full heat — solid patterns rest four refresh windows while the other half of the buffer is streamed |
 | 15 | ProdCons        | Producer/consumer coherency storm — Fabric invalidations (FCLK) |
 | 16 | CCDCross        | Cross-CCD coherency storm — every transfer forced over IOD/Fabric (FCLK, multi-CCD only) |
-| 17 | FullRowConflict | Pairs of 4K rows with inverse patterns, row offset moves on every 16 iterations — on the measured AM5 mapping the pairs do not land in the same bank, yet the test fails on its own at tRP/tRAS edges |
+| 17 | FullRowConflict | Pairs of 4K rows with inverse patterns, row offset moves on every 16 iterations — on the measured AM5 mapping the pairs do not land in the same bank |
 | 18 | RandomData      | Pseudo-random data patterns, new seed every iteration |
 | 19 | PMICLoadStep    | Duty-cycled load transients (1–20 kHz sweep) — voltage droop when the regulator cannot follow |
 | 20 | RowHopping      | Cross-row activations — stresses tRAS, tRC, tRRD_S/tRRD_L |
@@ -287,7 +287,7 @@ Errors     : 0
 | 14 | HotRetain       | Retention at full heat — tREFI too long for the weakest cells | tREFI -5000, tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
 | 15 | ProdCons        | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 16 | CCDCross        | FCLK/IOD marginal — cross-CCD coherency path unstable | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO |
-| 17 | FullRowConflict | Data corruption in paired 4K pages with inverse patterns (no measured bank conflict; fails alone at tRP/tRAS edges) | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
+| 17 | FullRowConflict | Data corruption in paired 4K pages with inverse patterns | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 18 | RandomData      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - |
 | 19 | PMICLoadStep    | Voltage droop under load transients — regulator cannot follow | - | VDD/VDDQ +0.02V | Raise VDDIO slightly; note the PMIC voltage lock on some kits |
 | 20 | RowHopping      | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
