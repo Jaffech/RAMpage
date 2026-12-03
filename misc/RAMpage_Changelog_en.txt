@@ -3,7 +3,7 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
-v0.12.0  -  Review of tests 0-19
+v0.12.0  -  Measured diagnoses, whole-line checks
 --------------------------------------------------------------------------------
   - PartialWrite diagnosis: tWTR_L +2, tWTR_S +2, tWR +6, tCCDL_WR removed.
     The AM5 controller does not use the data mask: one CAS read plus one
