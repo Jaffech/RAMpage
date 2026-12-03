@@ -2264,9 +2264,11 @@ static const DiagEntry DIAGNOSIS[] = {
     /* v0.12.0: tCCDL_WR removed. The AM5 controller does not use the data
      * mask: UMC counters show one CAS read plus one full CAS write per
      * partial NT store, so no masked write and no on-die-ECC RMW reaches the
-     * DRAM (see test_partialwrite()). What remains is a write-to-read switch
-     * per line in the same bank group; the timing sweep fails it at
-     * tWTR_L -5 after 1 s. */
+     * DRAM (see test_partialwrite()). AM4 (5800X3D, Data Fabric counters,
+     * reads and writes counted together) shows the same: two transfers per
+     * partial NT store, as many as a normal store. What remains is a
+     * write-to-read switch per line in the same bank group; the timing
+     * sweep fails it at tWTR_L -5 after 1 s. */
     { "PartialWrite",       "Write-to-read switch on every line (IMC merges the partial store: read + full write)",
                        "tWTR_L +2, tWTR_S +2, tWR +6",
                        "VDD(Q) +0.02V", "" },
