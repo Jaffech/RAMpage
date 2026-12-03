@@ -143,13 +143,13 @@ justify because their stress is not visible to any available counter.
 
 | #  | Name            | What is being tested |
 |----|-----------------|-------------------|
-| 0  | LLCEvict        | Organic LLC evictions without clflush — uncontrolled write-back bursts |
+| 0  | LLCEvict        | Organic LLC evictions without clflush — one half of the buffer is verified block by block while the other is rewritten, so verify reads, RFOs and write-backs overlap |
 | 1  | PartialWrite    | Partial-line NT stores — the controller reads and rewrites the full line, a write-to-read switch per line (tWTR_L) |
-| 2  | RdRdStress      | Random reads across four regions — activate-heavy, tRCD / tRP / tRAS |
-| 3  | DependentChain  | Dependent read chain after a scattered write pass — one read in flight at a time |
-| 4  | PointerChase    | Scattered write pass, then independent random reads in permuted order |
+| 2  | RdRdStress      | Random reads of whole lines across four regions, eight read rounds per write pass — activate-heavy, tRCD / tRP / tRAS |
+| 3  | DependentChain  | Dependent chain over lines (one pointer word, seven check words) after a scattered write pass — one read in flight at a time |
+| 4  | PointerChase    | Scattered write pass, then independent reads of whole lines in permuted order |
 | 5  | TLBWalk         | Sequential write, then one word per 4K page read back in random order (no page-walk test: the buffer sits on huge pages) |
-| 6  | AddrBitReverse  | Bit-reversed access order — scattered reads, then scattered stores that each cost a DRAM read plus a full write (very high activate rate) |
+| 6  | AddrBitReverse  | Bit-reversed access order — whole-line reads, then scattered stores that each cost a DRAM read plus a full write (very high activate rate) |
 | 7  | SSOToggle       | Worst-case DQ switching patterns — full toggle rate, full-swing current step, crosstalk victim lane, checkerboard |
 | 8  | RMWStorm        | Locked read-modify-write (XOR/ADD/AND) on every word, thread-local — at the DRAM one read and one write-back per line |
 | 9  | SubChannelPair  | Two interleaved random-data streams per thread over the two halves of its chunk (no sub-channel targeting despite the name) |
@@ -212,13 +212,14 @@ threads) divided by wall-clock time, including setup, verification, flushes and
 waits. The tests are built to be hard on the memory, not fast, so low values are
 expected. Typical values on a 9800X3D with 8 threads at 6000 MT/s:
 
-- Dependent-chain and latency-bound tests (DependentChain, PointerChase, SharedChain,
-  BusTurnaround): around 1 GB/s by design.
-- Partial writes, row conflicts, bank/row cycling (PartialWrite, RandomRowMix, RdRdStress,
-  AddrBitReverse, SameBankCycle, ActBurst, FullRowConflict): a few GB/s up to roughly 10. For
-  the row-activation tests the figure of merit is the activation rate.
-- Everything else (LLCEvict, SSOToggle, SubChannelPair, WriteFlood, NTBurstFlush,
-  RandomData, ...): roughly 15-60 GB/s.
+- Dependent-chain and latency-bound tests (SharedChain, BusTurnaround): around 1 GB/s by
+  design.
+- Scattered writes, partial writes, row conflicts, bank/row cycling (DependentChain,
+  PointerChase, PartialWrite, RandomRowMix, AddrBitReverse, SameBankCycle, ActBurst,
+  FullRowConflict): a few GB/s up to roughly 10. For the row-activation tests the figure of
+  merit is the activation rate.
+- Everything else (LLCEvict, RdRdStress, SSOToggle, SubChannelPair, WriteFlood,
+  NTBurstFlush, RandomData, ...): roughly 15-60 GB/s.
 
 The value depends on the thread count and counts what the code accessed, not
 what crossed the DRAM bus — cache hits inflate it. Treat it as a rough per-test

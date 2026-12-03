@@ -4576,132 +4576,98 @@ queueoverflow_done:
 }
 
 /* --- LLCEvict ------------------------------------------------------------
- * Writes more data than the LLC can hold, without an explicit clflush.
- * The cache evicts itself by exceeding its capacity. This gives the IMC
- * organic, unpredictable write-back bursts at undefined points in time -
- * exactly what happens during normal gaming/workloads, but with controlled
- * patterns for verification.
- * Uncovers errors that only appear under a realistic mixed-workload load.
- * PRECONDITION, not checked at runtime (D-09): windows A and B must each be
- * larger than the LLC, otherwise window B does not evict window A in phase 2
- * in the first place, and phase 3 reads A back from the cache instead of
- * from DRAM - errors would then still be real (no false positives), but the
- * test loses its actual effect. Critical with a small RAM% share or many
- * threads (smaller buffer per thread => smaller window per half). With
- * typical usage (large buffer, few threads) unproblematic, see the
- * compute_stress_window() counterpart at the row-based tests for the same
- * thought.
+ * Writes more data than the LLC can hold, without an explicit clflush: the
+ * cache evicts itself by exceeding its capacity, so write-backs reach the
+ * IMC at points in time the test does not control.
+ * Cross eviction (v0.12.0, review of tests 0-4, points 5 and 9): the buffer
+ * is split into halves A and B. Each iteration verifies A block by block
+ * (4 KiB) while it rewrites B block by block, then verifies B while it
+ * rewrites A with the next pattern. Verify reads, RFOs of the new stores
+ * and write-backs of evicted lines reach the controller at the same time,
+ * and every half is read back one half later than it was written. No pass
+ * is left unverified (before: A was written twice per iteration and the
+ * second pattern never checked, and each read-back ran as its own pass).
+ * 16 threads: 72 GB/s at the DRAM, two reads per write (UMC, 03.12.2026).
+ * PRECONDITION, not checked at runtime (D-09): each half must be larger
+ * than the LLC, otherwise the verify reads hit the cache instead of DRAM -
+ * errors would still be real (no false positives), but the test loses its
+ * effect. Critical with a small RAM% share or many threads.
  * ---------------------------------------------------------------------- */
+#define LLCEVICT_BLOCK 512   /* words per block = 4 KiB */
+
+static inline uint64_t llcevict_seed_a(const ThreadCtx *ctx, uint64_t it)
+{
+    return ctx->seed ^ (it * 0x123456789ABCULL);
+}
+static inline uint64_t llcevict_seed_b(const ThreadCtx *ctx, uint64_t it)
+{
+    return ~llcevict_seed_a(ctx, it) ^ (it * 0xFEDCBA987654ULL);
+}
+
+/* One cross pass: verify `ver` (stream sv) block by block and rewrite `wr`
+ * (stream sw) block by block in between. Returns 1 on deadline. */
+static int llcevict_cross(ThreadCtx *ctx, uint64_t *ver, size_t ver_off,
+                      uint64_t sv, uint64_t *wr, uint64_t sw, size_t half,
+                      uint64_t *err, uint64_t *bytes_iter)
+{
+    for (size_t b = 0; b < half && !g_stop; b += LLCEVICT_BLOCK) {
+        if ((b & 0xFFFF) == 0 && ctx->use_deadline &&
+            deadline_passed(&ctx->deadline))
+            return 1;
+        size_t e = (half - b < LLCEVICT_BLOCK) ? half : b + LLCEVICT_BLOCK;
+        for (size_t i = b; i < e; i++) {
+            uint64_t exp = xorshift64(&sv);
+            if (ver[i] != exp) {
+                log_error(ctx->thread_id, "LLCEvict",
+                          (uint64_t)(ver_off + i) * 8, exp, ver[i], &ver[i]);
+                (*err)++;
+            }
+        }
+        for (size_t i = b; i < e; i++)
+            wr[i] = xorshift64(&sw);
+        *bytes_iter += 2 * (e - b) * sizeof(uint64_t);
+    }
+    return 0;
+}
+
 static uint64_t test_llcevict(ThreadCtx *ctx)
 {
-    uint64_t *p   = (uint64_t *)ctx->buf;
-    size_t    n   = ctx->size / sizeof(uint64_t);
-    uint64_t  err = 0, iter = 0;
-
-    /* Split buffer into two windows. Precondition: every window > LLC
-     * (typ. 32-64 MiB), not checked here (D-09, see the function comment
-     * above). Each window is written in full and only read back after the
-     * other window's write pass has pushed it out of the cache - the passes
-     * run one after another, never interleaved. */
-    size_t half = n / 2;
+    uint64_t *p    = (uint64_t *)ctx->buf;
+    size_t    n    = ctx->size / sizeof(uint64_t);
+    uint64_t  err  = 0, iter = 0;
+    size_t    half = n / 2;
     uint64_t *winA = p;
     uint64_t *winB = p + half;
+    uint64_t  bytes_iter = 0;
+
+    /* A holds SA(0) before the first iteration. */
+    uint64_t s = llcevict_seed_a(ctx, 0);
+    for (size_t i = 0; i < half; i++) {
+        if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+            deadline_passed(&ctx->deadline))
+            goto llcevict_done;
+        winA[i] = xorshift64(&s);
+        bytes_iter += sizeof(uint64_t);
+    }
 
     do {
-        uint64_t seed_a = ctx->seed ^ (iter * 0x123456789ABCULL);
-        uint64_t seed_b = ~seed_a    ^ (iter * 0xFEDCBA987654ULL);
-        uint64_t bytes_iter = 0;
-        size_t i;
-
-        /* Phase 1: Write A with known pattern (no flush — let cache fill) */
-        uint64_t s = seed_a;
-        for (i = 0; i < half; i++) {
-            /* C-11: mid-loop deadline check, masked (0xFFFF). */
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto llcevict_done;
-            }
-            winA[i] = xorshift64(&s);
-            bytes_iter += sizeof(uint64_t);
-        }
-
-        /* Phase 2: Write B — this forces A's dirty lines to evict to DRAM */
-        s = seed_b;
-        for (i = 0; i < half; i++) {
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto llcevict_done;
-            }
-            winB[i] = xorshift64(&s);
-            bytes_iter += sizeof(uint64_t);
-        }
-
-        /* Full memory barrier — all write-backs must complete */
-        _mm_mfence();
-
-        /* Phase 3: Re-read A — must come from DRAM since B evicted it.
-         * Any bit-flip that occurred during write-back is detected here. */
-        s = seed_a;
-        for (i = 0; i < half && !g_stop; i++) {
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto llcevict_done;
-            }
-            uint64_t exp = xorshift64(&s);
-            if (winA[i] != exp) {
-                log_error(ctx->thread_id, "LLCEvict",
-                          (uint64_t)i * 8, exp, winA[i],
-                          &winA[i]);
-                err++;
-            }
-            bytes_iter += sizeof(uint64_t);
-        }
-
-        /* Phase 4: write A again in full (pattern sa2, never verified - the
-         * next iteration's phase 1 overwrites it), then read B back. The two
-         * passes are sequential, not a cross-eviction (Review Tests 0-4,
-         * points 5 and 9, open). */
-        if (!g_stop) {
-            uint64_t sa2 = seed_a ^ 0xDEAD000000000000ULL;
-            s = sa2;
-            for (i = 0; i < half; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto llcevict_done;
-                }
-                winA[i] = xorshift64(&s);   /* evicts B back to DRAM */
-                bytes_iter += sizeof(uint64_t);
-            }
-
-            _mm_mfence();
-
-            s = seed_b;
-            for (i = 0; i < half && !g_stop; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto llcevict_done;
-                }
-                uint64_t exp = xorshift64(&s);
-                if (winB[i] != exp) {
-                    log_error(ctx->thread_id, "LLCEvict",
-                              (uint64_t)(half + i) * 8, exp, winB[i],
-                              &winB[i]);
-                    err++;
-                }
-                bytes_iter += sizeof(uint64_t);
-            }
-        }
+        /* verify A (SA(iter)) while writing B (SB(iter)) */
+        if (llcevict_cross(ctx, winA, 0, llcevict_seed_a(ctx, iter), winB,
+                       llcevict_seed_b(ctx, iter), half, &err, &bytes_iter))
+            goto llcevict_done;
+        if (g_stop) break;
+        /* verify B (SB(iter)) while writing A (SA(iter + 1)) */
+        if (llcevict_cross(ctx, winB, half, llcevict_seed_b(ctx, iter), winA,
+                       llcevict_seed_a(ctx, iter + 1), half, &err, &bytes_iter))
+            goto llcevict_done;
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+        bytes_iter = 0;
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
-llcevict_done:;
+llcevict_done:
+    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
 
     ctx->errors += err;
     return err;
@@ -5065,18 +5031,21 @@ hotretain_done:;
 
 
 /* --- DependentChain --------------------------------------------------------------
- * Dependent read chain: every address read determines the next one, so at
- * most one read per thread is in flight (isolated reads with a pause in
- * between, ~89 ns per step at 16 threads). Detection does NOT come from the
- * chain: every step compares the word read with the expected successor and
- * stops at the first mismatch, so an error is found at the corrupted word
- * itself and nothing propagates (that argument holds for computations
- * without a reference value per step, like y-cruncher, not here).
- * What the timing sweep supports is the write pass: it stores in Feistel
- * order with normal stores, i.e. scattered RFOs and write-backs. At
- * tWTR_L -5 and tCL -2 DependentChain and PointerChase fail within 2-4 s,
- * RdRdStress (same kind of read pass, sequential writes) does not.
- * Review 14.11.2026, research/Review_Tests_0-4/.
+ * Dependent read chain over lines: word 0 of every line holds the index of
+ * the next line, so at most one read per thread is in flight (isolated
+ * reads with a pause in between). Words 1-7 are check words. Detection does
+ * NOT come from the chain: every step verifies the seven check words and
+ * compares the pointer with the expected successor, stopping at the first
+ * wrong pointer, so an error is found at the corrupted word itself and
+ * nothing propagates.
+ * What the timing sweep supports is the write pass: the check words are
+ * stored in Feistel word order with normal stores, i.e. scattered RFOs and
+ * write-backs. At tWTR_L -5 and tCL -2 DependentChain and PointerChase fail
+ * within 2-4 s, RdRdStress (sequential writes) does not.
+ * Review 14.11.2026, research/Review_Tests_0-4/. Chain over lines since
+ * v0.12.0 (point 10; before: a word chain that verified one word per line):
+ * an iteration is about 4x shorter, 16 threads 909 M activates per second
+ * against 488 M before (UMC, 03.12.2026).
  * ---------------------------------------------------------------------- */
 static uint64_t test_dependentchain(ThreadCtx *ctx)
 {
@@ -5084,129 +5053,110 @@ static uint64_t test_dependentchain(ThreadCtx *ctx)
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    if (n < 2) { ctx->errors += err; return err; }
-
-    /* Cap window to 2^26 entries = 512 MiB per thread (v0.12.0; 48M since
-     * v0.6.1, 32M before). v5.10: no malloc needed any more (see the Feistel
-     * comment above) - the limit only controls how large the window walked
-     * per iteration is (coverage of the whole buffer still comes from
-     * sliding across several iterations/passes).
-     * feistel_half_bits_for() rounds the bit width up to even numbers, so
-     * the Feistel domain is the next power of four. 32M = 2^25 put it at
-     * twice the value range - 50% cycle walking rejection with an
-     * unpredictable branch (54.6 ns/call); 48M cut that to 25%
-     * (25.3 ns/call). At exactly 2^26 domain and window coincide and the
-     * rejection is zero. Measured with 8 threads together with the carried
-     * successor below: write loop 35.4 -> 14.9 ns per element, 31% more
-     * chain steps per test time. Chunks below 512 MiB fall back to n as
-     * before (the min() below). */
-    static const size_t MAX_WINDOW = 64UL * 1024 * 1024; /* 2^26 uint64 = 512 MiB */
+    static const size_t MAX_WINDOW = 64UL * 1024 * 1024; /* 2^26 words */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
+    wn &= ~(size_t)7;                     /* whole lines */
+    size_t wl = wn / 8;
+    if (wl < 2) { ctx->errors += err; return err; }
 
-    /* v5.10: the bit width depends only on wn, which no longer changes for
-     * the entire function runtime - compute it once outside the iteration
-     * loop. */
-    int half_bits = feistel_half_bits_for(wn);
+    int hb_l = feistel_half_bits_for(wl);
+    int hb_w = feistel_half_bits_for(wn);
 
-    /* Full coverage mode: tiles of wn words instead of the slide below. */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
         ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t), 0) : 0;
 
     do {
         if (iter > 0) cover_advance(ctx, &cw, iter, &cov_off);
-        uint64_t seed    = ctx->seed ^ (iter * 0xABCD1234EF005678ULL)
-                                     ^ ((uint64_t)ctx->thread_id << 32);
-        uint64_t key     = seed ^ 0xFEEDBEEF00000000ULL;
-        uint64_t permkey = seed ^ 0x5A5A5A5A5A5A5A5AULL;
-        uint64_t bytes_iter = 0; /* only for the C-11 deadline exit below;
-                                   * the regular end-of-iteration path (also
-                                   * on an early break due to an error) books
-                                   * the full 2*wn unchanged as before. */
+        uint64_t seed     = ctx->seed ^ (iter * 0xABCD1234EF005678ULL)
+                                      ^ ((uint64_t)ctx->thread_id << 32);
+        uint64_t key      = seed ^ 0xFEEDBEEF00000000ULL;
+        uint64_t key2     = seed ^ 0x0BADC0DE00000000ULL;
+        uint64_t permkey  = seed ^ 0x5A5A5A5A5A5A5A5AULL;
+        uint64_t permkey2 = seed ^ 0xA5C3A5C3A5C3A5C3ULL;
+        uint64_t bytes_iter = 0;
 
-        /* Slide window each iteration.
-         * The start point additionally depends on the seed, not only on
-         * iter: iter starts over at 0 in EVERY pass, which made the window
-         * sequence identical in all passes -- on large buffers pass 2 walked
-         * exactly the same addresses as pass 1, only with a different data
-         * pattern. Precisely where the chunk is larger than what one time
-         * window can push through (from about 2x32 GiB on), the rest of the
-         * chunk therefore stayed untouched for the entire run. ctx->seed
-         * contains the pass number (see main()), so the whole sequence
-         * shifts per pass. Same idiom as compute_stress_window(); the iter
-         * slide itself is unchanged. */
-        size_t span = n - wn + 1;   /* wn <= n; same form as PointerChase */
+        size_t span = n - wn + 1;
         size_t window_start =
             (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
                      % (uint64_t)span);
         if (cw.ntiles) window_start = cov_off / sizeof(uint64_t);
         uint64_t *wp = p + window_start;
 
-        /* v5.10: perm(k) is now computed on demand via the Feistel bijection
-         * instead of read from an array pre-shuffled with Fisher-Yates -
-         * 0 bytes of extra memory, independent of wn or thread count (the
-         * root cause of the reclaim livelock freeze, see the comment above).
-         * Functionally identical: PERM(k) is still a true bijection on
-         * [0, wn), reseeded per iteration. */
-        #define DEPENDENTCHAIN_PERM(k) feistel_permute((uint64_t)(k), permkey, half_bits, wn)
+        #define DEPCHAIN_PERM_LINE(k) feistel_permute((uint64_t)(k), permkey,  hb_l, wl)
+        #define DEPCHAIN_PERM_WORD(k) feistel_permute((uint64_t)(k), permkey2, hb_w, wn)
 
-        /* Write linked list: wp[perm(k)] = perm((k+1)%wn) ^ key.
-         * v0.12.0: the successor is carried over to the next step instead of
-         * computing every permutation twice (perm(k+1) here and again as
-         * perm(k) one step later) - the loop was compute bound and took 35%
-         * of the test time. Same stores in the same order. */
-        uint64_t cur = DEPENDENTCHAIN_PERM(0);
-        for (size_t k = 0; k < wn; k++) {
-            /* C-11: mid-loop deadline check, masked (0xFFFF) - wn can span up
-             * to 64M elements. */
+        /* chain: word 0 of every line points to the next line */
+        uint64_t cur = DEPCHAIN_PERM_LINE(0);
+        for (size_t k = 0; k < wl; k++) {
             if ((k & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto dependentchain_done;
             }
-            uint64_t nxt = DEPENDENTCHAIN_PERM((k + 1) % wn);
-            wp[cur] = nxt ^ key;
+            uint64_t nxt = DEPCHAIN_PERM_LINE((k + 1) % wl);
+            wp[cur * 8] = nxt ^ key;
             cur = nxt;
+            bytes_iter += sizeof(uint64_t);
+        }
+        /* check words 1..7 of every line, scattered word order */
+        for (size_t k = 0; k < wn; k++) {
+            if ((k & 0xFFFF) == 0 && ctx->use_deadline &&
+                deadline_passed(&ctx->deadline)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto dependentchain_done;
+            }
+            uint64_t j = DEPCHAIN_PERM_WORD(k);
+            if ((j & 7) == 0) continue;
+            wp[j] = j ^ key2;
             bytes_iter += sizeof(uint64_t);
         }
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
 
-        /* Walk the chain: start at perm(0), each read gives next index.
-         * Relevant to hardness and unchanged: `pos = actual` depends
-         * exclusively on the value READ FROM MEMORY, not on
-         * DEPENDENTCHAIN_PERM() - the actual pointer chase chain stays exactly as
-         * data dependent as before. */
-        size_t pos = (size_t)DEPENDENTCHAIN_PERM(0);
-        for (size_t step = 0; step < wn && !g_stop; step++) {
+        size_t pos = (size_t)DEPCHAIN_PERM_LINE(0);
+        for (size_t step = 0; step < wl && !g_stop; step++) {
             if ((step & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto dependentchain_done;
             }
-            size_t   expected = (size_t)DEPENDENTCHAIN_PERM((step + 1) % wn);
-            uint64_t raw      = *(volatile uint64_t *)(wp + pos);
-            size_t   actual   = (size_t)(raw ^ key);
+            size_t    expected = (size_t)DEPCHAIN_PERM_LINE((step + 1) % wl);
+            uint64_t *line     = wp + pos * 8;
+            uint64_t  raw      = *(volatile uint64_t *)line;
+            size_t    actual   = (size_t)(raw ^ key);
 
+            uint64_t d = 0;
+            for (size_t w = 1; w < 8; w++)
+                d |= line[w] ^ ((uint64_t)(pos * 8 + w) ^ key2);
+            if (d) {
+                for (size_t w = 1; w < 8; w++) {
+                    uint64_t exp = (uint64_t)(pos * 8 + w) ^ key2;
+                    uint64_t got = *(volatile uint64_t *)(line + w);
+                    if (got != exp) {
+                        log_error(ctx->thread_id, "DependentChain",
+                                  (uint64_t)(window_start + pos * 8 + w) * 8,
+                                  exp, got,
+                                  (const volatile uint64_t *)(line + w));
+                        err++;
+                    }
+                }
+            }
             if (actual != expected) {
                 log_error(ctx->thread_id, "DependentChain",
-                          (uint64_t)(window_start + pos) * 8,
+                          (uint64_t)(window_start + pos * 8) * 8,
                           (uint64_t)expected ^ key, raw,
-                          (const volatile uint64_t *)(wp + pos));
+                          (const volatile uint64_t *)line);
                 err++;
                 break;
             }
             pos = actual;
-            bytes_iter += sizeof(uint64_t);
+            bytes_iter += 64;
         }
-        #undef DEPENDENTCHAIN_PERM
+        #undef DEPCHAIN_PERM_LINE
+        #undef DEPCHAIN_PERM_WORD
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
-        /* Write pass + pointer chase read pass over the (possibly windowed)
-         * wn window - with large buffers smaller than ctx->size, which is
-         * correct. Deliberately still the full formula instead of bytes_iter
-         * (see the comment at its declaration above) - unchanged compared to
-         * before C-11. */
         __atomic_fetch_add(&g_bytes_done, 2ULL * wn * sizeof(uint64_t), __ATOMIC_RELAXED);
     } while (!g_stop && ctx->use_deadline && !deadline_passed(&ctx->deadline));
 dependentchain_done:;
@@ -5216,6 +5166,18 @@ dependentchain_done:;
     return err;
 }
 
+/* --- PointerChase ----------------------------------------------------------
+ * Scattered write pass (one word store per Feistel index: an RFO plus a
+ * write-back for nearly every store, the property the timing sweep
+ * supports), then independent reads of whole lines in a second Feistel
+ * order with a prefetch batch of 16 lines; every line is verified in full
+ * (v0.12.0, review point 8; before: one word read and checked per index).
+ * Unlike RdRdStress (dense random reads) the weight lies on the scattered
+ * writes. The window stays 2^26 words; the line domain 2^23 costs 50 %
+ * Feistel rejection.
+ * ---------------------------------------------------------------------- */
+#define POINTERCHASE_BATCH 16
+
 static uint64_t test_pointerchase(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
@@ -5224,32 +5186,26 @@ static uint64_t test_pointerchase(ThreadCtx *ctx)
 
     if (n < 2) { ctx->errors += err; return err; }
 
-    /* Cap window to 2^26 entries (v0.12.0, 48M before) - see the detailed
-     * rationale in the comment at test_dependentchain above: domain and
-     * window coincide, no Feistel rejection (measured with 8 threads: read
-     * pass 60.3 -> 47.8 ns per read). */
-    static const size_t MAX_WINDOW = 64UL * 1024 * 1024; /* 2^26 uint64 = 512 MiB */
+    static const size_t MAX_WINDOW = 64UL * 1024 * 1024; /* 2^26 words */
     size_t wn = (n < MAX_WINDOW) ? n : MAX_WINDOW;
+    size_t wl = wn / 8;
 
     int half_bits = feistel_half_bits_for(wn);
+    int hb_l      = feistel_half_bits_for(wl ? wl : 1);
 
-    /* Full coverage mode, see test_dependentchain(). */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
         ? cover_begin(ctx, &cw, wn * sizeof(uint64_t), sizeof(uint64_t), 0) : 0;
 
     do {
         if (iter > 0) cover_advance(ctx, &cw, iter, &cov_off);
-        uint64_t seed    = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
-                                     ^ ((uint64_t)ctx->thread_id << 40);
-        uint64_t key     = seed ^ 0xC0FFEE0000000000ULL;
-        uint64_t permkey = seed ^ 0x3C3C3C3C3C3C3C3CULL;
+        uint64_t seed     = ctx->seed ^ (iter * 0x9E3779B97F4A7C15ULL)
+                                      ^ ((uint64_t)ctx->thread_id << 40);
+        uint64_t key      = seed ^ 0xC0FFEE0000000000ULL;
+        uint64_t permkey  = seed ^ 0x3C3C3C3C3C3C3C3CULL;
+        uint64_t permkey2 = seed ^ 0xC3C3C3C3C3C3C3C3ULL;
         uint64_t bytes_iter = 0;
 
-        /* Slide window each iteration so full buffer is covered over time.
-         * The start point additionally comes from ctx->seed -- see the
-         * detailed rationale in the identically worded comment at
-         * test_dependentchain(). */
         size_t span = n - wn + 1;
         size_t window_start =
             (size_t)(((mix64(ctx->seed) % (uint64_t)span) + iter * (wn / 2))
@@ -5257,37 +5213,53 @@ static uint64_t test_pointerchase(ThreadCtx *ctx)
         if (cw.ntiles) window_start = cov_off / sizeof(uint64_t);
         uint64_t *wp = p + window_start;
 
-        /* v5.10: perm(i) via the Feistel bijection instead of a Fisher-Yates
-         * array, 0 bytes of extra memory (see the test_dependentchain comment).
-         * idx was a locally computable quantity traversed sequentially here
-         * even before (no data dependency chain as in DependentChain) - the
-         * hardness comes purely from the scattering of the addresses, which
-         * is preserved identically. */
-        #define POINTERCHASE_PERM(i) feistel_permute((uint64_t)(i), permkey, half_bits, wn)
-
-        /* Write: wp[perm(i)] = perm(i) ^ key */
+        /* Write: unchanged, scattered word stores */
         for (size_t i = 0; i < wn; i++) {
-            /* C-11: mid-loop deadline check, masked (0xFFFF) - wn can span up
-             * to 64M elements. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto pointerchase_done;
             }
-            uint64_t idx = POINTERCHASE_PERM(i);
+            uint64_t idx = feistel_permute((uint64_t)i, permkey, half_bits, wn);
             wp[idx] = idx ^ key;
             bytes_iter += sizeof(uint64_t);
         }
         flush_buffer((uint8_t *)wp, wn * sizeof(uint64_t));
 
-        /* Read back in permuted order — random jumps through the window */
-        for (size_t i = 0; i < wn && !g_stop; i++) {
+        /* Read: whole lines in a second permutation, batch prefetch */
+        for (size_t i = 0; i < wl && !g_stop; i += POINTERCHASE_BATCH) {
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto pointerchase_done;
             }
-            size_t   idx = (size_t)POINTERCHASE_PERM(i);
+            size_t lb[POINTERCHASE_BATCH];
+            size_t nb = (wl - i < POINTERCHASE_BATCH) ? wl - i : POINTERCHASE_BATCH;
+            for (size_t b = 0; b < nb; b++) {
+                lb[b] = (size_t)feistel_permute(i + b, permkey2, hb_l, wl) * 8;
+                _mm_prefetch((const char *)(wp + lb[b]), _MM_HINT_T0);
+            }
+            for (size_t b = 0; b < nb; b++) {
+                uint64_t d = 0;
+                for (size_t w = 0; w < 8; w++)
+                    d |= wp[lb[b] + w] ^ ((uint64_t)(lb[b] + w) ^ key);
+                if (!d) continue;
+                for (size_t w = 0; w < 8; w++) {
+                    size_t   idx = lb[b] + w;
+                    uint64_t exp = (uint64_t)idx ^ key;
+                    uint64_t got = *(volatile uint64_t *)(wp + idx);
+                    if (got != exp) {
+                        log_error(ctx->thread_id, "PointerChase",
+                                  (uint64_t)(window_start + idx) * 8, exp, got,
+                                  (const volatile uint64_t *)(wp + idx));
+                        err++;
+                    }
+                }
+            }
+            bytes_iter += nb * 64;
+        }
+        /* words past the last whole line */
+        for (size_t idx = wl * 8; idx < wn && !g_stop; idx++) {
             uint64_t exp = (uint64_t)idx ^ key;
             uint64_t got = *(volatile uint64_t *)(wp + idx);
             if (got != exp) {
@@ -5296,9 +5268,7 @@ static uint64_t test_pointerchase(ThreadCtx *ctx)
                           (const volatile uint64_t *)(wp + idx));
                 err++;
             }
-            bytes_iter += sizeof(uint64_t);
         }
-        #undef POINTERCHASE_PERM
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
@@ -5313,25 +5283,29 @@ pointerchase_done:;
 
 /* --- AddrBitReverse -----------------------------------------------------------
  * FFT bit reversal access pattern: the word index is mirrored bit by bit.
- * Phase 1 writes sequentially, phase 2 reads in bit-reversed order, phase 3
- * writes in bit-reversed order and reads back in bit-reversed order.
+ * Phase 1 writes sequentially, phase 2 reads whole lines in bit-reversed
+ * line order, phase 3 stores words in bit-reversed order and reads the
+ * window back line by line in bit-reversed line order (v0.12.0, review
+ * point 21; before, both read passes fetched single words and checked one
+ * word per line).
  *
  * What it does at the DRAM (review 14.11.2026, corrected in v0.12.0; the
  * earlier header claimed address-bit / dual-channel interleave stress and
  * that y-cruncher uses the pattern, neither is backed):
- *  - The reads behave like a random order (1.1-1.2 activates per read, no
- *    sign of same-bank clustering; Zen 4/5 hash the bank bits). The fastest
- *    changing bits are the TOP bits of the window, and above the 2 MiB page
- *    (4 KiB under Windows) they only pick an arbitrary physical frame.
+ *  - The reads behave like a random order (measured with the earlier word
+ *    reads: 1.1-1.2 activates per read, no sign of same-bank clustering;
+ *    Zen 4/5 hash the bank bits). The fastest changing bits are the TOP
+ *    bits of the window, and above the 2 MiB page (4 KiB under Windows)
+ *    they only pick an arbitrary physical frame.
  *  - The bit-reversed write pass is the test's own: every 8-byte store hits
  *    a line no longer in cache, one DRAM read plus one full write back, so
  *    each line is read and written eight times. 16 threads: ~600 M reads,
  *    450 M writes and 1.1 G activates per second in that phase, 22-27 % of
- *    the test time; averaged over the test 825 M/s against 650 M/s for
- *    LLCEvict, second only to RandomRowMix (1.1 G/s, review of tests 10-14).
- *  - Only one eighth of every line read is checked, like RdRdStress and
- *    PointerChase. Iteration time grows linearly with the window, about
- *    12 s per GiB with 16 threads on the 9800X3D.
+ *    the test time; averaged over the test 921 M activates per second
+ *    with the line reads (UMC, 03.12.2026; 778 M with the word reads).
+ *  - Iteration time grows linearly with the window (measured with the word
+ *    reads: 12 s per GiB with 16 threads on the 9800X3D, 17 s per GiB with
+ *    32 threads on a 9950X3D).
  * ---------------------------------------------------------------------- */
 /* Bit reversal via masks + bswap instead of a loop. The loop used here
  * previously ran `bits` times (25-28 iterations with large buffers) and sat
@@ -5352,21 +5326,65 @@ static inline size_t bit_reverse(size_t val, int bits)
     return (size_t)(rampage_rev64((uint64_t)val) >> (64 - bits));
 }
 
+#define ADDRBITREV_BATCH 16
+
+/* Verifies the window line by line in bit-reversed line order. phase 0:
+ * q[j] = j ^ key, phase 1: q[j] = rev(j) ^ key. Returns 1 on deadline. */
+static int addrbitreverse_verify(ThreadCtx *ctx, const uint64_t *q, size_t n_pow2,
+                     int bits, size_t window_start, uint64_t key, int phase,
+                     uint64_t *err, uint64_t *bytes_iter)
+{
+    int    lbits = bits - 3;
+    size_t nl    = n_pow2 >> 3;
+    for (size_t i = 0; i < nl && !g_stop; i += ADDRBITREV_BATCH) {
+        if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+            deadline_passed(&ctx->deadline))
+            return 1;
+        size_t lb[ADDRBITREV_BATCH];
+        size_t nb = (nl - i < ADDRBITREV_BATCH) ? nl - i : ADDRBITREV_BATCH;
+        for (size_t b = 0; b < nb; b++) {
+            lb[b] = bit_reverse(i + b, lbits) << 3;
+            _mm_prefetch((const char *)(q + lb[b]), _MM_HINT_T0);
+        }
+        for (size_t b = 0; b < nb; b++) {
+            uint64_t d = 0;
+            for (size_t w = 0; w < 8; w++) {
+                size_t j = lb[b] + w;
+                uint64_t exp = (phase ? (uint64_t)bit_reverse(j, bits)
+                                      : (uint64_t)j) ^ key;
+                d |= q[j] ^ exp;
+            }
+            if (!d) continue;
+            for (size_t w = 0; w < 8; w++) {
+                size_t   j   = lb[b] + w;
+                uint64_t exp = (phase ? (uint64_t)bit_reverse(j, bits)
+                                      : (uint64_t)j) ^ key;
+                uint64_t got = *(volatile uint64_t *)(q + j);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "AddrBitReverse",
+                              (uint64_t)(window_start + j) * 8, exp, got,
+                              (const volatile uint64_t *)(q + j));
+                    (*err)++;
+                }
+            }
+        }
+        *bytes_iter += nb * 64;
+    }
+    return 0;
+}
+
 static uint64_t test_addrbitreverse(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    /* Find highest power of 2 <= n for clean bit-reversal */
     int bits = 0;
     size_t n_pow2 = 1;
     while (n_pow2 * 2 <= n) { n_pow2 *= 2; bits++; }
 
-    if (bits < 2) { ctx->errors += err; return err; }
+    if (bits < 4) { ctx->errors += err; return err; }
 
-    /* Full coverage mode: two tiles of n_pow2 words (start and end of the
-     * chunk) instead of the slide below, see test_dependentchain(). */
     CoverWalk cw = { .ntiles = 0 };
     size_t    cov_off = g_full_coverage
         ? cover_begin(ctx, &cw, n_pow2 * sizeof(uint64_t), sizeof(uint64_t), 0)
@@ -5379,14 +5397,6 @@ static uint64_t test_addrbitreverse(ThreadCtx *ctx)
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* v0.7.0 (C-05): n_pow2 is the largest power of two <= n. If n sits
-         * just above a power, up to almost half of the thread chunk stayed
-         * untouched for the entire runtime. The window now slides through
-         * [0, n) per iteration (same pattern as in DependentChain/PointerChase), so
-         * that the complete chunk is covered across several iterations. */
-        /* The start point additionally comes from ctx->seed -- see the
-         * detailed rationale in the identically worded comment at
-         * test_dependentchain(). */
         size_t span = n - n_pow2 + 1;
         size_t window_start = (n > n_pow2)
                              ? (size_t)(((mix64(ctx->seed) % (uint64_t)span)
@@ -5395,12 +5405,8 @@ static uint64_t test_addrbitreverse(ThreadCtx *ctx)
         if (cw.ntiles) window_start = cov_off / sizeof(uint64_t);
         uint64_t *q = p + window_start;
 
-        /* Phase 1: write sequentially */
+        /* Phase 1: write sequentially (unchanged) */
         for (i = 0; i < n_pow2; i++) {
-            /* C-11: mid-loop deadline check, masked (0xFFFF) - with a large
-             * chunk a single iteration here can take double-digit seconds,
-             * exactly the main example for the overshoot risk named in the
-             * hardening plan. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
@@ -5409,35 +5415,16 @@ static uint64_t test_addrbitreverse(ThreadCtx *ctx)
             q[i] = (uint64_t)i ^ key;
             bytes_iter += sizeof(uint64_t);
         }
-        /* v0.7.0: flush only the n_pow2 window actually written - previously
-         * phase 1 flushed ctx->size (the complete chunk) while phase 3
-         * flushed only n_pow2*8 bytes, inconsistent with each other and, with
-         * the sliding window, wrong anyway (it would needlessly evict data
-         * outside the current window). Both phases now flush only the
-         * window, identically. */
         flush_buffer((uint8_t *)q, n_pow2 * sizeof(uint64_t));
 
-        /* Phase 2: read in bit-reversed order */
-        for (i = 0; i < n_pow2 && !g_stop; i++) {
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto addrbitreverse_done;
-            }
-            size_t rev  = bit_reverse(i, bits);
-            uint64_t exp = (uint64_t)rev ^ key;
-            uint64_t got = *(volatile uint64_t *)(q + rev);
-            if (got != exp) {
-                log_error(ctx->thread_id, "AddrBitReverse",
-                          (uint64_t)(window_start + rev) * 8, exp, got,
-                          (const volatile uint64_t *)(q + rev));
-                err++;
-            }
-            bytes_iter += sizeof(uint64_t);
+        /* Phase 2: whole lines in bit-reversed line order */
+        if (addrbitreverse_verify(ctx, q, n_pow2, bits, window_start, key, 0,
+                      &err, &bytes_iter)) {
+            __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+            goto addrbitreverse_done;
         }
 
-        /* Phase 3: write in bit-reversed order (read + write per store at the
-         * DRAM, see the header), then read back in bit-reversed order */
+        /* Phase 3: bit-reversed word stores (unchanged), then whole lines */
         if (!g_stop) {
             uint64_t key2 = ~key ^ (iter * 0xAA55AA55AA55AA55ULL);
             for (i = 0; i < n_pow2; i++) {
@@ -5452,22 +5439,10 @@ static uint64_t test_addrbitreverse(ThreadCtx *ctx)
             }
             flush_buffer((uint8_t *)q, n_pow2 * sizeof(uint64_t));
 
-            for (i = 0; i < n_pow2 && !g_stop; i++) {
-                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                    deadline_passed(&ctx->deadline)) {
-                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                    goto addrbitreverse_done;
-                }
-                size_t rev  = bit_reverse(i, bits);
-                uint64_t exp = (uint64_t)i ^ key2;
-                uint64_t got = *(volatile uint64_t *)(q + rev);
-                if (got != exp) {
-                    log_error(ctx->thread_id, "AddrBitReverse",
-                              (uint64_t)(window_start + rev) * 8, exp, got,
-                              (const volatile uint64_t *)(q + rev));
-                    err++;
-                }
-                bytes_iter += sizeof(uint64_t);
+            if (addrbitreverse_verify(ctx, q, n_pow2, bits, window_start, key2, 1,
+                          &err, &bytes_iter)) {
+                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                goto addrbitreverse_done;
             }
         }
 
@@ -7259,100 +7234,111 @@ busturnaround_done:;
 /* --- RdRdStress ------------------------------------------------------------
  * Originally meant for tRDRD_SC/SD/DD (minimum distance between consecutive
  * reads by source). Measured (review 14.11.2026, research/Review_Tests_0-4/)
- * it is something else: after a short sequential write pass (1.7% of the
- * time) it reads one word from each of four regions per Feistel index, i.e.
- * random reads over the whole chunk - 788 M CAS reads and 583 M activates
- * per second at 16 threads, one activate per 1.45 reads. The timing sweep
- * fits that: tRCD -3 fails after 2 s, tRP and tRAS within a pass, while at
- * tRDRD_SCL -3 it passed and six other tests failed. Tightly consecutive
- * reads come from streaming instead (a single sequential reader produces
- * more CAS reads per second at 7.5 reads per activate). SD/DD do not apply
- * with one DIMM per channel anyway. Name kept, diagnosis moved to
- * tRCD/tRP/tRAS (v0.12.0).
- * Open: only one of the eight words of every fetched line is verified.
+ * it is something else: after a short sequential write pass it reads
+ * randomly over four regions, i.e. over the whole chunk - activate-heavy.
+ * The timing sweep fits that: tRCD -3 fails after 2 s, tRP and tRAS within
+ * a pass, while at tRDRD_SCL -3 it passed and six other tests failed.
+ * Tightly consecutive reads come from streaming instead (a single
+ * sequential reader produces more CAS reads per second at 7.5 reads per
+ * activate). SD/DD do not apply with one DIMM per channel anyway. Name
+ * kept, diagnosis moved to tRCD/tRP/tRAS (v0.12.0).
+ * Since v0.12.0 (review point 8) every fetched line is verified in full
+ * (one line of each region per Feistel index, batch of 4 with prefetch),
+ * and each write pass is followed by 8 read rounds with a fresh Feistel
+ * key, so reads still dominate: 16 threads 862 M CAS reads and 806 M
+ * activates per second (UMC, 03.12.2026; before 843 M and 698 M).
  * ---------------------------------------------------------------------- */
+#define RDRDSTRESS_ROUNDS 8
+#define RDRDSTRESS_BATCH  4
+
 static uint64_t test_rdrdstress(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
     size_t    n   = ctx->size / sizeof(uint64_t);
     uint64_t  err = 0, iter = 0;
 
-    /* Split buffer into 4 regions and read one word from each per step.
-     * Userspace can't control the physical bank/rank mapping, so this does
-     * not target tRDRD_SC/SD/DD: the result is dense random reads with
-     * about one activate per 1.45 reads (see the function comment). */
     size_t region = n / 4;
     if (region < 1024) { ctx->errors += err; return err; }
 
-    uint64_t *r0 = p;
-    uint64_t *r1 = p + region;
-    uint64_t *r2 = p + region * 2;
-    uint64_t *r3 = p + region * 3;
-
-    /* v0.7.0 (C-17): region does not change within the function, so the
-     * bit width for the Feistel bijection is computed once up front. */
-    int half_bits = feistel_half_bits_for(region);
+    uint64_t *r[4] = { p, p + region, p + region * 2, p + region * 3 };
+    size_t    rl   = region / 8;          /* whole lines per region */
+    int       hb   = feistel_half_bits_for(rl);
 
     do {
         uint64_t seed = ctx->seed ^ (iter * 0x4D4D4D4D4D4D4D4DULL)
                                   ^ ((uint64_t)ctx->thread_id << 28);
-        uint64_t key     = seed ^ 0x1234ABCD5678EF01ULL;
-        uint64_t permkey = seed ^ 0x8E1A9C6F8E1A9C6FULL;
+        uint64_t key  = seed ^ 0x1234ABCD5678EF01ULL;
+        uint64_t k[4] = { key, ~key, key << 1, key >> 1 };
         uint64_t bytes_iter = 0;
         size_t i;
 
-        /* Phase 1: write all 4 regions - the content depends only on the
-         * respective index (no running RNG state as before), so that phase 2
-         * can recompute the same expected value in an arbitrary order
-         * without a replay. */
         for (i = 0; i < region; i++) {
-            /* C-11: mid-loop deadline check, masked (0xFFFF) - 4 words per
-             * step, but still many steps with very large regions. */
             if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
                 deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto rdrdstress_done;
             }
-            r0[i] = (uint64_t)i ^ key;
-            r1[i] = (uint64_t)i ^ ~key;
-            r2[i] = (uint64_t)i ^ (key << 1);
-            r3[i] = (uint64_t)i ^ (key >> 1);
+            r[0][i] = (uint64_t)i ^ k[0];
+            r[1][i] = (uint64_t)i ^ k[1];
+            r[2][i] = (uint64_t)i ^ k[2];
+            r[3][i] = (uint64_t)i ^ k[3];
             bytes_iter += 4 * sizeof(uint64_t);
         }
         flush_buffer(ctx->buf, ctx->size);
 
-        /* Phase 2 (C-17): the index within each region via a Feistel
-         * bijection instead of strictly sequential - the previous access let
-         * the hardware prefetcher recognize and serve four clean forward
-         * streams (measured 0.57 ns/access, L1 level, against 5.84 ns with
-         * scattered access to the same addresses - a factor of 10.3). The
-         * split into 4 regions and the "one word per region per step"
-         * pattern stay unchanged, only the index now jumps unpredictably
-         * (coverage stays complete, since it is bijective). */
-        for (i = 0; i < region && !g_stop; i++) {
-            if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
-                deadline_passed(&ctx->deadline)) {
-                __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
-                goto rdrdstress_done;
+        for (int rd = 0; rd < RDRDSTRESS_ROUNDS && !g_stop; rd++) {
+            uint64_t permkey = seed ^ 0x8E1A9C6F8E1A9C6FULL
+                                    ^ ((uint64_t)rd * 0x9E3779B97F4A7C15ULL);
+            for (i = 0; i < rl && !g_stop; i += RDRDSTRESS_BATCH) {
+                if ((i & 0xFFFF) == 0 && ctx->use_deadline &&
+                    deadline_passed(&ctx->deadline)) {
+                    __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
+                    goto rdrdstress_done;
+                }
+                size_t li[RDRDSTRESS_BATCH];
+                size_t nb = (rl - i < RDRDSTRESS_BATCH) ? rl - i : RDRDSTRESS_BATCH;
+                for (size_t b = 0; b < nb; b++) {
+                    li[b] = (size_t)feistel_permute(i + b, permkey, hb, rl) * 8;
+                    for (int g = 0; g < 4; g++)
+                        _mm_prefetch((const char *)(r[g] + li[b]), _MM_HINT_T0);
+                }
+                for (size_t b = 0; b < nb; b++) {
+                    for (int g = 0; g < 4; g++) {
+                        const uint64_t *q = r[g] + li[b];
+                        uint64_t d = 0;
+                        for (size_t w = 0; w < 8; w++)
+                            d |= q[w] ^ ((uint64_t)(li[b] + w) ^ k[g]);
+                        if (!d) continue;
+                        for (size_t w = 0; w < 8; w++) {
+                            size_t   idx = li[b] + w;
+                            uint64_t exp = (uint64_t)idx ^ k[g];
+                            uint64_t got = *(volatile uint64_t *)(r[g] + idx);
+                            if (got != exp) {
+                                log_error(ctx->thread_id, "RdRdStress",
+                                          (uint64_t)(region * g + idx) * 8,
+                                          exp, got,
+                                          (const volatile uint64_t *)(r[g] + idx));
+                                err++;
+                            }
+                        }
+                    }
+                }
+                bytes_iter += nb * 4 * 64;
             }
-            size_t idx = (size_t)feistel_permute(i, permkey, half_bits, region);
-
-            uint64_t e0 = (uint64_t)idx ^ key;
-            uint64_t e1 = (uint64_t)idx ^ ~key;
-            uint64_t e2 = (uint64_t)idx ^ (key << 1);
-            uint64_t e3 = (uint64_t)idx ^ (key >> 1);
-
-            uint64_t g0 = *(volatile uint64_t *)(r0 + idx);
-            uint64_t g1 = *(volatile uint64_t *)(r1 + idx);
-            uint64_t g2 = *(volatile uint64_t *)(r2 + idx);
-            uint64_t g3 = *(volatile uint64_t *)(r3 + idx);
-
-            if (g0 != e0) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)idx*8, e0, g0, (const volatile uint64_t *)(r0 + idx)); err++; }
-            if (g1 != e1) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)(region+idx)*8, e1, g1, (const volatile uint64_t *)(r1 + idx)); err++; }
-            if (g2 != e2) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)(region*2+idx)*8, e2, g2, (const volatile uint64_t *)(r2 + idx)); err++; }
-            if (g3 != e3) { log_error(ctx->thread_id, "RdRdStress", (uint64_t)(region*3+idx)*8, e3, g3, (const volatile uint64_t *)(r3 + idx)); err++; }
-            bytes_iter += 4 * sizeof(uint64_t);
         }
+
+        /* words past the last whole line of each region, once */
+        for (int g = 0; g < 4 && !g_stop; g++)
+            for (size_t idx = rl * 8; idx < region; idx++) {
+                uint64_t exp = (uint64_t)idx ^ k[g];
+                uint64_t got = *(volatile uint64_t *)(r[g] + idx);
+                if (got != exp) {
+                    log_error(ctx->thread_id, "RdRdStress",
+                              (uint64_t)(region * g + idx) * 8, exp, got,
+                              (const volatile uint64_t *)(r[g] + idx));
+                    err++;
+                }
+            }
 
         iter++;
         __atomic_fetch_add(&g_iter_done, 1, __ATOMIC_RELAXED);
@@ -8854,15 +8840,15 @@ static const struct {
      * (latency 3.35x idle), PartialWrite is the only one to saturate the write
      * path (0.97 store queue), RdRdStress drives the second highest activation
      * rate. --- */
-    { "LLCEvict",        "Organic LLC eviction (no clflush, write-back bursts)",            test_llcevict,        NULL },
+    { "LLCEvict",        "Organic LLC eviction, cross-verified halves (no clflush)",        test_llcevict,        NULL },
     { "PartialWrite",    "Partial NT stores — read + full write per line (tWTR_L)",         test_partialwrite,    NULL },
-    { "RdRdStress",      "Random reads across four regions (activate-heavy, tRCD/tRP)",     test_rdrdstress,      NULL },
+    { "RdRdStress",      "Random line reads over four regions (activate-heavy, tRCD/tRP)",  test_rdrdstress,      NULL },
     /* --- Scattered write pass + random reads (see the header) --- */
-    { "DependentChain",  "Dependent read chain after scattered writes (serial latency)",    test_dependentchain,  NULL },
-    { "PointerChase",    "Scattered writes, then independent random reads",                 test_pointerchase,    NULL },
+    { "DependentChain",  "Dependent line chain after scattered writes (serial latency)",    test_dependentchain,  NULL },
+    { "PointerChase",    "Scattered writes, then independent random line reads",            test_pointerchase,    NULL },
     /* --- Strong measured values, each on its own mechanism --- */
     { "TLBWalk",         "Sequential write, one scattered read per 4K page", test_tlbwalk,         NULL },
-    { "AddrBitReverse",  "Bit-reversed scattered reads + read-for-write stores",            test_addrbitreverse,  NULL },
+    { "AddrBitReverse",  "Bit-reversed line reads + read-for-write stores",                 test_addrbitreverse,  NULL },
     { "SSOToggle",       "Worst-case DQ switching / crosstalk patterns (signal integrity)", test_ssotoggle,       NULL },
     { "RMWStorm",        "Locked RMW on every word (read + write-back per line)",           test_rmwstorm,        NULL },
     { "SubChannelPair",  "Two interleaved random-data streams per thread",                  test_subchannelpair,  NULL },

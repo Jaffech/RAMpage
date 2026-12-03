@@ -82,6 +82,16 @@ v0.12.0  -  Review der Tests 0-19
     (3 von 4 Passes) und tRAS -13 (4 von 4) allein, die alte Fassung bestand
     alle 8. Ursachentext ohne Klammerzusatz, Beschreibung ohne "geratene
     Bank-Abstaende"; Timings unveraendert.
+  - LLCEvict prueft kreuzweise: eine Pufferhaelfte wird blockweise geprueft,
+    waehrend die andere neu geschrieben wird; kein ungeprueftes Muster mehr.
+  - RdRdStress, DependentChain, PointerChase und AddrBitReverse pruefen ganze
+    Lines statt eines Worts je Line. RdRdStress liest 8 Runden je
+    Schreibdurchgang, DependentChain ist eine Kette ueber Lines mit sieben
+    Pruefwoertern. Die GB/s dieser Tests sind mit aelteren Versionen nicht
+    vergleichbar.
+  - Gegenprobe an Timing-Kanten (Luftkuehlung): die neuen Fassungen sind an
+    keiner Kante schwaecher und finden zusaetzlich tCL -2 und tWTR_L -5, die
+    die alten bestanden.
 --------------------------------------------------------------------------------
 v0.11.4  -  Thread-Abschnitte ausgerichtet
 --------------------------------------------------------------------------------

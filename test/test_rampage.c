@@ -460,6 +460,9 @@ static void test_feistel(void)
      * domain with 25 % rejection. */
     CHECK_INT(feistel_half_bits_for((uint64_t)1 << 26), 13);
     CHECK_INT(feistel_half_bits_for(48ULL << 20), 13);
+    /* PointerChase/DependentChain line domain (2^23 lines): 2^24, i.e.
+     * 50 % rejection, accepted (cross-checked at timing edges, v0.12.0). */
+    CHECK_INT(feistel_half_bits_for((uint64_t)1 << 23), 12);
 }
 
 static void test_bit_reverse(void)

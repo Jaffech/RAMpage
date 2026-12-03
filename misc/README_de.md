@@ -149,13 +149,13 @@ verfügbaren Zähler sichtbar ist.
 
 | #  | Name            | Was wird getestet |
 |----|-----------------|-------------------|
-| 0  | LLCEvict        | Organische LLC-Evictions ohne clflush — unkontrollierte Write-Back-Bursts |
+| 0  | LLCEvict        | Organische LLC-Evictions ohne clflush — eine Pufferhälfte wird blockweise geprüft, während die andere neu geschrieben wird; Prüf-Reads, RFOs und Write-Backs überlappen |
 | 1  | PartialWrite    | Partielle NT-Stores — der Controller liest die Line und schreibt sie voll zurück, ein Write→Read-Wechsel je Line (tWTR_L) |
-| 2  | RdRdStress      | Zufalls-Reads über vier Regionen — Activate-lastig, tRCD / tRP / tRAS |
-| 3  | DependentChain  | Abhängige Lesekette nach gestreutem Schreibdurchgang — immer nur ein Read unterwegs |
-| 4  | PointerChase    | Gestreuter Schreibdurchgang, danach unabhängige Zufalls-Reads in permutierter Reihenfolge |
+| 2  | RdRdStress      | Zufalls-Reads ganzer Lines über vier Regionen, acht Leserunden je Schreibdurchgang — Activate-lastig, tRCD / tRP / tRAS |
+| 3  | DependentChain  | Abhängige Kette über Lines (ein Zeigerwort, sieben Prüfwörter) nach gestreutem Schreibdurchgang — immer nur ein Read unterwegs |
+| 4  | PointerChase    | Gestreuter Schreibdurchgang, danach unabhängige Reads ganzer Lines in permutierter Reihenfolge |
 | 5  | TLBWalk         | Sequentiell schreiben, dann je 4K-Seite ein Wort in Zufallsreihenfolge zurücklesen (kein Page-Walk-Test: der Puffer liegt auf Huge Pages) |
-| 6  | AddrBitReverse  | Bit-Reversal-Zugriffsfolge — gestreute Reads, danach gestreute Stores, die je einen DRAM-Read plus vollen Write kosten (sehr hohe Activate-Rate) |
+| 6  | AddrBitReverse  | Bit-Reversal-Zugriffsfolge — Reads ganzer Lines, danach gestreute Stores, die je einen DRAM-Read plus vollen Write kosten (sehr hohe Activate-Rate) |
 | 7  | SSOToggle       | Worst-Case-Schaltmuster auf dem DQ-Bus — volle Umschaltrate, Vollhub-Stromsprung, Crosstalk-Opferleitung, Schachbrett |
 | 8  | RMWStorm        | Gelocktes Read-Modify-Write (XOR/ADD/AND) auf jedem Wort, thread-lokal — am DRAM ein Read und ein Write-back je Line |
 | 9  | SubChannelPair  | Zwei verschränkte Zufallsdaten-Ströme je Thread über die beiden Hälften seines Abschnitts (trotz des Namens kein gezielter Sub-Channel-Test) |
@@ -224,13 +224,14 @@ und Wartezeiten. Die Tests sind darauf ausgelegt, den Speicher zu fordern, nicht
 schnell zu sein; niedrige Werte sind erwartet. Typische Werte auf einem 9800X3D
 mit 8 Threads bei 6000 MT/s:
 
-- Abhängige Ketten und latenzgebundene Tests (DependentChain, PointerChase, SharedChain,
-  BusTurnaround): konstruktionsbedingt rund 1 GB/s.
-- Teil-Writes, Row-Konflikte, Bank-/Row-Wechsel (PartialWrite, RandomRowMix, RdRdStress,
-  AddrBitReverse, SameBankCycle, ActBurst, FullRowConflict): wenige bis etwa 10 GB/s. Bei den
-  Row-Aktivierungs-Tests ist die Kennzahl die Aktivierungsrate.
-- Alle übrigen (LLCEvict, SSOToggle, SubChannelPair, WriteFlood, NTBurstFlush,
-  RandomData, ...): grob 15–60 GB/s.
+- Abhängige Ketten und latenzgebundene Tests (SharedChain, BusTurnaround):
+  konstruktionsbedingt rund 1 GB/s.
+- Gestreute Writes, Teil-Writes, Row-Konflikte, Bank-/Row-Wechsel (DependentChain,
+  PointerChase, PartialWrite, RandomRowMix, AddrBitReverse, SameBankCycle, ActBurst,
+  FullRowConflict): wenige bis etwa 10 GB/s. Bei den Row-Aktivierungs-Tests ist die
+  Kennzahl die Aktivierungsrate.
+- Alle übrigen (LLCEvict, RdRdStress, SSOToggle, SubChannelPair, WriteFlood,
+  NTBurstFlush, RandomData, ...): grob 15–60 GB/s.
 
 Der Wert hängt von der Threadzahl ab und zählt, was der Code angefasst hat,
 nicht was über den DRAM-Bus lief — Cache-Treffer blähen ihn auf. Er taugt als

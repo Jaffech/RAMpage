@@ -81,6 +81,15 @@ v0.12.0  -  Review of tests 0-19
     tRP -9 (3 of 4 passes) and tRAS -13 (4 of 4), the old version passed all
     8. Cause text without the bracketed remark, description without
     "guessed bank distances"; timings unchanged.
+  - LLCEvict verifies crosswise: one half of the buffer is verified block by
+    block while the other is rewritten; no pattern is left unverified.
+  - RdRdStress, DependentChain, PointerChase and AddrBitReverse verify whole
+    lines instead of one word per line. RdRdStress reads 8 rounds per write
+    pass, DependentChain is a chain over lines with seven check words. GB/s
+    of these tests is not comparable with older versions.
+  - Cross-check at timing edges (air cooling): the new versions are not
+    weaker at any edge and additionally catch tCL -2 and tWTR_L -5, which
+    the old ones passed.
 --------------------------------------------------------------------------------
 v0.11.4  -  Aligned thread regions
 --------------------------------------------------------------------------------
