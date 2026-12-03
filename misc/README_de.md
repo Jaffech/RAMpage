@@ -459,6 +459,12 @@ fehlgeschlagenen Lauf bitte die `errorlog_*.log` (und die passende `.csv`) aus
 CPU/RAM und die Lauf-Konfiguration. Dazu das RAM-Kit und die getesteten
 Timings/Spannungen nennen.
 
+## Unterstützen
+
+RAMpage ist kostenlos und bleibt es. Wer damit ein instabiles Setting
+gefunden hat und sich bedanken möchte, kann auf
+[Ko-fi](https://ko-fi.com/jaffech) einen Kaffee spendieren.
+
 ---
 
 ## Lizenz

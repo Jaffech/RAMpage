@@ -440,6 +440,12 @@ please attach the `errorlog_*.log` (and the matching `.csv`) from `Errorlogs/`:
 its header already carries the RAMpage version, platform, CPU/RAM and the run
 configuration. Add your RAM kit and the timings/voltages you were testing.
 
+## Support
+
+RAMpage is free and stays free. If it helped you track down an unstable
+setting and you'd like to say thanks, you can buy me a coffee on
+[Ko-fi](https://ko-fi.com/jaffech).
+
 ---
 
 ## License
