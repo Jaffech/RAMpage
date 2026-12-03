@@ -166,7 +166,7 @@ verfügbaren Zähler sichtbar ist.
 | 14 | HotRetain       | Retention bei voller Hitze — feste Muster ruhen vier Refresh-Fenster, während die andere Pufferhälfte gestreamt wird |
 | 15 | ProdCons        | Producer/Consumer Coherency-Storm — Fabric-Invalidierungen (FCLK) |
 | 16 | CCDCross        | Coherency-Sturm über die CCD-Grenze — jeder Transfer zwangsläufig über IOD/Fabric (FCLK, nur Multi-CCD) |
-| 17 | FullRowConflict | Paare aus 4K-Rows mit inversen Mustern in geratenen Abständen — auf dem gemessenen AM5-Mapping liegen die Paare nicht in derselben Bank |
+| 17 | FullRowConflict | Paare aus 4K-Rows mit inversen Mustern, der Row-Versatz wandert alle 16 Iterationen — auf dem gemessenen AM5-Mapping liegen die Paare nicht in derselben Bank, an tRP-/tRAS-Kanten fällt der Test trotzdem allein |
 | 18 | RandomData      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
 | 19 | PMICLoadStep    | Getaktete Lastsprünge (1–20 kHz Sweep) — Spannungseinbruch, wenn der Regler nicht folgen kann |
 | 20 | RowHopping      | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
@@ -300,7 +300,7 @@ Errors     : 0
 | 14 | HotRetain       | Retention bei voller Hitze — tREFI zu lang für die schwächsten Zellen | tREFI -5000, tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
 | 15 | ProdCons        | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 | 16 | CCDCross        | FCLK/IOD-Marginal — Coherency-Pfad über die CCD-Grenze instabil | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; UCLK=MCLK-Kopplung prüfen; PBO/CO zurücknehmen |
-| 17 | FullRowConflict | Datenfehler in gepaarten 4K-Seiten mit inversen Mustern (kein gemessener Bank-Konflikt; fällt selten allein aus) | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 17 | FullRowConflict | Datenfehler in gepaarten 4K-Seiten mit inversen Mustern (kein gemessener Bank-Konflikt; fällt an tRP-/tRAS-Kanten allein aus) | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 18 | RandomData      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - |
 | 19 | PMICLoadStep    | Spannungseinbruch bei Lastsprüngen — Regler kann nicht folgen | - | VDD/VDDQ +0.02V | VDDIO leicht anheben; PMIC-Spannungssperre mancher Kits beachten |
 | 20 | RowHopping      | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |

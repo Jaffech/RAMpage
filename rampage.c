@@ -2329,8 +2329,14 @@ static const DiagEntry DIAGNOSIS[] = {
      * mapping no pair lands in the same bank in another row (0.0 %,
      * review of tests 15-19); the test writes paired 4 KiB pages with
      * inverse patterns and reads them back column-wise. The timing line
-     * stays until the sweep says more. */
-    { "FullRowConflict",    "Data corruption in paired 4K pages with inverse patterns (no measured bank conflict; rarely fails alone)",
+     * stays until the sweep says more.
+     * v0.12.0, after the row offset rotation (0a76c45): on the air-cooled
+     * 9800X3D it fails on its own at tRP -9 (3 of 4 passes) and tRAS -13
+     * (4 of 4), where the old version passed all 8; every error was stored
+     * wrong (re-read 0/8/0). A real same-bank partner (page ^ 0x84000)
+     * added nothing (tRP -9 0 of 4), so the cause stays without bank
+     * conflict and the timing line now has its evidence. */
+    { "FullRowConflict",    "Data corruption in paired 4K pages with inverse patterns (no measured bank conflict; fails alone at tRP/tRAS edges)",
                        "tRP/tRAS +1 and tRC +1/2",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     { "TLBWalk",    "General data corruption (sequential write, sparse random read-back)",
@@ -8886,7 +8892,7 @@ static const struct {
      * run_interactive_menu(). Neither ProdCons nor SameBankCycle is part of it. ===== */
     { "CCDCross",        "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",         test_ccdcross,        ccdcross_avail },
     /* --- Midfield --- */
-    { "FullRowConflict", "Paired 4K rows, inverse patterns (guessed bank distances)",       test_fullrowconflict, NULL },
+    { "FullRowConflict", "Paired 4K rows, inverse patterns, rotating row offset",            test_fullrowconflict, NULL },
     { "RandomData",      "Pseudo-random data (new seed each iter)",                         test_randomdata,      NULL },
     { "PMICLoadStep",    "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)",   test_pmicloadstep,    NULL },
     { "RowHopping",      "Cross-row activate stress (tRAS / tRC / tRRD)",                   test_rowhopping,      NULL },
