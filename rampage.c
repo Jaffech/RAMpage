@@ -3721,7 +3721,9 @@ random_done:;
  * forces precharge + activate on the same bank, and it verifies the other
  * lines of that set -- cells that are guaranteed to sit in the bank being
  * pounded. Stresses tRC/tRP/tRAS at the highest repetition rate the suite
- * reaches on one bank.
+ * reaches on one bank. Since v0.12.1 the two hammered lines are verified
+ * too: every pulse compares the word it reads, all eight words after the
+ * last pulse.
  *
  * Distinction from SameBankCycle (11), which uses the same search: SameBankCycle
  * rotates through its whole set and verifies on every round -- timing focus,
@@ -3747,6 +3749,45 @@ random_done:;
  * time. Several pairs push it further down and, more importantly, give every
  * line of the set its turn as an aggressor and as a victim. */
 #define ACTBURST_PAIRS   6
+
+/* Verifies one hammered line after its pulses: all eight words, plus the
+ * word 0 reads of the pulses (`bad` = OR of their differences to `pat`). A
+ * difference seen by the pulses while word 0 now reads correctly was a
+ * transient read error; it is logged with `pat ^ bad` (exact for a single
+ * wrong read), and the re-read of log_error() shows it as gone. */
+static uint64_t actburst_check_line(ThreadCtx *ctx, const char *name,
+                                    volatile uint64_t *line, uint64_t pat,
+                                    uint64_t bad)
+{
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+    uint64_t err = 0;
+    uint64_t off = (uint64_t)((const uint8_t *)line - ctx->buf);
+    int      w0_wrong = 0;
+
+    for (size_t w = 0; w < CL_WORDS; w++) {
+        uint64_t got = line[w];
+        if (got != pat) {
+            log_error(ctx->thread_id, name, off + w * 8, pat, got, &line[w]);
+            err++;
+            if (w == 0) w0_wrong = 1;
+        }
+    }
+    if (bad && !w0_wrong) {
+        log_error(ctx->thread_id, name, off, pat, pat ^ bad, &line[0]);
+        err++;
+    }
+    return err;
+}
+
+static uint64_t actburst_check_aggressors(ThreadCtx *ctx,
+                                          volatile uint64_t *agg1,
+                                          volatile uint64_t *agg2,
+                                          uint64_t pat,
+                                          uint64_t bad1, uint64_t bad2)
+{
+    return actburst_check_line(ctx, "ActBurst", agg1, pat, bad1)
+         + actburst_check_line(ctx, "ActBurst", agg2, pat, bad2);
+}
 
 static uint64_t test_actburst(ThreadCtx *ctx)
 {
@@ -3847,6 +3888,14 @@ static uint64_t test_actburst(ThreadCtx *ctx)
             bytes_iter += 2 * CACHE_LINE;
             _mm_mfence();
 
+            /* v0.12.1 (review of tests 20-24, point 68): the hammered lines
+             * are verified as well. tRAS/tRP hit exactly these two rows, and
+             * up to 0.12.0 nothing ever compared them. Every pulse compares
+             * the word it reads anyway (OR of the differences, no branch in
+             * the loop), the last pulse brought both full lines in, so all
+             * eight words are compared afterwards. Pulse rate unchanged
+             * (prototype, 16 threads). */
+            uint64_t bad1 = 0, bad2 = 0;
             for (int h = 0; h < HAMMER_REPS / 10; h++) {
                 /* Mid-loop deadline check, masked: a single pulse is far too
                  * short for a clock_gettime() call of its own. 0x3FF = every
@@ -3857,17 +3906,22 @@ static uint64_t test_actburst(ThreadCtx *ctx)
                     bytes_iter += 2ULL * CACHE_LINE * (uint64_t)h;
                     __atomic_fetch_add(&g_bytes_done, bytes_iter,
                                        __ATOMIC_RELAXED);
+                    err += actburst_check_aggressors(ctx, agg1, agg2,
+                                                     agg_pat, bad1, bad2);
                     goto actburst_done;
                 }
                 _mm_clflush((void *)agg1);
                 _mm_clflush((void *)agg2);
                 _mm_mfence();
-                (void)*agg1; (void)*agg2;
+                bad1 |= *agg1 ^ agg_pat;
+                bad2 |= *agg2 ^ agg_pat;
                 _mm_mfence();
             }
             /* D-19: every pulse fetches a full 64-byte line from DRAM, not
              * just the 8 bytes read. */
             bytes_iter += 2ULL * CACHE_LINE * (HAMMER_REPS / 10);
+            err += actburst_check_aggressors(ctx, agg1, agg2, agg_pat,
+                                             bad1, bad2);
 
             for (int k = 0; k < nset && !g_stop; k++) {
                 if (k == a1 || k == a2) continue;
@@ -3933,6 +3987,17 @@ static inline uint64_t rowhopping_word(uint64_t seed, size_t r, size_t i,
     }
     return ((r >> 1) & 1) ? ~v : v;
 }
+
+/* Which rows an iteration writes: 0 = even, 1 = odd. v0.12.1 (review of
+ * tests 20-24, point 72): up to 0.12.0 only even rows were ever written and
+ * verified, half of every window went unchecked. The parity holds for 16
+ * iterations (all 4 x 4 combinations of distance and pattern) and starts
+ * the other way round in every second pass. */
+static inline size_t rowhopping_parity(uint64_t iter, int pass)
+{
+    return (size_t)(((iter >> 4) + (uint64_t)pass) & 1);
+}
+
 static uint64_t test_rowhopping(ThreadCtx *ctx)
 {
     /* v5.0: fixed window instead of a sweep through ctx->size, see the
@@ -3957,8 +4022,9 @@ static uint64_t test_rowhopping(ThreadCtx *ctx)
         /* Choose distances: 2, 4, 6, 8 rows between write and read row.
          * Even values so that r+gap is a written row as well (the loop
          * advances in steps of two). */
+        size_t par = rowhopping_parity(iter, ctx->pass);
         size_t gap = (size_t[]){2, 4, 6, 8}[iter % 4];
-        if (gap >= rows) gap = 2;
+        if (gap + par + 1 > rows) gap = 2;   /* rows >= 4 */
 
         uint64_t seed = ctx->seed ^ (iter * 0xFEDCBA9876543210ULL);
         uint64_t bytes_iter = 0;
@@ -3966,8 +4032,11 @@ static uint64_t test_rowhopping(ThreadCtx *ctx)
          * distance and there would be only 4 instead of 16 combinations. */
         int      phase = (int)((iter / 4) & 3);
 
-        /* Largest even start index with r + gap < rows. */
-        size_t r_max = rows - gap - 1;
+        /* Rows are counted from row `par` of the window on, so r stays even
+         * and the pattern functions are unchanged. Largest even start index
+         * with par + r + gap < rows. */
+        uint64_t *pp = p + par * words_per_row;
+        size_t r_max = rows - par - gap - 1;
         r_max -= (r_max & 1);
 
         /* Phase 1: write every second row, immediately read the row at
@@ -3984,8 +4053,8 @@ static uint64_t test_rowhopping(ThreadCtx *ctx)
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto rowhopping_done;
             }
-            uint64_t *wr = p + r       * words_per_row;
-            uint64_t *rd = p + (r+gap) * words_per_row;
+            uint64_t *wr = pp + r       * words_per_row;
+            uint64_t *rd = pp + (r+gap) * words_per_row;
 
             /* Write row r */
             for (size_t i = 0; i < words_per_row; i++)
@@ -4004,7 +4073,13 @@ static uint64_t test_rowhopping(ThreadCtx *ctx)
 
             bytes_iter += DRAM_ROW + 8; /* row write + 8-byte precharge probe */
         }
-        flush_buffer(wbuf, win_size);
+        /* v0.12.1 (review of tests 20-24, point 71): no flush of the whole
+         * window here any more. Every row checked below was flushed right
+         * after its write, the probe line as well, so the verification
+         * reads DRAM without it; the second pass over 64 MiB of clflush
+         * took 16 % of the time (prototype: +21 % iterations, bus 48 ->
+         * 60 %). */
+        _mm_mfence();
 
         /* Phase 2: verify what was written -- COLUMN-WISE.
          *
@@ -4027,7 +4102,7 @@ static uint64_t test_rowhopping(ThreadCtx *ctx)
                                            __ATOMIC_RELAXED);
                         goto rowhopping_done;
                     }
-                    uint64_t *wr = p + r * words_per_row + ln * CL_WORDS;
+                    uint64_t *wr = pp + r * words_per_row + ln * CL_WORDS;
                     for (size_t w = 0; w < CL_WORDS; w++) {
                         size_t   i   = ln * CL_WORDS + w;
                         uint64_t exp = rowhopping_word(seed, r, i, phase);
@@ -4310,8 +4385,9 @@ subchannelpair_done:;
  * precharge/activate commands this test exists for.
  * The two lines are now drawn from one measured set: same bank, different
  * rows, so every single pulse forces PRE + ACT. Nothing about the victim
- * side changes -- the aggressor never verifies anything, it only produces
- * the command traffic the IMC has to schedule against the victim zone.
+ * side changes -- the aggressor produces the command traffic the IMC has to
+ * schedule against the victim zone. Since v0.12.1 it also verifies the
+ * lines it hammers (a known pattern per line, see the aggressor).
  * Fallback: if the measurement is unusable (too few candidates, or the
  * deadline hits during the search) the old geometry runs, which is no worse
  * than before.
@@ -4333,7 +4409,39 @@ typedef struct {
     uint8_t  *set[BANKSET_MAX];  /* measured lines: same bank, other rows  */
     int       nset;              /* < 2 -> fall back to the buf/size rows  */
     int       stop;          /* local stop flag for subthread              */
+    /* v0.12.1: verification of the measured lines (point 89) */
+    int       tid;               /* parent's thread id, for log_error()    */
+    uint8_t  *base;              /* parent's ctx->buf, for the offsets     */
+    uint64_t  seed;              /* pattern seed (parent's ctx->seed)      */
+    uint64_t  err;               /* errors found, added after the join     */
 } HammerSubCtx;
+
+/* Pattern of a measured aggressor line: one value per line, depending on
+ * its address and the pass. */
+static inline uint64_t queueoverflow_agg_word(const HammerSubCtx *h,
+                                              const uint8_t *line)
+{
+    return mix64((uint64_t)(uintptr_t)line ^ h->seed ^ 0x51AFD7ED558CCDULL);
+}
+
+static uint64_t queueoverflow_check_line(HammerSubCtx *h,
+                                         volatile uint64_t *line,
+                                         uint64_t pat)
+{
+    static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+    uint64_t err = 0;
+
+    for (size_t w = 0; w < CL_WORDS; w++) {
+        uint64_t got = line[w];
+        if (got != pat) {
+            log_error(h->tid, "QueueOverflow",
+                      (uint64_t)((const uint8_t *)&line[w] - h->base),
+                      pat, got, &line[w]);
+            err++;
+        }
+    }
+    return err;
+}
 
 static void *queueoverflow_aggressor(void *arg)
 {
@@ -4359,32 +4467,74 @@ static void *queueoverflow_aggressor(void *arg)
 
     if (h->nset < 2 && rows < 3) return NULL;
 
+    /* v0.12.1 (review of tests 25-29, point 89, built together with
+     * ActBurst point 68): the measured lines carry a known pattern, every
+     * pulse compares the word it reads, all eight words of both lines are
+     * compared after every round. Up to 0.12.0 the hammered lines were never
+     * verified. Pulse rate and bus load unchanged (prototype). The fallback
+     * rows stay unverified: they are a guess, not a measured conflict pair. */
+    const int check = (h->nset >= 2);
+    if (check) {
+        static const size_t CL_WORDS = CACHE_LINE / sizeof(uint64_t);
+        for (int k = 0; k < h->nset; k++) {
+            uint64_t  pat  = queueoverflow_agg_word(h, h->set[k]);
+            uint64_t *line = (uint64_t *)h->set[k];
+            for (size_t w = 0; w < CL_WORDS; w++) line[w] = pat;
+            _mm_clflush(h->set[k]);
+        }
+        _mm_mfence();
+    }
+
     while (!h->stop && !g_stop) {
         volatile uint64_t *agg1, *agg2;
+        uint64_t pat1 = 0, pat2 = 0;
 
-        if (h->nset >= 2) {
+        if (check) {
             /* Neighbouring entries of the measured set. They all hit the
              * same bank in different rows, so every pair is a real row
              * conflict; rotating gives every set member its turn instead of
              * hammering the same two lines for the whole test. */
             int i = (int)(iter % (uint64_t)h->nset);
+            int j = (i + 1) % h->nset;
             agg1 = (volatile uint64_t *)h->set[i];
-            agg2 = (volatile uint64_t *)h->set[(i + 1) % h->nset];
+            agg2 = (volatile uint64_t *)h->set[j];
+            pat1 = queueoverflow_agg_word(h, h->set[i]);
+            pat2 = queueoverflow_agg_word(h, h->set[j]);
         } else {
             size_t r = (iter * 7) % (rows - 2);
             agg1 = (volatile uint64_t *)(h->buf + r     * DRAM_ROW);
             agg2 = (volatile uint64_t *)(h->buf + (r+2) * DRAM_ROW);
         }
 
-        /* Hammer without caring about victim — pure bus stress */
+        /* Hammer the pair; the victim zone is the parent's business */
         for (int rep = 0; rep < HAMMER_REPS / 10 && !h->stop && !g_stop; rep++) {
             _mm_clflush((void*)agg1);
             _mm_clflush((void*)agg2);
             _mm_mfence();
-            (void)*agg1;
-            (void)*agg2;
+            uint64_t v1 = *agg1, v2 = *agg2;
+            if (check && ((v1 ^ pat1) | (v2 ^ pat2))) {
+                h->err += queueoverflow_check_line(h, agg1, pat1)
+                        + queueoverflow_check_line(h, agg2, pat2);
+                /* Word 0 reads correctly again: a transient read error */
+                if (v1 != pat1 && *agg1 == pat1) {
+                    log_error(h->tid, "QueueOverflow",
+                              (uint64_t)((const uint8_t *)agg1 - h->base),
+                              pat1, v1, agg1);
+                    h->err++;
+                }
+                if (v2 != pat2 && *agg2 == pat2) {
+                    log_error(h->tid, "QueueOverflow",
+                              (uint64_t)((const uint8_t *)agg2 - h->base),
+                              pat2, v2, agg2);
+                    h->err++;
+                }
+            }
             _mm_mfence();
         }
+        /* The last pulse brought both full lines in */
+        if (check && !g_stop)
+            h->err += queueoverflow_check_line(h, agg1, pat1)
+                    + queueoverflow_check_line(h, agg2, pat2);
         iter++;
     }
     return NULL;
@@ -4434,6 +4584,10 @@ static uint64_t test_queueoverflow(ThreadCtx *ctx)
         .size = agg_win,
         .nset = 0,
         .stop = 0,
+        .tid  = ctx->thread_id,
+        .base = ctx->buf,
+        .seed = ctx->seed,
+        .err  = 0,
     };
 
     /* Align the aggressor window to a cache line: ctx->size / 4 * 3 is not
@@ -4572,6 +4726,7 @@ queueoverflow_done:
 
     hctx.stop = 1;
     pthread_join(agg_tid, NULL);
+    err += hctx.err;
 
     ctx->errors += err;
     return err;
@@ -4709,8 +4864,8 @@ llcevict_done:
  * shortens the thermal overlap -- it cannot produce a false positive, since
  * every thread works exclusively in its own ctx->buf.
  *
- * The patterns alternate per iteration between both polarities (0xFF/0x00)
- * and both checkerboard phases. Which logic level means "discharged"
+ * The patterns alternate between both polarities (0xFF/0x00) and both
+ * checkerboard phases, one step per soak of a thread (soakretain_phase()). Which logic level means "discharged"
  * depends on whether the cell is wired as a true or anti cell -- that
  * cannot be told from the outside, so both directions have to run.
  * ---------------------------------------------------------------------- */
@@ -4728,6 +4883,16 @@ static inline uint64_t soak_word(int phase)
     }
 }
 
+/* Pattern index of an iteration. v0.12.1 (review of tests 20-24, point 69):
+ * (iter / 2), not iter -- a thread soaks only every second iteration (role
+ * (thread_id + iter) & 1), so with iter % 4 even threads rested only with
+ * 0xFF/0xAA and odd threads only with 0x00/0x55. Now every thread rests with
+ * all four patterns. */
+static inline int soakretain_phase(uint64_t iter)
+{
+    return (int)((iter / 2) % SOAK_PHASES);
+}
+
 static uint64_t test_soakretain(ThreadCtx *ctx)
 {
     uint64_t *p   = (uint64_t *)ctx->buf;
@@ -4739,7 +4904,7 @@ static uint64_t test_soakretain(ThreadCtx *ctx)
     do {
         uint64_t bytes_iter = 0;
         size_t   i;
-        int      phase   = (int)(iter % SOAK_PHASES);
+        int      phase   = soakretain_phase(iter);
         uint64_t val     = soak_word(phase);
         /* The role swaps per iteration so that every buffer is alternately
          * checked and used as a heater. */
@@ -7221,9 +7386,12 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
             _mm_sfence();
 
             /* Turnaround: evict the previous line, then read it - forces a
-             * real DRAM access directly after the write. */
-            for (size_t w = 0; w < CL_WORDS; w++)
-                _mm_clflush((void *)(prev + w));
+             * real DRAM access directly after the write. One clflush evicts
+             * the whole 64-byte line. v0.12.1 (review of tests 25-29, point
+             * 85): up to 0.12.0 this flushed the same line eight times
+             * (prev + w with w < 8 stays inside the line); one flush is 3x
+             * the steps per second, the comparison still reads DRAM. */
+            _mm_clflush((void *)prev);
             _mm_mfence();
 
             for (size_t w = 0; w < CL_WORDS && !g_stop; w++) {
@@ -7246,8 +7414,7 @@ static uint64_t test_busturnaround(ThreadCtx *ctx)
         if (!g_stop) {
             size_t last = n_lines - 1;
             uint64_t *lp = p + last * CL_WORDS;
-            for (size_t w = 0; w < CL_WORDS; w++)
-                _mm_clflush((void *)(lp + w));
+            _mm_clflush((void *)lp);
             _mm_mfence();
             for (size_t w = 0; w < CL_WORDS && !g_stop; w++) {
                 uint64_t exp = busturnaround_word(seed, last, w, key);

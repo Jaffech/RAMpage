@@ -16,6 +16,19 @@ v0.12.1  -  Closing check gaps
     drifted apart over a run, the idle half carried 50-65 % of the burst
     load after 20 s; now they stay in step. No flush before the
     verification (every checked line was just NT-stored).
+  - ActBurst/QueueOverflow: the hammered lines are verified. tRAS and tRP
+    hit exactly these rows, up to now only the other lines of the bank were
+    compared. Every pulse compares the word it reads, all eight words after
+    the round; pulse rate unchanged.
+  - SoakRetain: the pattern changes with every rest of a thread. Even
+    threads used to rest only with 0xFF/0xAA, odd threads only with
+    0x00/0x55.
+  - RowHopping: even and odd rows alternate (every 16 iterations), half of
+    every window used to go unchecked. No second flush of the whole window
+    before the verification (every row was flushed right after its write),
+    +21 % iterations.
+  - BusTurnaround: one clflush per line instead of eight on the same line;
+    three times the direction changes per second.
 --------------------------------------------------------------------------------
 v0.12.0  -  Measured diagnoses, whole-line checks
 --------------------------------------------------------------------------------

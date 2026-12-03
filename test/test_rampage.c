@@ -526,6 +526,41 @@ static void test_pmic_slot(void)
     }
 }
 
+/* v0.12.1: SoakRetain. A thread soaks when (thread_id + iter) is even;
+ * over its next four soaks it rests with all four patterns, whatever the
+ * parity of its id and wherever it starts. */
+static void test_soak_phase(void)
+{
+    for (int tid = 0; tid < 2; tid++) {
+        for (uint64_t start = 0; start < 16; start++) {
+            int seen = 0, soaks = 0;
+            for (uint64_t it = start; soaks < 4; it++) {
+                if (((tid + (int)it) & 1) != 0) continue;
+                seen |= 1 << soakretain_phase(it);
+                soaks++;
+            }
+            CHECK(seen == 0xF);
+        }
+    }
+}
+
+/* v0.12.1: RowHopping. Both parities within 32 iterations, 16 in a row,
+ * and the second pass starts with the other one. */
+static void test_rowhopping_parity(void)
+{
+    for (int pass = 0; pass < 4; pass++) {
+        int seen = 0;
+        for (uint64_t it = 0; it < 32; it++) {
+            size_t par = rowhopping_parity(it, pass);
+            CHECK(par <= 1);
+            CHECK(par == rowhopping_parity(it & ~(uint64_t)15, pass));
+            seen |= 1 << par;
+        }
+        CHECK(seen == 3);
+        CHECK(rowhopping_parity(0, pass) != rowhopping_parity(0, pass + 1));
+    }
+}
+
 /* v0.12.1: ProdCons/CCDCross pre-check. pc_expect() accepts every valid
  * payload and rejects single bit flips in either half. */
 static void test_pc_expect(void)
@@ -1261,6 +1296,8 @@ int main(void)
     run("bit reverse",             test_bit_reverse);
     run("SSOVictim rotation",      test_sso_victim);
     run("PMICLoadStep slots",      test_pmic_slot);
+    run("SoakRetain patterns",     test_soak_phase);
+    run("RowHopping row parity",   test_rowhopping_parity);
     run("ProdCons pre-check",      test_pc_expect);
     run("RMWStorm expectation",    test_rmwstorm_expected);
     run("binomial tail",           test_binom_tail);
