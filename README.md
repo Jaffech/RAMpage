@@ -16,7 +16,8 @@ CCDCross, FabricFlood, BidirectFabric, SharedChain) target the AMD Infinity Fabr
 not tell you the same on Intel as they do on Ryzen.
 
 This README covers what a first run needs. Everything else (settings in
-detail, live display, log format, DQ analysis, build) is in
+detail, live display, log format, fix suggestions per test, DQ analysis,
+build) is in
 **[misc/Details.md](misc/Details.md)**.
 
 ## Usage
@@ -135,7 +136,9 @@ fast, so low values are expected ([typical values](misc/Details.md#live-display)
 On the first error the program **stops the affected test** and moves on to the
 next one; the rest of the run shows which other tests fail on the same
 settings. A red `[FAIL]` block shows test, thread, offset, expected and actual
-value, the suspected cause and a fix suggestion.
+value, the suspected cause and a fix suggestion
+(timings/voltages/misc). All suggestions per test:
+[misc/Details.md](misc/Details.md#what-the-test-name-reveals-on-an-error).
 
 Every run writes `errorlog_DDMMYY_HHMM.log` and a matching `.csv` to
 `Errorlogs/`. The header carries version, platform, CPU/RAM and the run
@@ -148,43 +151,6 @@ the bits flipped on, whether one weak chip or pin keeps failing or a timing is
 marginal everywhere, and whether a re-read returns the correct value (read
 path) or the same wrong one (write path or cell). How to read it:
 [misc/Details.md](misc/Details.md#dq-analysis).
-
-## What the Test Name Reveals on an Error
-
-`-` means: no suggestion in this category for this test.
-
-| #  | Test            | Suspected Cause | Timings | Voltages | Misc |
-|----|-----------------|--------------------------|---------|----------|------|
-| 0  | LLCEvict        | Data corruption on cache write-back + read-back under heavy bus load (no single timing isolated) | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
-| 1  | PartialWrite    | Write-to-read switch on every line (IMC merges the partial store: read + full write) | tWTR_L +2, tWTR_S +2, tWR +6 | VDD(Q) +0.02V | - |
-| 2  | RdRdStress      | Row activate/precharge under dense random reads | tRCD +2, tRP +2, tRAS +2 | - | - |
-| 3  | DependentChain  | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
-| 4  | PointerChase    | Latency marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
-| 5  | TLBWalk         | General data corruption (sequential write, sparse random read-back) | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
-| 6  | AddrBitReverse  | Scattered reads + bit-reversed scattered writes (read + write per store, very high activate rate) | tCL +2 / tRCD +2; against the activate rate tRRD_L +2, last tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
-| 7  | SSOToggle       | Signal integrity — toggle rate, switching current step or crosstalk (the log names the pattern: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
-| 8  | RMWStorm        | Read-modify-write on the same line — turnaround and write recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
-| 9  | SubChannelPair  | General data corruption under two interleaved random-data streams (the log names the half and phase: SubChPairLo / SubChPairHi = lower / upper buffer half, SubChPairSwLo / SubChPairSwHi = the same after the halves swap their patterns) | tCL +2 / tRCD +2 | VDDQ/VDDIO +0.02V | Read the DQ analysis in the log |
-| 10 | RandomRowMix    | Row activate/precharge under random reads and partial-line stores (highest activate rate) | tRCD +2, tRP +2, tRAS +2 | - | - |
-| 11 | SameBankCycle   | Refresh cycle too short (activate into a bank still refreshing); less likely row cycle within one bank too short | tRFC +15; tRP +2, tRAS +2 (tRC follows), tRCD +2 | VDD +0.02V, VPP +0.02V | Lower RAM temperature (airflow) |
-| 12 | RowActSweep     | Row activate/precharge under a high activate rate (one line per row) | tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
-| 13 | FalseShare      | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
-| 14 | HotRetain       | Retention at full heat — tREFI too long for the weakest cells | tREFI -5000, tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
-| 15 | ProdCons        | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
-| 16 | CCDCross        | FCLK/IOD marginal — cross-CCD coherency path unstable | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO |
-| 17 | FullRowConflict | Data corruption in paired 4K pages with inverse patterns | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
-| 18 | RandomData      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - |
-| 19 | PMICLoadStep    | Voltage droop under load transients — regulator cannot follow | - | VDD/VDDQ +0.02V | Raise VDDIO slightly; note the PMIC voltage lock on some kits |
-| 20 | RowHopping      | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
-| 21 | WriteFlood      | IMC write-queue overflow under sustained write pressure | tWR +6, tCCDL_WR2 +4 | - | - |
-| 22 | FabricFlood     | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
-| 23 | ActBurst        | Row cycle marginal in one bank — sense amp/charge restore under maximum activate rate | tRP +2, tRAS +2, tRC +2 | Slightly raise VPP/VDD | Lower RAM temperature (airflow) |
-| 24 | SoakRetain      | Retention over seconds — tREFI stretched too far for the weakest cells | tREFI -10000 (or back to 32768), tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
-| 25 | QueueOverflow   | IMC command-queue overflow | tRC +2, tRRD_L +2, last tRRD_S +2 / tFAW +8 | - | Lower RAM temperature (airflow) |
-| 26 | BidirectFabric  | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; reduce PBO/CO |
-| 27 | BusTurnaround   | Bus collision on direction switch | tRDWR / tWRRD +2 | - | - |
-| 28 | NTBurstFlush    | IMC write-queue overflow under sustained write pressure, same load as WriteFlood (the log names NTBurstFlushInv for the inverted-pattern phase) | tWR +6, tCCDL_WR2 +4 | - | - |
-| 29 | SharedChain     | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 
 ## Feedback
 

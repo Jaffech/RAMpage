@@ -8,6 +8,7 @@ nicht braucht.
 - [Fixe Stress-Fenster](#fixe-stress-fenster)
 - [Live-Anzeige](#live-anzeige)
 - [Logdateien](#logdateien)
+- [Was der Test-Name bei einem Fehler verrät](#was-der-test-name-bei-einem-fehler-verrät)
 - [DQ-Analyse](#dq-analyse)
 - [Hinweise](#hinweise)
 - [Build](#build)
@@ -203,6 +204,43 @@ Errors     : 0
 
 Exit-Codes: `0` – alle Tests bestanden, `2` – Fehler gefunden (RAM oder FCLK
 instabil).
+
+## Was der Test-Name bei einem Fehler verrät
+
+`-` bedeutet: für diesen Test kein Vorschlag in dieser Kategorie.
+
+| #  | Test            | Wahrscheinliche Ursache | Timings | Voltages | Misc |
+|----|-----------------|--------------------------|---------|----------|------|
+| 0  | LLCEvict        | Datenkorruption bei Cache-Write-back + Zurücklesen unter hoher Buslast (kein einzelnes Timing isoliert) | tWTR_S +2 / tWTR_L +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
+| 1  | PartialWrite    | Write→Read-Wechsel auf jeder Line (IMC führt den Teil-Store zusammen: Read + voller Write) | tWTR_L +2, tWTR_S +2, tWR +6 | VDD(Q) +0.02V | - |
+| 2  | RdRdStress      | Row-Activate/-Precharge unter dichten Zufalls-Reads | tRCD +2, tRP +2, tRAS +2 | - | - |
+| 3  | DependentChain  | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V | - |
+| 4  | PointerChase    | Latenz-Marginal | tCL +2 / tRCD +2 | VDD(Q) +0.02V / VDDP +0.02V | - |
+| 5  | TLBWalk         | Allgemeine Datenkorruption (sequentielles Schreiben, dünnes Zufalls-Zurücklesen) | tCL +2, tRCD/tRP +2 | VDD(Q) +0.02V | - |
+| 6  | AddrBitReverse  | Gestreute Reads + Bit-Reversal-gestreute Writes (Read + Write je Store, sehr hohe Activate-Rate) | tCL +2 / tRCD +2; gegen die Activate-Rate tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VDDIO +0.02V, VDD(Q) +0.02V, VDDP +0.02V | - |
+| 7  | SSOToggle       | Signalintegrität — Umschaltrate, Stromsprung beim Schalten oder Übersprechen (das Log nennt das Muster: SSOSolid / SSOFullSwing / SSOVictim / SSOCheck) | - | VDDQ +0.02V / VDDIO +0.02V | - |
+| 8  | RMWStorm        | Read-Modify-Write auf derselben Line — Turnaround und Write-Recovery | tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2 | VDD(Q) +0.02V | - |
+| 9  | SubChannelPair  | Allgemeine Datenkorruption unter zwei verschränkten Zufallsdaten-Strömen (das Log nennt Hälfte und Phase: SubChPairLo / SubChPairHi = untere / obere Pufferhälfte, SubChPairSwLo / SubChPairSwHi = dasselbe, nachdem die Hälften ihre Muster getauscht haben) | tCL +2 / tRCD +2 | VDDQ/VDDIO +0.02V | DQ-Analyse im Log lesen |
+| 10 | RandomRowMix    | Row-Activate/Precharge unter Zufalls-Reads und Teil-Line-Stores (höchste Activate-Rate) | tRCD +2, tRP +2, tRAS +2 | - | - |
+| 11 | SameBankCycle   | Refresh-Zyklus zu kurz (Activate in eine Bank, die noch refresht); seltener Row-Zyklus innerhalb einer Bank zu kurz | tRFC +15; tRP +2, tRAS +2 (tRC folgt), tRCD +2 | VDD +0.02V, VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 12 | RowActSweep     | Row-Activate/Precharge bei hoher Activate-Rate (eine Line je Row) | tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 13 | FalseShare      | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 14 | HotRetain       | Retention bei voller Hitze — tREFI zu lang für die schwächsten Zellen | tREFI -5000, tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
+| 15 | ProdCons        | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 16 | CCDCross        | FCLK/IOD-Marginal — Coherency-Pfad über die CCD-Grenze instabil | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; UCLK=MCLK-Kopplung prüfen; PBO/CO zurücknehmen |
+| 17 | FullRowConflict | Datenfehler in gepaarten 4K-Seiten mit inversen Mustern | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 18 | RandomData      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - |
+| 19 | PMICLoadStep    | Spannungseinbruch bei Lastsprüngen — Regler kann nicht folgen | - | VDD/VDDQ +0.02V | VDDIO leicht anheben; PMIC-Spannungssperre mancher Kits beachten |
+| 20 | RowHopping      | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
+| 21 | WriteFlood      | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6, tCCDL_WR2 +4 | - | - |
+| 22 | FabricFlood     | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 23 | ActBurst        | Row-Cycle-Marginal in einer Bank — Sense-Amp/Charge-Restore bei maximaler Activate-Rate | tRP +2, tRAS +2, tRC +2 | VPP/VDD leicht anheben | RAM-Temperatur senken (Airflow) |
+| 24 | SoakRetain      | Retention über Sekunden — tREFI zu weit gedehnt für die schwächsten Zellen | tREFI -10000 (oder zurück auf 32768), tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
+| 25 | QueueOverflow   | IMC-Command-Queue-Überlauf | tRC +2, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | - | RAM-Temperatur senken (Airflow) |
+| 26 | BidirectFabric  | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 27 | BusTurnaround   | Bus-Kollision bei Richtungswechsel | tRDWR / tWRRD +2 | - | - |
+| 28 | NTBurstFlush    | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck, dieselbe Last wie WriteFlood (das Log nennt NTBurstFlushInv für die Phase mit invertiertem Muster) | tWR +6, tCCDL_WR2 +4 | - | - |
+| 29 | SharedChain     | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 
 ## DQ-Analyse
 
