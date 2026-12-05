@@ -24,8 +24,8 @@ DQ-Analyse, Build) steht in
 
 ## Unterstützen
 
-RAMpage ist kostenlos und quelloffen. Wenn dir das Programm nützt, kannst du
-die Entwicklung unterstützen: <a href="https://ko-fi.com/jaffech"><img src="https://storage.ko-fi.com/cdn/kofi2.png?v=6" alt="RAMpage auf Ko-fi unterstützen" height="36" align="absmiddle"></a><br>
+RAMpage ist kostenlos und quelloffen. Wem das Programm nützt, der kann die
+Entwicklung unterstützen: <a href="https://ko-fi.com/jaffech"><img src="https://storage.ko-fi.com/cdn/kofi2.png?v=6" alt="RAMpage auf Ko-fi unterstützen" height="36" align="absmiddle"></a><br>
 Das ist völlig freiwillig; alle Funktionen stehen so oder so zur Verfügung.
 
 ## Verwendung
