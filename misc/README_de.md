@@ -4,6 +4,8 @@
 
 # RAMpage – RAM Stability Tester for Linux & Windows
 
+*English version: [README.md](../README.md)*
+
 Aggressiver userspace RAM-Stabilitätstest, inspiriert von der Härte der
 TestMem5 "DDR5 Ryzen3D"-Konfiguration. Zielt auf y-cruncher-ähnliche
 Testtiefe ab mit abhängigen Zugriffsmustern, FFT-Patterns, IMC-Stress
@@ -19,6 +21,12 @@ Diese README enthält, was man für einen ersten Lauf braucht. Alles Weitere
 (Einstellungen im Detail, Live-Anzeige, Logformat, Lösungsvorschläge je Test,
 DQ-Analyse, Build) steht in
 **[Details_de.md](Details_de.md)**.
+
+## Unterstützen
+
+RAMpage ist kostenlos und quelloffen. Wenn dir das Programm nützt, kannst du
+die Entwicklung unterstützen: <a href="https://ko-fi.com/jaffech"><img src="https://storage.ko-fi.com/cdn/kofi2.png?v=6" alt="RAMpage auf Ko-fi unterstützen" height="36" align="absmiddle"></a><br>
+Das ist völlig freiwillig; alle Funktionen stehen so oder so zur Verfügung.
 
 ## Verwendung
 
@@ -166,12 +174,6 @@ fehlgeschlagenen Lauf bitte die `errorlog_*.log` (und die passende `.csv`) aus
 `Errorlogs/` anhängen: Der Kopf enthält bereits RAMpage-Version, Plattform,
 CPU/RAM und die Lauf-Konfiguration. Dazu das RAM-Kit und die getesteten
 Timings/Spannungen nennen.
-
-## Unterstützen
-
-RAMpage ist kostenlos und bleibt es. Wer damit ein instabiles Setting
-gefunden hat und sich bedanken möchte, kann auf
-[Ko-fi](https://ko-fi.com/jaffech) einen Kaffee spendieren.
 
 ---
 

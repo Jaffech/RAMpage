@@ -29,6 +29,8 @@ v0.12.1  -  Closing check gaps
     +21 % iterations.
   - BusTurnaround: one clflush per line instead of eight on the same line;
     three times the direction changes per second.
+  - README: Support section with Ko-fi button before Usage, link to the
+    other language version below the title.
 --------------------------------------------------------------------------------
 v0.12.0  -  Measured diagnoses, whole-line checks
 --------------------------------------------------------------------------------
