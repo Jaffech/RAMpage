@@ -31,6 +31,14 @@ v0.12.1  -  Closing check gaps
     three times the direction changes per second.
   - README: Support section with Ko-fi button before Usage, link to the
     other language version below the title.
+  - Log: a START line with pass and time before every test. Header, START
+    lines, per-test blocks and the first error go through to the disk
+    (fsync/FlushFileBuffers); flushed only, a hard freeze could lose the
+    last 30 s of the log.
+  - The next start also reports an unfinished run without errors and names
+    the last test (still running or finished), in the menu and in the log.
+  - RESULTS: Mode (e.g. "2 - Standard Test") and Setup (tests, passes,
+    seconds) above the duration.
 --------------------------------------------------------------------------------
 v0.12.0  -  Measured diagnoses, whole-line checks
 --------------------------------------------------------------------------------

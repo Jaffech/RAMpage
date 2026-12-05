@@ -163,7 +163,7 @@ the window if it was opened by a double click).
 
 On an error:
 - A red `[FAIL]` block in the terminal with timestamp, test, thread, offset, expected/actual value, suspected cause, and a fix suggestion (Timings/Voltages/Misc)
-- A timestamped `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (created automatically; flushed immediately, survives a crash)
+- A timestamped `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (created automatically; written through to the disk at the start and end of every test and on the first error, so it survives a freeze or crash)
 - A matching `errorlog_DDMMYY_HHMM.csv` (`;`-separated, `,` decimal mark, CRLF) with the per-test summary (`Test;Errors;Speed`), written once at the end of the run regardless of pass/fail
 - A further run started within the same minute gets `_2`, `_3`, … appended (`errorlog_DDMMYY_HHMM_2.log`) instead of overwriting the first
 
@@ -177,13 +177,17 @@ its index, so they stay comparable across versions.
 A manual stop (Q, Ctrl+C, closing the window) writes an `ABORTED:` line with
 cause, pass, test and elapsed time; the `RESULT:` line then ends in `aborted`.
 If a run never reaches its end (freeze, reboot, BSOD), the log stops without a
-`RESULT:` line and DQ analysis. The next start rebuilds the analysis from the
-`ERROR` lines of the newest log, shows it in the menu and appends it to that
-log once.
+`RESULT:` line and DQ analysis. The next start reports this in the menu, with
+the last test from the log (whether it was still running or had finished), and
+rebuilds the analysis from the `ERROR` lines of the newest log; both are
+appended to that log once. This works without any error as well, so a freeze
+in an error-free run shows where it happened.
 
-After **every** completed test, regardless of result, the program also
-writes a block to the log:
+Before every test the log gets a `START` line with pass and time, after
+**every** completed test, regardless of result, a block:
 ```
+START  --    DependentChain   pass 1/2, 2026-12-05 14:03:12
+...
 ==================================================
 Test       : DependentChain
 Duration   : 150 s

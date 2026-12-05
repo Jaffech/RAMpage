@@ -788,6 +788,106 @@ static void test_parse_error_line(void)
     CHECK(!parse_error_line("RESULT: FAIL\n", &e, name));
 }
 
+/* v0.12.1: where an unfinished run stood (START lines + per-test blocks). The
+ * START line is built with the writer's own format, so the two cannot drift
+ * apart unnoticed. */
+static void trace_lines(RunTrace *rt, const char *const *lines)
+{
+    memset(rt, 0, sizeof(*rt));
+    for (; *lines; lines++) run_trace_line(rt, *lines);
+}
+
+static void test_run_trace(void)
+{
+    RunTrace rt;
+    char     a[128], b[128], txt[160];
+
+    snprintf(a, sizeof(a), START_LINE_FMT, "FabricFlood", 2, 3,
+             "2026-12-05 14:03:12");
+    snprintf(b, sizeof(b), START_LINE_FMT, "BidirectFabric", 2, 3,
+             "2026-12-05 14:05:44");
+
+    /* no START line (log before 0.12.1): nothing to say */
+    {
+        const char *l[] = { "RAMpage: v0.12.0 (Linux)\n",
+                            "Test       : FabricFlood\n", NULL };
+        trace_lines(&rt, l);
+        run_trace_text(&rt, txt, sizeof(txt));
+        CHECK_STR(txt, "");
+    }
+    /* cut off inside a test */
+    {
+        const char *l[] = { a, NULL };
+        trace_lines(&rt, l);
+        CHECK_STR(rt.name, "FabricFlood");
+        CHECK_STR(rt.started, "2026-12-05 14:03:12");
+        CHECK_INT(rt.pass, 2);
+        CHECK_INT(rt.passes, 3);
+        CHECK_INT(rt.finished, 0);
+        run_trace_text(&rt, txt, sizeof(txt));
+        CHECK_STR(txt, "Last test: FabricFlood, pass 2/3, started "
+                       "2026-12-05 14:03:12 - it did not finish.");
+    }
+    /* cut off between two tests: the block of the started test followed */
+    {
+        const char *l[] = {
+            a, "ERROR  T3   FabricFlood      offset=0x0  exp=0x1  got=0x2\n",
+            "==================================================\n",
+            "Test       : FabricFlood\n", "Duration   : 150 s\n", NULL };
+        trace_lines(&rt, l);
+        CHECK_INT(rt.finished, 1);
+        run_trace_text(&rt, txt, sizeof(txt));
+        CHECK_STR(txt, "Last test: FabricFlood, pass 2/3, started "
+                       "2026-12-05 14:03:12 - it finished, the next one "
+                       "never started.");
+    }
+    /* a newer START resets the finished flag; a block of another test or a
+     * SKIP line does not set it */
+    {
+        const char *l[] = { a, "Test       : FabricFlood\n", b,
+                            "SKIP   --    CCDCross         single CCD\n",
+                            "Test       : FabricFlood\n", NULL };
+        trace_lines(&rt, l);
+        CHECK_STR(rt.name, "BidirectFabric");
+        CHECK_INT(rt.finished, 0);
+    }
+    /* the column header and the results table do not count as a block */
+    {
+        const char *l[] = { a,
+            "STATUS  T#    Test             Offset\n",
+            "  Test             Errors\n", NULL };
+        trace_lines(&rt, l);
+        CHECK_INT(rt.finished, 0);
+    }
+    /* longest test name, two-digit passes */
+    {
+        snprintf(a, sizeof(a), START_LINE_FMT, "NTBurstFlushInv", 10, 12,
+                 "2026-12-31 23:59:59");
+        const char *l[] = { a, NULL };
+        trace_lines(&rt, l);
+        CHECK_STR(rt.name, "NTBurstFlushInv");
+        CHECK_INT(rt.pass, 10);
+        CHECK_INT(rt.passes, 12);
+        CHECK_STR(rt.started, "2026-12-31 23:59:59");
+    }
+}
+
+/* v0.12.1: mode line of the RESULTS box. The listed presets carry their menu
+ * number; Custom, profiles and the unlisted Timing Sweep never a number. */
+static void test_format_mode(void)
+{
+    char m[96];
+
+    format_mode("Quick & Dirty", m, sizeof(m));     CHECK_STR(m, "1 - Quick & Dirty");
+    format_mode("Standard Test", m, sizeof(m));     CHECK_STR(m, "2 - Standard Test");
+    format_mode("Overnight Burn-In", m, sizeof(m)); CHECK_STR(m, "3 - Overnight Burn-In");
+    format_mode("FCLK Tests", m, sizeof(m));        CHECK_STR(m, "4 - FCLK Tests");
+    format_mode("Non-FCLK Tests", m, sizeof(m));    CHECK_STR(m, "5 - Non-FCLK Tests");
+    format_mode("Custom", m, sizeof(m));            CHECK_STR(m, "Custom");
+    format_mode("Timing Sweep", m, sizeof(m));      CHECK_STR(m, "Timing Sweep");
+    format_mode("Profile: tRFC", m, sizeof(m));     CHECK_STR(m, "Profile: tRFC");
+}
+
 /* Every ERROR line of the local error log corpus must parse. Errorlogs/ is
  * not in the repo; without it this does nothing. */
 static int g_corpus_lines, g_corpus_bad, g_corpus_files;
@@ -1303,6 +1403,8 @@ int main(void)
     run("binomial tail",           test_binom_tail);
     run("errorlog file name key",  test_errorlog_name_key);
     run("ERROR line parser",       test_parse_error_line);
+    run("run trace (START lines)", test_run_trace);
+    run("RESULTS mode line",       test_format_mode);
     run("error log corpus",        test_corpus);
     run("topology: cpulist",       test_topo_first_cpu);
     run("topology: cores / order", test_topo_cores);

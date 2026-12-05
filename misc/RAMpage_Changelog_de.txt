@@ -32,6 +32,15 @@ v0.12.1  -  Pruefluecken geschlossen
     dreimal so viele Richtungswechsel je Sekunde.
   - README: Abschnitt Unterstuetzen mit Ko-fi-Button vor Verwendung,
     Verweis auf die jeweils andere Sprachfassung unter dem Titel.
+  - Log: START-Zeile mit Pass und Uhrzeit vor jedem Test. Kopf,
+    START-Zeilen, Testbloecke und der erste Fehler gehen bis auf die Platte
+    (fsync/FlushFileBuffers); nur geflusht konnte ein harter Freeze die
+    letzten 30 s des Logs verlieren.
+  - Der naechste Start meldet einen unvollendeten Lauf auch ohne Fehler
+    und nennt den letzten Test (lief noch oder war fertig), im Menue und
+    im Log.
+  - RESULTS: Mode (z. B. "2 - Standard Test") und Setup (Tests, Passes,
+    Sekunden) ueber der Dauer.
 --------------------------------------------------------------------------------
 v0.12.0  -  Gemessene Diagnosen, Pruefung ganzer Lines
 --------------------------------------------------------------------------------

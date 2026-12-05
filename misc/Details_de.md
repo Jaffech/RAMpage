@@ -172,7 +172,7 @@ beendet es (und schließt das Fenster, wenn es per Doppelklick geöffnet wurde).
 
 Bei einem Fehler:
 - Roter `[FAIL]`-Block im Terminal mit Timestamp, Test, Thread, Offset, erwartetem/tatsächlichem Wert, vermuteter Ursache und Lösungsvorschlag (Timings/Voltages/Misc)
-- Eine zeitgestempelte `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (automatisch angelegt; sofort geflusht, überlebt Systemabsturz)
+- Eine zeitgestempelte `errorlog_DDMMYY_HHMM.log` in `Errorlogs/` (automatisch angelegt; bei Start und Ende jedes Tests und beim ersten Fehler bis auf die Platte geschrieben, überlebt Freeze und Absturz)
 - Eine dazu passende `errorlog_DDMMYY_HHMM.csv` (`;`-getrennt, `,` als Dezimaltrennzeichen, CRLF) mit der Pro-Test-Zusammenfassung (`Test;Errors;Speed`), einmal am Laufende geschrieben, unabhängig von PASS/FAIL
 - Ein weiterer Lauf in derselben Minute bekommt `_2`, `_3`, … angehängt (`errorlog_DDMMYY_HHMM_2.log`), statt den ersten zu überschreiben
 
@@ -188,12 +188,16 @@ Ein manueller Abbruch (Q, Strg+C, Schließen des Fensters) schreibt eine
 `ABORTED:`-Zeile mit Auslöser, Pass, Test und Laufzeit; die `RESULT:`-Zeile
 endet dann auf `aborted`. Erreicht ein Lauf sein Ende nicht (Freeze, Reboot,
 BSOD), bricht das Log ohne `RESULT:`-Zeile und DQ-Analyse ab. Der nächste Start
-baut die Analyse aus den `ERROR`-Zeilen des neuesten Logs nach, zeigt sie im
-Menü und hängt sie einmalig an dieses Log an.
+meldet das im Menü, mit dem letzten Test aus dem Log (lief er noch oder war er
+fertig), und baut die Analyse aus den `ERROR`-Zeilen des neuesten Logs nach;
+beides wird einmalig an dieses Log angehängt. Das geht auch ganz ohne Fehler,
+ein Freeze in einem fehlerfreien Lauf zeigt also, wo er passiert ist.
 
-Zusätzlich schreibt das Programm nach **jedem** abgeschlossenen Test
-(unabhängig vom Ergebnis) einen Block ins Log:
+Vor jedem Test bekommt das Log eine `START`-Zeile mit Pass und Uhrzeit, nach
+**jedem** abgeschlossenen Test (unabhängig vom Ergebnis) einen Block:
 ```
+START  --    DependentChain   pass 1/2, 2026-12-05 14:03:12
+...
 ==================================================
 Test       : DependentChain
 Duration   : 150 s

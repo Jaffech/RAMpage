@@ -34,6 +34,7 @@
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
   #include <conio.h>
+  #include <io.h>
 #else
   #include <sched.h>
   #include <termios.h>
@@ -464,6 +465,14 @@ static void ram_enable_ansi_console(void)
 static void ram_localtime(const time_t *t, struct tm *out)
 {
     localtime_s(out, t); /* Windows CRT argument order: destination first, then time */
+}
+
+/* Pushes a log file through the OS cache onto the disk, see log_sync(). */
+static void ram_file_sync(FILE *f)
+{
+    HANDLE h = (HANDLE)_get_osfhandle(_fileno(f));
+
+    if (h != INVALID_HANDLE_VALUE) FlushFileBuffers(h);
 }
 
 /* v5.8: creates a directory relative to the current working directory
@@ -1003,6 +1012,12 @@ static void ram_enable_ansi_console(void)
 static void ram_localtime(const time_t *t, struct tm *out)
 {
     localtime_r(t, out);
+}
+
+/* Pushes a log file through the page cache onto the disk, see log_sync(). */
+static void ram_file_sync(FILE *f)
+{
+    fsync(fileno(f));
 }
 
 /* v5.8: see the Windows variant above - EEXIST is the normal case from the
@@ -1684,6 +1699,20 @@ static char             g_logpath[128] = "rampage_errors.log";
  * exclusively in the .log as before. */
 static char             g_csvpath[128] = "rampage_results.csv";
 static FILE            *g_csvfile      = NULL;
+
+/* v0.12.1: fflush() only hands the log to the OS cache. Linux writes dirty
+ * pages out after up to 30 s (dirty_expire_centisecs, Btrfs commit), so a
+ * hard freeze lost the last half minute of the log -- exactly the part that
+ * says where the run stood. Synced: the header, every START line, every
+ * per-test block, the FAIL block (once per test, the ERROR lines after it
+ * follow with the test's block) and the ABORTED line. Never per ERROR line:
+ * a burst of errors would wait on the disk. */
+static void log_sync(void)
+{
+    if (!g_logfile) return;
+    fflush(g_logfile);
+    ram_file_sync(g_logfile);
+}
 static volatile uint64_t g_iter_done  = 0;
 static volatile uint64_t g_bytes_done = 0; /* for the GB/s display - real bytes read+written */
 static volatile uint64_t g_iter_total = 0;
@@ -2615,7 +2644,7 @@ static void log_error_core(int tid, const char *name, uint64_t off,
                     "         Misc      : %s\n",
                     tid, name, off, recon ? "~" : "", exp, got, rrbuf, ts,
                     cause, timings, voltages, misc);
-            fflush(g_logfile);
+            log_sync();
         }
         g_stop = 1;
     }
@@ -3116,10 +3145,16 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
  * the timestamp in the file name, not from the mtime: a copied or touched old
  * log must not jump the queue. Tester logs in subfolders are not listed at
  * all. A log is left alone when it contains RESULT: (the run finished and
- * printed its own analysis) or the marker line below (already recovered).
+ * printed its own analysis) or one of the marker lines below (already
+ * recovered).
+ * v0.12.1: an unfinished log is reported even without an ERROR line (a
+ * freeze without errors used to leave no trace in the menu), together with
+ * the test that was running (RunTrace). Without usable errors the appended
+ * block carries UNFINISHED_MARK instead of DQ_RECOVERED_MARK.
  * Known gap: a second instance started while a first one is still running
  * takes the live log for a crashed one. */
 #define DQ_RECOVERED_MARK "DQ analysis recovered from this log"
+#define UNFINISHED_MARK   "Unfinished run noted in this log"
 
 /* errorlog_DDMMYY_HHMM.log -> YYMMDDHHMM as a sortable key, 0 = no match.
  * v0.10.5: also errorlog_DDMMYY_HHMM_N.log (N = 2..99, a further run in the
@@ -3236,26 +3271,73 @@ static int parse_error_line(const char *line, Error *e, char *name)
     return 1;
 }
 
+/* v0.12.1: where an unfinished run stood, read from the synced START lines
+ * ("START  --    <test>  pass p/n, YYYY-MM-DD HH:MM:SS") and the per-test
+ * blocks ("Test       : <test>"). Logs before v0.12.1 have no START line;
+ * run_trace_text() then says nothing rather than guess. */
+#define START_LINE_FMT "START  --    %-15s  pass %d/%d, %s\n"   /* main() */
+
+typedef struct {
+    char name[16];      /* test of the last START line, "" = none   */
+    char started[24];   /* its date and time                        */
+    int  pass, passes;
+    int  finished;      /* that test's block followed its START line */
+} RunTrace;
+
+static void run_trace_line(RunTrace *rt, const char *line)
+{
+    char name[16], day[12], clock[12];
+    int  pass, passes;
+
+    if (sscanf(line, "START  --    %15s  pass %d/%d, %11s %11s",
+               name, &pass, &passes, day, clock) == 5) {
+        snprintf(rt->name, sizeof(rt->name), "%s", name);
+        snprintf(rt->started, sizeof(rt->started), "%s %s", day, clock);
+        rt->pass     = pass;
+        rt->passes   = passes;
+        rt->finished = 0;
+    } else if (rt->name[0] != '\0' &&
+               sscanf(line, "Test       : %15s", name) == 1 &&
+               strcmp(name, rt->name) == 0) {
+        rt->finished = 1;
+    }
+}
+
+/* One line for the menu and the log, "" when the log cannot tell. */
+static void run_trace_text(const RunTrace *rt, char *buf, size_t sz)
+{
+    if (rt->name[0] == '\0')
+        buf[0] = '\0';
+    else
+        snprintf(buf, sz, "Last test: %s, pass %d/%d, started %s - %s",
+                 rt->name, rt->pass, rt->passes, rt->started,
+                 rt->finished ? "it finished, the next one never started."
+                              : "it did not finish.");
+}
+
 /* Called once from the menu, as its own section above the prompt. */
 static void recover_dq_analysis(void)
 {
     static Error errs[MAX_ERRORS];
     static char  names[MAX_ERRORS][16];  /* test_name storage for errs[] */
     char         path[sizeof(ERRORLOG_DIR) + ERRORLOG_NAME_MAX];
-    char         line[512], cap[64] = "";
+    char         line[512], cap[64] = "", where[160];
     unsigned     n = 0, usable = 0;
     uint64_t     logged = 0;
     int          aborted = 0;   /* v0.10.1: log carries an ABORTED line */
+    RunTrace     rt = { "", "", 0, 0, 0 };
     FILE        *f, *log;
 
     if (!find_newest_errorlog(path, sizeof(path))) return;
     if ((f = fopen(path, "r")) == NULL) return;
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "RESULT:", 7) == 0 || strstr(line, DQ_RECOVERED_MARK)) {
+        if (strncmp(line, "RESULT:", 7) == 0 || strstr(line, DQ_RECOVERED_MARK) ||
+            strstr(line, UNFINISHED_MARK)) {
             fclose(f);
             return;
         }
         if (strncmp(line, "ABORTED:", 8) == 0) aborted = 1;
+        run_trace_line(&rt, line);
         /* FAIL lines repeat the first ERROR line of a test -- skip them. */
         if (strncmp(line, "ERROR ", 6) != 0) continue;
         logged++;
@@ -3267,7 +3349,12 @@ static void recover_dq_analysis(void)
     }
     fclose(f);
 
-    if (usable == 0) return;   /* print_dq_analysis() would print nothing */
+    /* Without usable errors there is nothing to analyse. Still worth a
+     * notice: a crashed run that says where it stood (v0.12.1 START lines).
+     * A manual stop without errors is not -- the user knows. Older logs
+     * without START lines stay silent as before. */
+    run_trace_text(&rt, where, sizeof(where));
+    if (usable == 0 && (aborted || where[0] == '\0')) return;
     if (logged > n)
         snprintf(cap, sizeof(cap), ", analysis uses the first %u", n);
 
@@ -3281,6 +3368,8 @@ static void recover_dq_analysis(void)
         printf(COL_YELLOW "  %s has no RESULT line - the run did not finish\n"
                "  (crash, freeze or reboot). %" PRIu64 " error(s) logged%s.\n"
                COL_RESET, path, logged, cap);
+    if (where[0] != '\0')
+        printf(COL_YELLOW "  %s\n" COL_RESET, where);
 
     log = fopen(path, "a");
     if (log) {
@@ -3290,14 +3379,18 @@ static void recover_dq_analysis(void)
 
         ram_localtime(&now, &tm_info);
         strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M", &tm_info);
-        fprintf(log, "\n═════════ " DQ_RECOVERED_MARK " ═════════\n"
+        fprintf(log, "\n═════════ %s ═════════\n"
                 "  %s Recovered on %s by\n"
                 "  RAMpage v%s from %" PRIu64 " ERROR line(s)%s.\n",
+                usable ? DQ_RECOVERED_MARK : UNFINISHED_MARK,
                 aborted ? "The run was stopped manually (no RESULT line)."
                         : "The run did not finish (no RESULT line).",
                 ts, RAMPAGE_VERSION, logged, cap);
+        if (where[0] != '\0')
+            fprintf(log, "  %s\n", where);
     }
-    print_dq_analysis(errs, n, log);
+    if (usable)
+        print_dq_analysis(errs, n, log);
     if (log) {
         fclose(log);
         printf("\n  Appended to the log.\n");
@@ -9306,7 +9399,7 @@ static void log_abort_line(void)
                 g_abort_reason ? g_abort_reason : "the user",
                 g_cur_pass, g_passes, ti >= 0 ? TESTS[ti].name : "-",
                 now_secs() - g_run_t0);
-        fflush(g_logfile);
+        log_sync();
         g_abort_logged = 1;
     }
     pthread_mutex_unlock(&g_mutex);
@@ -10356,6 +10449,26 @@ static int file_exists(const char *path)
  * Returns the run's exit code. Everything a run accumulates is reset at the
  * top. The SharedChain chain is deliberately NOT reset: it is fixed for the
  * whole process lifetime (see sharedchain_ensure_shared()). */
+/* v0.12.1: "2 - Standard Test" for the listed presets, the plain name for
+ * Custom, profiles and the unlisted presets -- whose menu codes must not
+ * show up in any output. For the RESULTS box: the duration alone does not
+ * tell which run it was, least of all for a custom selection. */
+static void format_mode(const char *preset, char *buf, size_t sz)
+{
+    static const char *const listed[] = {
+        "Quick & Dirty", "Standard Test", "Overnight Burn-In",
+        "FCLK Tests", "Non-FCLK Tests",
+    };
+
+    for (int i = 0; i < (int)(sizeof(listed) / sizeof(listed[0])); i++) {
+        if (strcmp(preset, listed[i]) == 0) {
+            snprintf(buf, sz, "%d - %s", i + 1, preset);
+            return;
+        }
+    }
+    snprintf(buf, sz, "%s", preset);
+}
+
 static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
                      int *test_mask, int ram_speed_mts,
                      const char *active_preset)
@@ -10616,7 +10729,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
 
             fprintf(g_logfile, "%-6s  %-4s  %-15s  %-18s  %-18s  %-18s\n",
                     "STATUS", "T#", "Test", "Offset", "Expected", "Got");
-            fflush(g_logfile);
+            log_sync();
         }
     }
 
@@ -10793,6 +10906,21 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
             int    gbps_hist_n   = 0;
             int    gbps_hist_pos = 0;
 
+            /* v0.12.1: a synced START line per test, so that a log cut off
+             * by a freeze or reboot still tells which test was running and
+             * since when (recover_dq_analysis(), RunTrace). */
+            if (g_logfile) {
+                time_t    now = time(NULL);
+                struct tm tm_info;
+                char      ts[32];
+
+                ram_localtime(&now, &tm_info);
+                strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
+                fprintf(g_logfile, START_LINE_FMT,
+                        TESTS[ti].name, pass, passes, ts);
+                log_sync();
+            }
+
             print_progress(pass, passes, TESTS[ti].name, 0, run_secs, 0.0, 0,
                            g_errors - errors_before_test);
 
@@ -10918,7 +11046,7 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
                     fprintf(g_logfile, "Coverage   : %.1f %%\n", cov_pct);
                 fprintf(g_logfile,
                         "==================================================\n");
-                fflush(g_logfile);
+                log_sync();
             }
             #undef GBPS_WINDOW
         }
@@ -10938,9 +11066,19 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
      * table (test/errors/speed) and only after that -- if present -- the
      * detailed error log. Previously the RESULTS box stood at the end, which
      * with many tests/errors was only visible after a lot of scrolling. */
+    char mode_line[96], setup_line[96];
+    format_mode(active_preset, mode_line, sizeof(mode_line));
+    snprintf(setup_line, sizeof(setup_line), "%d test%s, %d pass%s x %d s%s%s",
+             ntests, ntests == 1 ? "" : "s", passes, passes == 1 ? "" : "es",
+             test_secs,
+             (g_size_scale > 1 && n_scaled > 0) ? ", size scale" : "",
+             g_full_coverage ? ", full coverage" : "");
+
     printf("\n");
     printf(COL_BOLD "══════════════════════ RESULTS ════════════════════════\n"
            COL_RESET);
+    printf("  Mode        : %s\n", mode_line);
+    printf("  Setup       : %s\n", setup_line);
     printf("  Duration    : %.1f min  (%.0f s)\n",
            total_elapsed/60.0, total_elapsed);
     printf("  Total errors: ");
@@ -10967,6 +11105,8 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
      * Without ANSI color codes, otherwise textually identical. */
     if (g_logfile) {
         fprintf(g_logfile, "\n══════════════════════ RESULTS ════════════════════════\n");
+        fprintf(g_logfile, "  Mode        : %s\n", mode_line);
+        fprintf(g_logfile, "  Setup       : %s\n", setup_line);
         fprintf(g_logfile, "  Duration    : %.1f min  (%.0f s)\n",
                 total_elapsed/60.0, total_elapsed);
         fprintf(g_logfile, "  Total errors: %" PRIu64 "  %s\n",
