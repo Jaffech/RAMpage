@@ -2164,8 +2164,11 @@ static void stress_window_begin(ThreadCtx *ctx, CoverWalk *cw,
  *   misc       - other things (FCLK, cooling, etc.)
  *
  * A fourth category "resistance" (RTT/ProcODT etc.) existed for a while but
- * was removed again -- too dependent on the individual board/IC to make
- * useful blanket suggestions for it. */
+ * was removed again (v0.10.3) -- too dependent on the individual board/IC to
+ * make useful blanket suggestions for it. Since v0.12.1 misc names the
+ * resistance a test reacted to where a colleague's resistance tests showed
+ * one (RdRdStress, RMWStorm, SubChannelPair, RandomRowMix, WriteFlood,
+ * BidirectFabric): which knob, not which value or direction. */
 typedef struct {
     const char *name;
     const char *cause;
@@ -2234,7 +2237,8 @@ static const DiagEntry DIAGNOSIS[] = {
      * recovery. */
     { "RMWStorm",     "Read-modify-write on the same line - turnaround and write recovery",
                        "tWR +6, tWTR_S/tWTR_L +2, tRDWR/tWRRD +2",
-                       "VDD(Q) +0.02V", "" },
+                       "VDD(Q) +0.02V",
+                       "Resistances: DRAM DQ drive strength (also RttNomRd)" },
     /* v0.9.3: the whole activate family (RowActSweep, FullRowConflict, RowHopping,
      * ActBurst, QueueOverflow, SameBankCycle) now carries the temperature hint.
      * Charge restore and sense-amp settling are temperature dependent on all
@@ -2254,7 +2258,7 @@ static const DiagEntry DIAGNOSIS[] = {
                        "VDD(Q) +0.02V / VDDP +0.02V", "" },
     { "WriteFlood",   "IMC write-queue overflow under sustained write pressure",
                        "tWR +6, tCCDL_WR2 +4",
-                       "", "" },
+                       "", "Resistances: ProcDqDs / RttWr" },
     { "FabricFlood",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
@@ -2267,7 +2271,7 @@ static const DiagEntry DIAGNOSIS[] = {
     { "BidirectFabric",    "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
-                       "FCLK -33 MHz; reduce PBO/CO" },
+                       "FCLK -33 MHz; reduce PBO/CO; resistances: ProcODT against VDDIO (adjust in opposite directions)" },
     { "FalseShare",   "FCLK marginal - retry capacity exceeded",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
@@ -2337,7 +2341,7 @@ static const DiagEntry DIAGNOSIS[] = {
      * Dense back-to-back reads come from streaming, not from here. */
     { "RdRdStress",      "Row activate/precharge under dense random reads",
                        "tRCD +2, tRP +2, tRAS +2",
-                       "", "" },
+                       "", "Resistances: DRAM DQ drive strength (also RttNomRd)" },
     /* v0.12.0: renamed from WrWrStress. Not a write-write test: 72 % of the
      * time random reads, every 8-byte store costs a DRAM read plus a full
      * line write, 2.5 reads per write and the highest activate rate of the
@@ -2351,7 +2355,7 @@ static const DiagEntry DIAGNOSIS[] = {
      * so it does not belong here either way). */
     { "RandomRowMix",      "Row activate/precharge under random reads and partial-line stores (highest activate rate)",
                        "tRCD +2, tRP +2, tRAS +2",
-                       "", "" },
+                       "", "Resistances: ProcDqDs / RttWr" },
     /* v0.11.0: cause weakened. In the timing sweep tRP -9, tRAS -13 and
      * tRC -18 each broke ~20 tests, FullRowConflict not among them (Apollo
      * system at tRP -4: one hit after 119 s). As the only failing test it
@@ -2405,19 +2409,19 @@ static const DiagEntry DIAGNOSIS[] = {
     { "SubChPairHi",    "General data corruption under two interleaved random-data streams",
                        "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
-                       "Read the DQ analysis below" },
+                       "Read the DQ analysis below; resistances: RttNomRd" },
     { "SubChPairLo",    "General data corruption under two interleaved random-data streams",
                        "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
-                       "Read the DQ analysis below" },
+                       "Read the DQ analysis below; resistances: RttNomRd" },
     { "SubChPairSwHi",  "General data corruption under two interleaved random-data streams",
                        "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
-                       "Read the DQ analysis below" },
+                       "Read the DQ analysis below; resistances: RttNomRd" },
     { "SubChPairSwLo",  "General data corruption under two interleaved random-data streams",
                        "tCL +2 / tRCD +2",
                        "VDDQ/VDDIO +0.02V",
-                       "Read the DQ analysis below" },
+                       "Read the DQ analysis below; resistances: RttNomRd" },
     { "ActBurst",     "Row cycle marginal in one bank - sense amp/charge restore under maximum activate rate",
                        "tRP +2, tRAS +2, tRC +2",
                        "Slightly raise VPP/VDD", "Lower RAM temperature (airflow)" },

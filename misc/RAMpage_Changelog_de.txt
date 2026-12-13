@@ -41,6 +41,12 @@ v0.12.1  -  Pruefluecken geschlossen
     im Log.
   - RESULTS: Mode (z. B. "2 - Standard Test") und Setup (Tests, Passes,
     Sekunden) ueber der Dauer.
+  - Diagnose: Misc nennt bei RdRdStress und RMWStorm (DRAM-DQ-Drive-
+    Strength, auch RttNomRd), SubChannelPair (RttNomRd), RandomRowMix und
+    WriteFlood (ProcDqDs/RttWr) sowie BidirectFabric (ProcODT gegen VDDIO,
+    gegenlaeufig) wieder einen Widerstand, wo Widerstandstests eine
+    Reaktion zeigten. Nur der Regler, kein Wert und keine Richtung (board-
+    und IC-abhaengig).
 --------------------------------------------------------------------------------
 v0.12.0  -  Gemessene Diagnosen, Pruefung ganzer Lines
 --------------------------------------------------------------------------------
