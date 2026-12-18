@@ -20,6 +20,9 @@ v0.12.1  -  Closing check gaps
     hit exactly these rows, up to now only the other lines of the bank were
     compared. Every pulse compares the word it reads, all eight words after
     the round; pulse rate unchanged.
+  - ActBurst: errors on the two hammered lines log as ActBurstAgg, with
+    their own diagnosis; the other set lines stay ActBurst. Both see both
+    polarities, so the log could not tell them apart.
   - SoakRetain: the pattern changes with every rest of a thread. Even
     threads used to rest only with 0xFF/0xAA, odd threads only with
     0x00/0x55.

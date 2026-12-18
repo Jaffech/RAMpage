@@ -71,7 +71,7 @@ static int in_list(const char *name, const char *const *list)
 static const char *const PHASE_NAMES[] = {
     "SSOSolid", "SSOFullSwing", "SSOVictim", "SSOCheck",
     "SubChPairHi", "SubChPairLo", "SubChPairSwHi", "SubChPairSwLo",
-    "NTBurstFlushInv", NULL
+    "NTBurstFlushInv", "ActBurstAgg", NULL
 };
 /* Tests that log under a phase name instead of their own. */
 static const char *const PHASE_TESTS[] = { "SSOToggle", "SubChannelPair", NULL };
@@ -140,6 +140,8 @@ static void test_families(void)
     CHECK_STR(dq_test_family("TwoLaneSwLo"),   "SubChannelPair");
     CHECK_STR(dq_test_family("NTBurstFlushInv"), "NTBurstFlush");
     CHECK_STR(dq_test_family("SeqStormInv"),   "NTBurstFlush");
+    CHECK_STR(dq_test_family("ActBurstAgg"),   "ActBurst");
+    CHECK_STR(dq_test_family("ActBurst"),      "ActBurst");
     CHECK_STR(dq_test_family("RMWStorm"),      "RMWStorm");
     CHECK_STR(dq_test_family(NULL),            "?");
     /* every phase name resolves to a real test */

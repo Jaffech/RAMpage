@@ -238,7 +238,7 @@ instabil).
 | 20 | RowHopping      | Row-Aktivierungsrate zu hoch — Precharge/Activate-Zyklus zwischen benachbarten Rows verletzt | tRAS/tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 21 | WriteFlood      | IMC-Write-Queue-Überlauf bei anhaltendem Schreibdruck | tWR +6, tCCDL_WR2 +4 | - | Widerstände: ProcDqDs / RttWr |
 | 22 | FabricFlood     | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
-| 23 | ActBurst        | Row-Cycle-Marginal in einer Bank — Sense-Amp/Charge-Restore bei maximaler Activate-Rate | tRP +2, tRAS +2, tRC +2 | VPP/VDD leicht anheben | RAM-Temperatur senken (Airflow) |
+| 23 | ActBurst        | Row-Cycle-Marginal in einer Bank — Sense-Amp/Charge-Restore bei maximaler Activate-Rate (das Log nennt ActBurstAgg für die beiden gehämmerten Lines: Row-Cycle-Marginal an den gehämmerten Rows selbst, Restore/Precharge zu kurz) | tRP +2, tRAS +2, tRC +2 | VPP/VDD leicht anheben | RAM-Temperatur senken (Airflow) |
 | 24 | SoakRetain      | Retention über Sekunden — tREFI zu weit gedehnt für die schwächsten Zellen | tREFI -10000 (oder zurück auf 32768), tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
 | 25 | QueueOverflow   | IMC-Command-Queue-Überlauf | tRC +2, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | - | RAM-Temperatur senken (Airflow) |
 | 26 | BidirectFabric  | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; PBO/CO zurücknehmen; Widerstände: ProcODT gegen VDDIO (gegenläufig anpassen) |

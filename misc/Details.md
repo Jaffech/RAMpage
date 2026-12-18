@@ -227,7 +227,7 @@ Exit codes: `0` – all tests passed, `2` – errors found (RAM or FCLK unstable
 | 20 | RowHopping      | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 21 | WriteFlood      | IMC write-queue overflow under sustained write pressure | tWR +6, tCCDL_WR2 +4 | - | Resistances: ProcDqDs / RttWr |
 | 22 | FabricFlood     | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
-| 23 | ActBurst        | Row cycle marginal in one bank — sense amp/charge restore under maximum activate rate | tRP +2, tRAS +2, tRC +2 | Slightly raise VPP/VDD | Lower RAM temperature (airflow) |
+| 23 | ActBurst        | Row cycle marginal in one bank — sense amp/charge restore under maximum activate rate (the log names ActBurstAgg for the two hammered lines: row cycle marginal on the hammered rows themselves, restore/precharge cut short) | tRP +2, tRAS +2, tRC +2 | Slightly raise VPP/VDD | Lower RAM temperature (airflow) |
 | 24 | SoakRetain      | Retention over seconds — tREFI stretched too far for the weakest cells | tREFI -10000 (or back to 32768), tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
 | 25 | QueueOverflow   | IMC command-queue overflow | tRC +2, tRRD_L +2, last tRRD_S +2 / tFAW +8 | - | Lower RAM temperature (airflow) |
 | 26 | BidirectFabric  | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; reduce PBO/CO; resistances: ProcODT against VDDIO (adjust in opposite directions) |

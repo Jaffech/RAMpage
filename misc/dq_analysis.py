@@ -186,7 +186,8 @@ def test_family(name):
                            ("SubChPair", "SubChannelPair"),
                            ("TwoLane", "SubChannelPair"),
                            ("NTBurstFlush", "NTBurstFlush"),
-                           ("SeqStorm", "NTBurstFlush")):
+                           ("SeqStorm", "NTBurstFlush"),
+                           ("ActBurstAgg", "ActBurst")):
         if name.startswith(prefix):
             return family
     return LEGACY_NAMES.get(name, name)

@@ -22,6 +22,10 @@ v0.12.1  -  Pruefluecken geschlossen
     und tRP treffen genau diese Rows, verglichen wurden bisher nur die
     anderen Lines der Bank. Jeder Puls vergleicht das gelesene Wort, nach
     der Runde alle acht; Pulsrate unveraendert.
+  - ActBurst: Fehler auf den beiden gehaemmerten Lines heissen im Log
+    ActBurstAgg, mit eigener Diagnose; die uebrigen Set-Lines bleiben
+    ActBurst. Beide sehen beide Polaritaeten, das Log konnte sie nicht
+    unterscheiden.
   - SoakRetain: Muster wechselt je Ruhephase eines Threads. Bisher ruhten
     gerade Threads nur mit 0xFF/0xAA, ungerade nur mit 0x00/0x55.
   - RowHopping: gerade und ungerade Rows im Wechsel (alle 16 Iterationen),

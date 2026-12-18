@@ -2155,7 +2155,8 @@ static void stress_window_begin(ThreadCtx *ctx, CoverWalk *cw,
  * looked up manually. Exact string comparison (no prefix heuristic), since
  * e.g. "SSO" would otherwise wrongly match all four SSOToggle phases.
  * Sub-variants
- * (NTBurstFlushInv, SubChPairHi/Lo/SwHi/SwLo) are therefore listed explicitly
+ * (NTBurstFlushInv, SubChPairHi/Lo/SwHi/SwLo, ActBurstAgg) are therefore
+ * listed explicitly
  * instead of derived via a prefix.
  *
  * The fix is split into 3 subcategories:
@@ -2423,6 +2424,11 @@ static const DiagEntry DIAGNOSIS[] = {
                        "VDDQ/VDDIO +0.02V",
                        "Read the DQ analysis below; resistances: RttNomRd" },
     { "ActBurst",     "Row cycle marginal in one bank - sense amp/charge restore under maximum activate rate",
+                       "tRP +2, tRAS +2, tRC +2",
+                       "Slightly raise VPP/VDD", "Lower RAM temperature (airflow)" },
+    /* v0.12.1: the two hammered lines of ActBurst, logged apart from the
+     * other lines of the bank set (review of tests 20-24, point 68). */
+    { "ActBurstAgg",  "Row cycle marginal on the hammered rows themselves - restore/precharge cut short under maximum activate rate",
                        "tRP +2, tRAS +2, tRC +2",
                        "Slightly raise VPP/VDD", "Lower RAM temperature (airflow)" },
     { "RandomData",       "General data corruption, broad timing spectrum",
@@ -2756,6 +2762,7 @@ static const char *dq_test_family(const char *name)
     if (strncmp(name, "TwoLane", 7) == 0)   return "SubChannelPair";  /* pre-v0.10.7 logs */
     if (strncmp(name, "NTBurstFlush", 12) == 0) return "NTBurstFlush";
     if (strncmp(name, "SeqStorm", 8) == 0)  return "NTBurstFlush";   /* pre-v0.10.7 logs */
+    if (strcmp(name, "ActBurstAgg") == 0)   return "ActBurst";
     return name;
 }
 
@@ -3820,7 +3827,7 @@ random_done:;
  * pounded. Stresses tRC/tRP/tRAS at the highest repetition rate the suite
  * reaches on one bank. Since v0.12.1 the two hammered lines are verified
  * too: every pulse compares the word it reads, all eight words after the
- * last pulse.
+ * last pulse. Their errors log as ActBurstAgg.
  *
  * Distinction from SameBankCycle (11), which uses the same search: SameBankCycle
  * rotates through its whole set and verifies on every round -- timing focus,
@@ -3876,14 +3883,19 @@ static uint64_t actburst_check_line(ThreadCtx *ctx, const char *name,
     return err;
 }
 
+/* The hammered lines log as ActBurstAgg, the other set lines as ActBurst.
+ * Both kinds sit in the same bank and see both polarities over a run, so
+ * the log line could not tell them apart -- and only the hammered rows have
+ * their own restore/precharge cut short (point 68: whether that adds
+ * anything at tRP/tRAS edges is open until the two are counted apart). */
 static uint64_t actburst_check_aggressors(ThreadCtx *ctx,
                                           volatile uint64_t *agg1,
                                           volatile uint64_t *agg2,
                                           uint64_t pat,
                                           uint64_t bad1, uint64_t bad2)
 {
-    return actburst_check_line(ctx, "ActBurst", agg1, pat, bad1)
-         + actburst_check_line(ctx, "ActBurst", agg2, pat, bad2);
+    return actburst_check_line(ctx, "ActBurstAgg", agg1, pat, bad1)
+         + actburst_check_line(ctx, "ActBurstAgg", agg2, pat, bad2);
 }
 
 static uint64_t test_actburst(ThreadCtx *ctx)
