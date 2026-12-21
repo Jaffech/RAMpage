@@ -12,12 +12,10 @@ v0.12.1  -  Pruefluecken geschlossen
     Stores.
   - CCDCross: gleiche Fehlerzeilen mehrerer Consumer erscheinen einmal,
     wie bei ProdCons.
-  - PMICLoadStep: Periode, Muster und Ende der Lastphase kommen aus
-    Abschnitten der Uhr (0,30 s) statt aus dem Iterationszaehler je Thread.
-    Die Threads liefen ueber den Lauf auseinander, die Ruhehaelfte trug nach
-    20 s 50-65 % der Burst-Last; jetzt bleiben sie im Gleichlauf. Kein Flush
-    vor der Pruefung (jede gepruefte Line wurde gerade per NT-Store
-    geschrieben).
+  - PMICLoadStep: kein Flush vor der Pruefung (jede gepruefte Line wurde
+    gerade per NT-Store geschrieben). Periode und Muster bleiben am
+    Iterationszaehler je Thread: im Gleichlauf aus der Uhr fiel der Test an
+    keiner Kante mehr (tRAS -13: 0/4 Passes gegen 4/4).
   - ActBurst/QueueOverflow: die gehaemmerten Lines werden geprueft. tRAS
     und tRP treffen genau diese Rows, verglichen wurden bisher nur die
     anderen Lines der Bank. Jeder Puls vergleicht das gelesene Wort, nach
@@ -34,6 +32,12 @@ v0.12.1  -  Pruefluecken geschlossen
     Schreiben geleert), +21 % Iterationen.
   - BusTurnaround: ein clflush je Line statt acht auf dieselbe Line;
     dreimal so viele Richtungswechsel je Sekunde.
+  - ProdCons/CCDCross: liegen die gekippten Bits in einer Byte-Lane, steht
+    der echte Erwartungswert im Log (exp= statt exp~=) und der Fehler zaehlt
+    in der DQ-Analyse mit. Bisher machte ein Flip in der Sequenzhaelfte das
+    ganze obere Wort unlesbar.
+  - Diagnose ProdCons: tRP +2, tCL +2 neben FCLK. Am Luft-Rechner fiel er
+    bei tRP -9 und tCL -2 in 6 bzw. 5 von 8 Passes, FCLK unveraendert.
   - README: Abschnitt Unterstuetzen mit Ko-fi-Button vor Verwendung,
     Verweis auf die jeweils andere Sprachfassung unter dem Titel.
   - Log: START-Zeile mit Pass und Uhrzeit vor jedem Test. Kopf,

@@ -11,11 +11,10 @@ v0.12.1  -  Closing check gaps
     99.97 % (injected errors). The read comes with the store's line fetch.
   - CCDCross: identical error lines from several consumers are reported
     once, as in ProdCons.
-  - PMICLoadStep: period, pattern and load end come from slots of the
-    clock (0.30 s) instead of each thread's iteration count. The threads
-    drifted apart over a run, the idle half carried 50-65 % of the burst
-    load after 20 s; now they stay in step. No flush before the
-    verification (every checked line was just NT-stored).
+  - PMICLoadStep: no flush before the verification (every checked line
+    was just NT-stored). Period and pattern stay on each thread's iteration
+    count: with all threads in step on the clock the test no longer failed
+    at any edge (tRAS -13: 0/4 passes against 4/4).
   - ActBurst/QueueOverflow: the hammered lines are verified. tRAS and tRP
     hit exactly these rows, up to now only the other lines of the bank were
     compared. Every pulse compares the word it reads, all eight words after
@@ -32,6 +31,13 @@ v0.12.1  -  Closing check gaps
     +21 % iterations.
   - BusTurnaround: one clflush per line instead of eight on the same line;
     three times the direction changes per second.
+  - ProdCons/CCDCross: if the flipped bits sit in one byte lane, the log
+    shows the real expected value (exp= instead of exp~=) and the error
+    counts in the DQ analysis. A flip in the sequence half used to make the
+    whole upper word unreadable.
+  - ProdCons diagnosis: tRP +2, tCL +2 next to FCLK. On the air-cooled
+    machine it failed at tRP -9 and tCL -2 in 6 and 5 of 8 passes, FCLK
+    unchanged.
   - README: Support section with Ko-fi button before Usage, link to the
     other language version below the title.
   - Log: a START line with pass and time before every test. Header, START

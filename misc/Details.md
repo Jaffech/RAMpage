@@ -219,7 +219,7 @@ Exit codes: `0` – all tests passed, `2` – errors found (RAM or FCLK unstable
 | 12 | RowActSweep     | Row activate/precharge under a high activate rate (one line per row) | tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 13 | FalseShare      | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 14 | HotRetain       | Retention at full heat — tREFI too long for the weakest cells | tREFI -5000, tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
-| 15 | ProdCons        | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
+| 15 | ProdCons        | FCLK marginal — Fabric unstable/in error correction | tRP +2, tCL +2 | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 16 | CCDCross        | FCLK/IOD marginal — cross-CCD coherency path unstable | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO |
 | 17 | FullRowConflict | Data corruption in paired 4K pages with inverse patterns | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 18 | RandomData      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - |
@@ -303,9 +303,11 @@ tests and settings is a hardware weak spot, not a timing.
 
 Notes: `DQn` is the bit position as the memory controller sees it, not the pin
 number on the memory chip (board routing reorders lines within a byte lane).
-With data scrambling enabled, `Prior beat` loses its meaning. ProdCons and
-CCDCross errors are skipped: their expected value is reconstructed from the
-value read, so it says nothing about which bits flipped.
+With data scrambling enabled, `Prior beat` loses its meaning. For ProdCons and
+CCDCross, RAMpage works the expected value out of the value read. If the
+flipped bits sit in one byte lane, it is unambiguous and the error counts as
+usual. Otherwise the log shows `exp~=` and the analysis skips the error,
+because that value says nothing about which bits flipped.
 
 ## Notes
 

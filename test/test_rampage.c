@@ -505,29 +505,6 @@ static uint64_t rmw_apply(int phase, int sub, uint64_t v, uint64_t key)
     }
 }
 
-/* v0.12.1: PMICLoadStep slots. A thread works in the current slot of the
- * clock unless less than VERIFY + LATE is left of it, then in the next one;
- * threads arriving at different times inside one slot agree on it. */
-static void test_pmic_slot(void)
-{
-    CHECK(pmicloadstep_slot(0.00) == 0);
-    CHECK(pmicloadstep_slot(0.10) == 0);
-    CHECK(pmicloadstep_slot(0.22) == 0);      /* 0.30 - 0.05 - 0.02 = 0.23 */
-    CHECK(pmicloadstep_slot(0.24) == 1);      /* too late: next slot */
-    CHECK(pmicloadstep_slot(0.299) == 1);
-    CHECK(pmicloadstep_slot(0.30) == 1);
-    CHECK(pmicloadstep_slot(3000.10) == 10000);
-    CHECK(pmicloadstep_slot(3000.25) == 10001);
-    /* the load phase of the chosen slot always has LATE seconds left */
-    for (double t = 0.0; t < 3.0; t += 0.001) {
-        uint64_t s = pmicloadstep_slot(t);
-        double load_end = (double)(s + 1) * PMICLOADSTEP_SLOT_SECS
-                          - PMICLOADSTEP_VERIFY_SECS;
-        CHECK(load_end - t >= PMICLOADSTEP_LATE_SECS - 1e-9);
-        CHECK(load_end - t <= PMICLOADSTEP_SLOT_SECS + PMICLOADSTEP_LATE_SECS + 1e-9);
-    }
-}
-
 /* v0.12.1: SoakRetain. A thread soaks when (thread_id + iter) is even;
  * over its next four soaks it rests with all four patterns, whatever the
  * parity of its id and wherever it starts. */
@@ -712,6 +689,47 @@ static void test_errorlog_name_key(void)
           errorlog_name_key("errorlog_171026_2259.log"));
 }
 
+/* v0.12.1: which logs still need ProdCons/CCDCross caught by name. */
+static void test_errorlog_legacy(void)
+{
+    int l = 1;
+    errorlog_legacy_recon("Mode: Quick & Dirty\n", &l);   CHECK_INT(l, 1);
+    errorlog_legacy_recon("RAMpage: v0.9.8 (Linux)\n", &l); CHECK_INT(l, 1);
+    errorlog_legacy_recon("RAMpage: v0.8.15 (Linux)\n", &l); CHECK_INT(l, 1);
+    errorlog_legacy_recon("RAMpage: v0.9.9 (Linux)\n", &l); CHECK_INT(l, 0);
+    errorlog_legacy_recon("RAMpage: v0.12.1 (Windows)\n", &l); CHECK_INT(l, 0);
+    errorlog_legacy_recon("RAMpage: v0.10.0 (Linux)\n", &l); CHECK_INT(l, 0);
+}
+
+/* v0.12.1: pc_recover() pins down the original slot word for every
+ * corruption inside one byte lane, in either half, and refuses a
+ * corruption across lanes instead of guessing. */
+static void test_pc_recover(void)
+{
+    uint64_t x = 0x243F6A8885A308D3ULL, out;
+    int ok_lane = 1, ok_cross = 1;
+    for (int k = 0; k < 4000; k++) {
+        x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+        uint64_t key = x ^ 0xCAFEBABE00000000ULL;
+        uint64_t idx = (x >> 20) % 3000000;
+        uint64_t w   = pc_payload(x >> 7, idx, key);
+        int      lane = (int)(x >> 61) & 7;            /* 0-3 low, 4-7 high */
+        uint64_t v    = ((x >> 40) & 0xFF) | 1;        /* nonzero */
+        uint64_t bad  = w ^ (v << (8 * lane));
+        if (!pc_recover(bad, idx, key, &out) || out != w) ok_lane = 0;
+        /* two lanes of the sequence half: refused or, if ever, right */
+        uint64_t bad2 = w ^ 0x0101ULL ^ (v << 16);
+        if (pc_recover(bad2, idx, key, &out) && out != w) ok_cross = 0;
+    }
+    CHECK(ok_lane);
+    CHECK(ok_cross);
+    /* the 3-bit lane-1 flip of the 21.12. package (DQ8, DQ14, DQ15) */
+    {
+        uint64_t key = 0x5555AAAA12345678ULL, w = pc_payload(1344, 77, key);
+        CHECK(pc_recover(w ^ 0xC100ULL, 77, key, &out) && out == w);
+    }
+}
+
 static void test_parse_error_line(void)
 {
     Error e;
@@ -720,7 +738,7 @@ static void test_parse_error_line(void)
     /* plain line with re-read result */
     CHECK(parse_error_line(
         "ERROR  T7   RMWStorm        offset=0x0000000010b98ea0  "
-        "exp=0x321b00969a58d20d  got=0x321b00969858d20d  rr=3/1/0\n", &e, name));
+        "exp=0x321b00969a58d20d  got=0x321b00969858d20d  rr=3/1/0\n", &e, name, 0));
     CHECK_STR(e.test_name, "RMWStorm");
     CHECK_INT(e.thread_id, 7);
     CHECK(e.address_offset == 0x10b98ea0ULL);
@@ -735,59 +753,69 @@ static void test_parse_error_line(void)
     /* old log without re-read field */
     CHECK(parse_error_line(
         "ERROR  T0   TwoLaneSwLo     offset=0x0000000000000040  "
-        "exp=0x0000000000000000  got=0x0000000000000100\n", &e, name));
+        "exp=0x0000000000000000  got=0x0000000000000100\n", &e, name, 0));
     CHECK_STR(e.test_name, "TwoLaneSwLo");
     CHECK_INT(e.rr_n, 0);
 
     /* reconstructed expectation, two spellings */
     CHECK(parse_error_line(
         "ERROR  T12  FalseShare      offset=0x0000000000001000  "
-        "exp~=0x00000000000000ff  got=0x00000000000000fe\n", &e, name));
+        "exp~=0x00000000000000ff  got=0x00000000000000fe\n", &e, name, 0));
     CHECK_INT(e.exp_reconstructed, 1);
     CHECK(e.expected == 0xffULL);
     CHECK(!dq_usable(&e));
     CHECK(parse_error_line(
         "ERROR  T1   ProdCons        offset=0x0000000000000008  "
-        "exp=0x0000000000000001  got=0x0000000000000003\n", &e, name));
-    CHECK_INT(e.exp_reconstructed, 1);   /* pre-v0.8.15 logs, by name */
+        "exp=0x0000000000000001  got=0x0000000000000003\n", &e, name, 1));
+    CHECK_INT(e.exp_reconstructed, 1);   /* pre-v0.9.9 logs, by name */
     CHECK(parse_error_line(
         "ERROR  T1   CCDCross        offset=0x0000000000000008  "
-        "exp=0x0000000000000001  got=0x0000000000000003\n", &e, name));
+        "exp=0x0000000000000001  got=0x0000000000000003\n", &e, name, 1));
+    CHECK_INT(e.exp_reconstructed, 1);
+    /* since v0.12.1 an exact value (pc_recover()) carries no `~` */
+    CHECK(parse_error_line(
+        "ERROR  T1   ProdCons        offset=0x0000000000000008  "
+        "exp=0x0000000000000001  got=0x0000000000000003\n", &e, name, 0));
+    CHECK_INT(e.exp_reconstructed, 0);
+    CHECK(dq_usable(&e));
+    CHECK(parse_error_line(
+        "ERROR  T1   ProdCons        offset=0x0000000000000008  "
+        "exp~=0x0000000000000001  got=0x0000000000000003\n", &e, name, 0));
     CHECK_INT(e.exp_reconstructed, 1);
 
     /* identical values are not usable */
     CHECK(parse_error_line(
         "ERROR  T2   LLCEvict        offset=0x0000000000000000  "
-        "exp=0x00000000000000aa  got=0x00000000000000aa\n", &e, name));
+        "exp=0x00000000000000aa  got=0x00000000000000aa\n", &e, name, 0));
     CHECK(!dq_usable(&e));
 
     /* implausible re-read counts are dropped, the line stays valid */
     CHECK(parse_error_line(
         "ERROR  T2   LLCEvict        offset=0x0000000000000000  "
-        "exp=0x1  got=0x2  rr=200/100/10\n", &e, name));
+        "exp=0x1  got=0x2  rr=200/100/10\n", &e, name, 0));
     CHECK_INT(e.rr_n, 0);
 
     /* longest name that fits */
     CHECK(parse_error_line(
         "ERROR  T3   NTBurstFlushInv offset=0x0000000000000000  "
-        "exp=0x1  got=0x2\n", &e, name));
+        "exp=0x1  got=0x2\n", &e, name, 0));
     CHECK_STR(e.test_name, "NTBurstFlushInv");
 
     /* damaged lines */
-    CHECK(!parse_error_line("ERROR  T3   RMWStorm\n", &e, name));
+    CHECK(!parse_error_line("ERROR  T3   RMWStorm\n", &e, name, 0));
     CHECK(!parse_error_line(
-        "ERROR  T3   RMWStorm offset=0x0  exp=0x1\n", &e, name));     /* no got */
+        "ERROR  T3   RMWStorm offset=0x0  exp=0x1\n", &e, name, 0));     /* no got */
     CHECK(!parse_error_line(
-        "ERROR  T3   RMWStorm offset=0x0  got=0x2\n", &e, name));     /* no exp */
+        "ERROR  T3   RMWStorm offset=0x0  got=0x2\n", &e, name, 0));     /* no exp */
     CHECK(!parse_error_line(
-        "ERROR  T3   RMWStorm offset=0x0  exp=1  got=0x2\n", &e, name)); /* no 0x */
+        "ERROR  T3   RMWStorm offset=0x0  exp=1  got=0x2\n", &e, name, 0)); /* no 0x */
     CHECK(!parse_error_line(
-        "ERROR  Tx   RMWStorm offset=0x0  exp=0x1  got=0x2\n", &e, name));
+        "ERROR  Tx   RMWStorm offset=0x0  exp=0x1  got=0x2\n", &e, name, 0));
     CHECK(!parse_error_line(
         "ERROR  T3   AVeryLongTestNameOver15 offset=0x0  exp=0x1  got=0x2\n",
-        &e, name));
-    CHECK(!parse_error_line("", &e, name));
-    CHECK(!parse_error_line("RESULT: FAIL\n", &e, name));
+        &e, name, 0));
+    CHECK(!parse_error_line("", &e, name, 0));
+    CHECK(!parse_error_line("RESULT: FAIL\n", &e, name, 0));
 }
 
 /* v0.12.1: where an unfinished run stood (START lines + per-test blocks). The
@@ -913,14 +941,16 @@ static void scan_corpus(const char *dir, int depth)
         } else if (len > 4 && strcmp(e->d_name + len - 4, ".log") == 0) {
             FILE *f = fopen(path, "r");
             char  line[512];
+            int   legacy = 1;
             if (!f) continue;
             g_corpus_files++;
             while (fgets(line, sizeof(line), f)) {
                 Error ev;
                 char  nm[16];
+                errorlog_legacy_recon(line, &legacy);
                 if (strncmp(line, "ERROR ", 6) != 0) continue;
                 g_corpus_lines++;
-                if (!parse_error_line(line, &ev, nm)) {
+                if (!parse_error_line(line, &ev, nm, legacy)) {
                     g_corpus_bad++;
                     if (g_corpus_bad <= 5) printf("      %s\n      %s", path, line);
                 }
@@ -1397,7 +1427,6 @@ int main(void)
     run("Feistel permutation",     test_feistel);
     run("bit reverse",             test_bit_reverse);
     run("SSOVictim rotation",      test_sso_victim);
-    run("PMICLoadStep slots",      test_pmic_slot);
     run("SoakRetain patterns",     test_soak_phase);
     run("RowHopping row parity",   test_rowhopping_parity);
     run("ProdCons pre-check",      test_pc_expect);
@@ -1405,6 +1434,8 @@ int main(void)
     run("binomial tail",           test_binom_tail);
     run("errorlog file name key",  test_errorlog_name_key);
     run("ERROR line parser",       test_parse_error_line);
+    run("Log version legacy",      test_errorlog_legacy);
+    run("ProdCons recover",        test_pc_recover);
     run("run trace (START lines)", test_run_trace);
     run("RESULTS mode line",       test_format_mode);
     run("error log corpus",        test_corpus);

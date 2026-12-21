@@ -1580,7 +1580,9 @@ typedef struct {
      * field from it. A flip in the low 32 bits therefore
      * avalanches the whole upper half, and expected^actual says nothing about
      * which bits really flipped. The DQ analysis in the results box skips
-     * these entries, and the log marks them as `exp~=`. */
+     * these entries, and the log marks them as `exp~=`. Since v0.12.1 only
+     * the ones pc_recover() cannot pin down (flips across byte lanes); the
+     * rest carry the exact expected value and 0 here. */
     int         exp_reconstructed;
     /* v0.10.6: result of the RR_READS flushed re-reads of the failing word
      * (see reread_word()). rr_n == 0 means "no re-read taken" (ProdCons/
@@ -2263,8 +2265,12 @@ static const DiagEntry DIAGNOSIS[] = {
     { "FabricFlood",    "FCLK marginal - Fabric unstable/in error correction",
                        "",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
+    /* v0.12.1: DRAM timings added, FCLK stays. Air-cooled 9800X3D (FCLK
+     * untouched), 21.12.2026: ProdCons failed 6 of 8 passes at tRP -9 and
+     * 5 of 8 at tCL -2 (5800 MT/s, VDD/VDDQ +0.04 V), every flip a single
+     * DQ lane (lane 1 resp. DQ3); 0 of 8 at tRAS -13 and tRP -8. */
     { "ProdCons",     "FCLK marginal - Fabric unstable/in error correction",
-                       "",
+                       "tRP +2, tCL +2",
                        "SoC Voltage +/-0.02V", "FCLK -33 MHz; reduce PBO/CO" },
     { "SharedChain",     "FCLK marginal - retry capacity exceeded",
                        "",
@@ -2805,6 +2811,7 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
                                               * its two beats                */
     uint64_t tog_all = 0;                    /* the same, summed over pins   */
     unsigned word[8]      = { 0 };           /* errors per word of the line  */
+    unsigned wused = 0;                      /* errors counted in word[]     */
     unsigned used = 0, skipped = 0;
     unsigned single_bit = 0, multi_bit = 0;
     unsigned one_lane = 0, to_zero = 0, to_one = 0;
@@ -2822,7 +2829,14 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
 
         if (!dq_usable(e)) { skipped++; continue; }
         used++;
-        word[(e->address_offset >> 3) & 7]++;
+        /* ProdCons and CCDCross check word 0 of a slot only (their usable
+         * errors exist since v0.12.1, pc_recover()): kept out of the burst
+         * word count, else they fake a burst-start finding. */
+        if (strcmp(e->test_name, "ProdCons") != 0 &&
+            strcmp(e->test_name, "CCDCross") != 0) {
+            wused++;
+            word[(e->address_offset >> 3) & 7]++;
+        }
 
         for (unsigned b = 0; b < 8; b++) {
             unsigned xb = (unsigned)(x >> (8 * b)) & 0xFF;
@@ -3124,18 +3138,18 @@ static void print_dq_analysis(const Error *errs, unsigned n, FILE *log)
                           p, held[p], odd, 100.0 * (1.0 - bt));
     }
 
-    /* Burst start and end. Every test checks all eight words of a line
-     * (CCDCross only word 0, but it is excluded as reconstructed). */
-    if (dq_binom_tail(used, word[0], 1.0 / 8.0) < DQ_SIGNIFICANCE)
+    /* Burst start and end, over the tests that check all eight words of a
+     * line (all but ProdCons and CCDCross, see above). */
+    if (dq_binom_tail(wused, word[0], 1.0 / 8.0) < DQ_SIGNIFICANCE)
         dq_print(log, "    => %u/%u errors in the first word of the burst "
                       "(beats 0-1, 12%% expected):\n"
                       "       burst start - preamble / DQS gating rather than "
-                      "the data eye\n", word[0], used);
-    if (dq_binom_tail(used, word[7], 1.0 / 8.0) < DQ_SIGNIFICANCE)
+                      "the data eye\n", word[0], wused);
+    if (dq_binom_tail(wused, word[7], 1.0 / 8.0) < DQ_SIGNIFICANCE)
         dq_print(log, "    => %u/%u errors in the last word of the burst "
                       "(beats 14-15, 12%% expected):\n"
                       "       burst end - postamble / write-to-read turnaround\n",
-                      word[7], used);
+                      word[7], wused);
 }
 
 /* -------------------------------------------------------------------------
@@ -3234,9 +3248,10 @@ static int find_newest_errorlog(char *out, size_t outsz)
 }
 
 /* Parses one ERROR line of a log into *e. `name` (16 bytes) receives the test
- * name, e->test_name points to it. Returns 0 for a line that does not carry
- * everything the analysis reads. */
-static int parse_error_line(const char *line, Error *e, char *name)
+ * name, e->test_name points to it. `legacy` = the log predates v0.9.9 or has
+ * no version line (see errorlog_legacy_recon()). Returns 0 for a line that
+ * does not carry everything the analysis reads. */
+static int parse_error_line(const char *line, Error *e, char *name, int legacy)
 {
     const char *pe, *pg;
     int         recon, tid;
@@ -3256,8 +3271,10 @@ static int parse_error_line(const char *line, Error *e, char *name)
     if (strncmp(pe, "=0x", 3) != 0) return 0;
     /* The `~` only exists since v0.8.15 (for CCDCross since v0.9.9).
      * These two are the tests with a reconstructed expected value, so
-     * older logs are caught by name. */
-    if (strstr(line, " ProdCons ") || strstr(line, " CCDCross ")) recon = 1;
+     * older logs are caught by name. Since v0.12.1 they also log exact
+     * values without the `~` (pc_recover()), so newer logs go by the mark. */
+    if (legacy && (strstr(line, " ProdCons ") || strstr(line, " CCDCross ")))
+        recon = 1;
 
     e->address_offset    = off;
     e->test_name         = name;
@@ -3326,6 +3343,16 @@ static void run_trace_text(const RunTrace *rt, char *buf, size_t sz)
                               : "it did not finish.");
 }
 
+/* Updates *legacy from the "RAMpage: v..." header line of a log: 1 while the
+ * version is unknown or older than v0.9.9, the first version in which both
+ * ProdCons and CCDCross mark every reconstructed value with `~`. */
+static void errorlog_legacy_recon(const char *line, int *legacy)
+{
+    int a, b, c;
+    if (sscanf(line, "RAMpage: v%d.%d.%d", &a, &b, &c) == 3)
+        *legacy = (a == 0 && (b < 9 || (b == 9 && c < 9)));
+}
+
 /* Called once from the menu, as its own section above the prompt. */
 static void recover_dq_analysis(void)
 {
@@ -3336,6 +3363,7 @@ static void recover_dq_analysis(void)
     unsigned     n = 0, usable = 0;
     uint64_t     logged = 0;
     int          aborted = 0;   /* v0.10.1: log carries an ABORTED line */
+    int          legacy  = 1;   /* see errorlog_legacy_recon() */
     RunTrace     rt = { "", "", 0, 0, 0 };
     FILE        *f, *log;
 
@@ -3349,12 +3377,13 @@ static void recover_dq_analysis(void)
         }
         if (strncmp(line, "ABORTED:", 8) == 0) aborted = 1;
         run_trace_line(&rt, line);
+        errorlog_legacy_recon(line, &legacy);
         /* FAIL lines repeat the first ERROR line of a test -- skip them. */
         if (strncmp(line, "ERROR ", 6) != 0) continue;
         logged++;
         if (n == MAX_ERRORS) continue;   /* same cap as the live g_errlog */
 
-        if (!parse_error_line(line, &errs[n], names[n])) continue;
+        if (!parse_error_line(line, &errs[n], names[n], legacy)) continue;
         usable += (unsigned)dq_usable(&errs[n]);
         n++;
     }
@@ -7043,19 +7072,16 @@ ssotoggle_done:;
  * The throughput is about half of SSOToggle by construction (50% duty cycle)
  * - that is expected and not a bug.
  *
- * v0.12.1 -- ITERATIONS ON CLOCK SLOTS, do not revert. The fmod() edge
- * alone only keeps the threads in step if they also share the period, the
- * pattern and the time they verify. Until v0.12.0 all three hung on the
- * thread's own iter, and the threads drifted apart: all writers on the same
- * period 81 % of the time in the first third of a run, 13 % in the last; the
- * idle half carried 50-65 % of the burst rate after 20 s instead of 3-18 %
- * (review of tests 15-19, 15.11.2026, CAS counters sampled every 4.5 us).
- * Now an iteration is a slot of the absolute clock (PMICLOADSTEP_SLOT_SECS):
- * slot number -> period and pattern, load until the slot end minus the
- * verify budget, verification in the rest. A thread that arrives too late
- * for a slot idles to the next one instead of starting out of step. Still
- * no shared state and no barrier (rationale above). Prototype: 100 % in
- * step over the whole run.
+ * Period, pattern and verification hang on the thread's own iter, so the
+ * threads drift apart over a run (all writers on the same period: 81 % of
+ * the time in the first third, 13 % in the last; review of tests 15-19,
+ * 15.11.2026). Do NOT "fix" that by deriving them from the clock: a 0.12.1
+ * build did exactly that (0.30 s slots, all threads in step over the whole
+ * run) and found nothing any more. Air-cooled 9800X3D, 21.12.2026: at
+ * tRAS -13 the drifting version failed 4 of 4 passes after 9-15 s, the
+ * clocked one 0 of 4 and 0 of 18 over five edges, at 33 % less throughput.
+ * What this test finds comes from threads verifying while others still
+ * write, not from the clean load step.
  *
  * Verification density: within one load phase a thread writes its window
  * a good five times over; only the last pass is verified, the earlier four
@@ -7077,26 +7103,8 @@ static const long PMICLOADSTEP_PERIODS_NS[] = {
  * eat half of the burst time. */
 #define PMICLOADSTEP_CHUNK_WORDS 256
 
-/* One iteration = one slot of the absolute clock: load step phase until
- * PMICLOADSTEP_VERIFY_SECS before the slot end, verification in the rest
- * (20 ms measured for a 64 MiB window with 16 threads). A thread that
- * arrives later than PMICLOADSTEP_LATE_SECS before the load end skips to
- * the next slot. */
-#define PMICLOADSTEP_SLOT_SECS   0.30
-#define PMICLOADSTEP_VERIFY_SECS 0.05
-#define PMICLOADSTEP_LATE_SECS   0.02
-
-/* Slot a thread arriving at `now` works in: the current one, or the next if
- * too little of the current load phase is left. Pure function of the clock,
- * so all threads agree without talking to each other. */
-static uint64_t pmicloadstep_slot(double now)
-{
-    uint64_t s = (uint64_t)(now / PMICLOADSTEP_SLOT_SECS);
-    if (now > (double)(s + 1) * PMICLOADSTEP_SLOT_SECS
-              - PMICLOADSTEP_VERIFY_SECS - PMICLOADSTEP_LATE_SECS)
-        s++;
-    return s;
-}
+/* Duration of the load step phase per iteration, verification follows. */
+#define PMICLOADSTEP_ITER_SECS   0.25
 
 static uint64_t test_pmicloadstep(ThreadCtx *ctx)
 {
@@ -7112,26 +7120,16 @@ static uint64_t test_pmicloadstep(ThreadCtx *ctx)
     do {
         if (iter > 0 && cover_advance(ctx, &cw, iter, &win_off))
             p = (uint64_t *)(ctx->buf + win_off);
-        /* Slot from the clock (see pmicloadstep_slot()); if it is the next
-         * one, idle until it starts -- no memory access, like the idle half
-         * of the square wave. */
-        uint64_t slot = pmicloadstep_slot(now_secs());
-        double   t_slot = (double)slot * PMICLOADSTEP_SLOT_SECS;
-        while (!g_stop && now_secs() < t_slot &&
-               !(ctx->use_deadline && deadline_passed(&ctx->deadline)))
-            _mm_pause();
-
-        long   period_ns = PMICLOADSTEP_PERIODS_NS[slot % PMICLOADSTEP_N_PERIODS];
+        long   period_ns = PMICLOADSTEP_PERIODS_NS[iter % PMICLOADSTEP_N_PERIODS];
         double period    = (double)period_ns / 1e9;
         double half      = period / 2.0;
-        int    phase     = (int)(slot % SSO_PHASES);
-        uint32_t rot     = sso_victim_rot(slot / SSO_PHASES, ctx->pass);
+        int    phase     = (int)(iter % SSO_PHASES);
+        uint32_t rot     = sso_victim_rot(iter / SSO_PHASES, ctx->pass);
 
         uint64_t bytes_iter = 0;
         size_t   idx        = 0;   /* write position in the window          */
         size_t   written    = 0;   /* total words written                   */
-        double   t_end      = t_slot + PMICLOADSTEP_SLOT_SECS
-                                     - PMICLOADSTEP_VERIFY_SECS;
+        double   t_end      = now_secs() + PMICLOADSTEP_ITER_SECS;
         size_t   i;
 
         /* --- Load step phase ------------------------------------------- */
@@ -8005,6 +8003,65 @@ static inline uint64_t pc_expect(uint64_t got, uint64_t idx, uint64_t key)
     return (pc_check32(s32, idx, key) << 32) | s32;
 }
 
+/* v0.12.1: the exact value a corrupted slot word held, if it can be pinned
+ * down. pc_expect() keeps the sequence half of the word read, so a flip
+ * there turns the whole check field into noise and the log line says
+ * nothing about which bits flipped (`exp~=`). But a valid payload is a
+ * 32-bit code word, so every corruption confined to ONE byte lane (the
+ * lanes of the DQ analysis) can be tried: in the check field (then the
+ * sequence half is intact and pc_expect() is the answer) or in the
+ * sequence half (255 values per lane whose check field must match the one
+ * read). Exactly one candidate = the original word; none or several = not
+ * recoverable, the caller keeps the reconstructed value and the `exp~=`
+ * mark. A false match needs a 2^-32 coincidence per candidate, about
+ * 2.4e-7 over the ~1000 tried. Air-cooled 9800X3D, 21.12.2026: all 11
+ * ProdCons flips of a measurement package sat in one lane (5 x DQ3, 6 x
+ * lane 1, up to three bits) and were recovered by hand this way. Runs only
+ * on the error path. */
+static int pc_recover(uint64_t got, uint64_t idx, uint64_t key, uint64_t *out)
+{
+    uint64_t lo   = got & 0xFFFFFFFFULL;
+    uint64_t hi   = got >> 32;
+    uint64_t cand = 0;
+    int      n    = 0;
+
+    /* Check field hit, sequence number intact. */
+    uint64_t d = pc_check32(lo, idx, key) ^ hi;
+    for (int l = 0; l < 4 && d; l++)
+        if ((d & ~(0xFFULL << (8 * l))) == 0) {
+            cand = pc_expect(got, idx, key);
+            n++;
+            break;
+        }
+    /* Sequence number hit, check field intact. */
+    for (int l = 0; l < 4; l++)
+        for (uint64_t v = 1; v < 256; v++) {
+            uint64_t s32 = lo ^ (v << (8 * l));
+            if (pc_check32(s32, idx, key) == hi) {
+                cand = (hi << 32) | s32;
+                n++;
+            }
+        }
+    if (n != 1)
+        return 0;
+    *out = cand;
+    return 1;
+}
+
+/* Error line for a slot word that failed its check: the exact expected
+ * value if pc_recover() finds it, otherwise the reconstructed one, marked
+ * as such (`exp~=`, left out of the DQ analysis). */
+static void pc_log_error(int tid, const char *name, uint64_t idx,
+                         uint64_t got, uint64_t key)
+{
+    uint64_t exp;
+    if (pc_recover(got, idx, key, &exp))
+        log_error_ex(tid, name, idx * sizeof(ProdConsSlot), exp, got, 0);
+    else
+        log_error_ex(tid, name, idx * sizeof(ProdConsSlot),
+                     pc_expect(got, idx, key), got, 1);
+}
+
 /* v0.12.1 -- PRODUCER PRE-CHECK, do not revert.
  *
  * The consumers alone see only a fraction of the corrupted values: a wrong
@@ -8139,9 +8196,7 @@ static void *pc_worker(void *arg)
                 uint64_t old = *(volatile uint64_t *)&g_pc_slots[i].seq;
                 uint64_t oexp = pc_expect(old, (uint64_t)i, key);
                 if (old != oexp && !pc_dedup_seen((uint64_t)i, old)) {
-                    log_error_ex(a->thread_id, "ProdCons",
-                                 (uint64_t)i * sizeof(ProdConsSlot),
-                                 oexp, old, 1);
+                    pc_log_error(a->thread_id, "ProdCons", (uint64_t)i, old, key);
                     err++;
                 }
                 g_pc_slots[i].seq = pc_payload(seq, (uint64_t)i, key);
@@ -8177,12 +8232,10 @@ static void *pc_worker(void *arg)
                 uint64_t exp = pc_expect(got, (uint64_t)i, key);
                 if (got != exp && !pc_dedup_seen((uint64_t)i, got)) {
                     /* exp is RECONSTRUCTED from the word read (see
-                     * pc_payload()) -- passed on as such so the log marks it
-                     * `exp~=` and the DQ analysis in the results box leaves
-                     * the entry out. */
-                    log_error_ex(a->thread_id, "ProdCons",
-                                 (uint64_t)i * sizeof(ProdConsSlot),
-                                 exp, got, 1);
+                     * pc_payload()); pc_log_error() logs the exact value
+                     * where it can be pinned down, otherwise this one,
+                     * marked `exp~=`. */
+                    pc_log_error(a->thread_id, "ProdCons", (uint64_t)i, got, key);
                     err++;
                 }
                 i += g_pc_stride; if (i >= ns) i -= ns;
@@ -8424,9 +8477,7 @@ static void *cc_worker(void *arg)
                 uint64_t old = *(volatile uint64_t *)&g_cc_slots[i].seq;
                 uint64_t oexp = pc_expect(old, (uint64_t)i, key);
                 if (old != oexp && !pc_dedup_seen((uint64_t)i, old)) {
-                    log_error_ex(a->thread_id, "CCDCross",
-                                 (uint64_t)i * sizeof(ProdConsSlot),
-                                 oexp, old, 1);
+                    pc_log_error(a->thread_id, "CCDCross", (uint64_t)i, old, key);
                     err++;
                 }
                 g_cc_slots[i].seq = pc_payload(seq, (uint64_t)i, key);
@@ -8449,9 +8500,7 @@ static void *cc_worker(void *arg)
                  * the tests run one after another, test_ccdcross() resets
                  * the table per pass. */
                 if (got != exp && !pc_dedup_seen((uint64_t)i, got)) {
-                    log_error_ex(a->thread_id, "CCDCross",
-                                 (uint64_t)i * sizeof(ProdConsSlot),
-                                 exp, got, 1);
+                    pc_log_error(a->thread_id, "CCDCross", (uint64_t)i, got, key);
                     err++;
                 }
                 i += g_cc_stride; if (i >= ns) i -= ns;

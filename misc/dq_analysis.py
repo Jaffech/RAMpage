@@ -52,8 +52,11 @@ NAME_RE = re.compile(r"^errorlog_(\d\d)(\d\d)(\d\d)_(\d\d)(\d\d)\.log$")
 CONFIG_RE = re.compile(r"^Config:\s*(\d+) threads")
 VERSION_RE = re.compile(r"^RAMpage:\s*v(\d+)\.(\d+)\.(\d+)")
 # The `~` exists since v0.8.15 (for CCDCross since v0.9.9). These two are the
-# tests with a reconstructed expected value, so older logs go by name.
+# tests with a reconstructed expected value, so older logs go by name. Since
+# v0.12.1 they also log exact values without the `~` (pc_recover() in
+# rampage.c), so from v0.9.9 on only the mark counts.
 RECONSTRUCTED = ("ProdCons", "CCDCross")
+MARKED_SINCE = (0, 9, 9)
 # Thread regions start on 4 KiB boundaries since this version.
 ALIGNED_SINCE = (0, 11, 4)
 WHOLE_BUFFER = ("FalseShare", "ShareStorm")   # offset from the buffer start
@@ -94,7 +97,8 @@ def read_log(path, everything=False):
             if not m:
                 continue
             name = m.group(2)
-            recon = m.group(4) == "~" or name in RECONSTRUCTED
+            recon = m.group(4) == "~" or (name in RECONSTRUCTED
+                                          and version < MARKED_SINCE)
             errors.append((int(m.group(1)), name, int(m.group(3), 16),
                            int(m.group(5), 16), int(m.group(6), 16), recon))
     return finished, aborted, errors, logged, threads, version
@@ -241,6 +245,7 @@ def dq_analysis(errors):
     base_tog = [0] * 32     # beat pairs in usable words that toggle the pin
     base_n = [0] * 32       # beat pairs of the pin inside usable words
     word = [0] * 8          # errors per word of the line
+    wused = 0               # errors counted in word
     used = skipped = single = multi = one_lane = to_zero = to_one = slip = 0
     usable = []
 
@@ -253,8 +258,13 @@ def dq_analysis(errors):
         used += 1
         usable.append(err)
         fl = list(flips(start, exp, got))
-        for w in {beat // 2 for _, _, beat, _ in fl}:
-            word[w] += 1
+        # ProdCons and CCDCross check word 0 of a slot only (usable errors
+        # since v0.12.1): kept out of the burst words, else they fake a
+        # burst-start finding.
+        if name not in RECONSTRUCTED:
+            wused += 1
+            for w in {beat // 2 for _, _, beat, _ in fl}:
+                word[w] += 1
 
         # Beat slip: the byte holds what its lane carries in the other beat
         # of the word (address a and a^4 are one lane); at least two bits.
@@ -448,13 +458,13 @@ def dq_analysis(errors):
                     " offset"]
 
     # Burst start and end.
-    if binom_tail(used, word[0], 1.0 / 8.0) < DQ_SIGNIFICANCE:
-        out += [f"    => {word[0]}/{used} errors in the first word of the burst"
+    if binom_tail(wused, word[0], 1.0 / 8.0) < DQ_SIGNIFICANCE:
+        out += [f"    => {word[0]}/{wused} errors in the first word of the burst"
                 " (beats 0-1, 12% expected):",
                 "       burst start - preamble / DQS gating rather than the"
                 " data eye"]
-    if binom_tail(used, word[7], 1.0 / 8.0) < DQ_SIGNIFICANCE:
-        out += [f"    => {word[7]}/{used} errors in the last word of the burst"
+    if binom_tail(wused, word[7], 1.0 / 8.0) < DQ_SIGNIFICANCE:
+        out += [f"    => {word[7]}/{wused} errors in the last word of the burst"
                 " (beats 14-15, 12% expected):",
                 "       burst end - postamble / write-to-read turnaround"]
     return out

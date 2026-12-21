@@ -230,7 +230,7 @@ instabil).
 | 12 | RowActSweep     | Row-Activate/Precharge bei hoher Activate-Rate (eine Line je Row) | tRC +1, tRRD_L +2, zuletzt tRRD_S +2 / tFAW +8 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 13 | FalseShare      | FCLK-Marginal — Retry-Kapazität überschritten | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 | 14 | HotRetain       | Retention bei voller Hitze — tREFI zu lang für die schwächsten Zellen | tREFI -5000, tRFC +15 | VDD +0.02V | RAM-Temperatur senken (Airflow) |
-| 15 | ProdCons        | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | - | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
+| 15 | ProdCons        | FCLK-Marginal — Fabric instabil/in Fehlerkorrektur | tRP +2, tCL +2 | SoC Voltage +/-0.02V | FCLK -33 MHz; PBO/CO zurücknehmen |
 | 16 | CCDCross        | FCLK/IOD-Marginal — Coherency-Pfad über die CCD-Grenze instabil | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; UCLK=MCLK-Kopplung prüfen; PBO/CO zurücknehmen |
 | 17 | FullRowConflict | Datenfehler in gepaarten 4K-Seiten mit inversen Mustern | tRP/tRAS +1 und tRC +1/2 | VPP +0.02V | RAM-Temperatur senken (Airflow) |
 | 18 | RandomData      | Allgemeine Datenkorruption, breites Timing-Spektrum | Primäre Timings lockern und Tests einzeln nachtesten | VDD/VDDQ leicht erhöhen | - |
@@ -318,8 +318,10 @@ kein Timing.
 Hinweise: `DQn` ist die Bitposition aus Sicht des Speichercontrollers, nicht die
 Pin-Nummer am Speicherchip (die Leitungsführung vertauscht Leitungen innerhalb
 einer Byte-Lane). Mit aktivem Data Scrambling verliert `Prior beat` seine
-Aussage. Fehler aus ProdCons und CCDCross bleiben außen vor: ihr Erwartungswert
-wird aus dem gelesenen Wert rekonstruiert und sagt nichts darüber, welche Bits
+Aussage. Bei ProdCons und CCDCross sucht RAMpage den Erwartungswert aus dem
+gelesenen Wert heraus. Liegen die gekippten Bits in einer Byte-Lane, ist er
+eindeutig und der Fehler zählt normal mit. Sonst steht im Log `exp~=` und die
+Analyse lässt den Fehler aus, weil der Wert nichts darüber sagt, welche Bits
 gekippt sind.
 
 ## Hinweise
