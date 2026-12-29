@@ -181,7 +181,12 @@ Timings/Spannungen nennen.
 
 RAMpage steht unter der Apache License 2.0. Der vollständige Text liegt in
 [`LICENSE`](../LICENSE); der Copyright- und Attribution-Vermerk in
-[`NOTICE`](../NOTICE). Der Quellbaum enthält keinen Fremdcode.
+[`NOTICE`](../NOTICE). Der Quellbaum enthält keinen Fremdcode; die
+Release-Binaries enthalten Laufzeitbibliotheken, deren Lizenzhinweise in `misc/`
+liegen:
+- Windows: [MinGW-w64-Runtime](COPYING.MinGW-w64-runtime.txt) und
+  [winpthreads](COPYING.winpthreads.txt)
+- Linux: [musl](COPYING.musl.txt)
 
 ---
 

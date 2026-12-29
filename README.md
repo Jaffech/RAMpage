@@ -174,7 +174,11 @@ configuration. Add your RAM kit and the timings/voltages you were testing.
 
 RAMpage is released under the Apache License 2.0. The full text is in
 [`LICENSE`](LICENSE); the copyright and attribution notice is in
-[`NOTICE`](NOTICE). The source tree bundles no third-party code.
+[`NOTICE`](NOTICE). The source tree bundles no third-party code; the release
+binaries contain runtime libraries, whose licence notices are in `misc/`:
+- Windows: [MinGW-w64 runtime](misc/COPYING.MinGW-w64-runtime.txt) and
+  [winpthreads](misc/COPYING.winpthreads.txt)
+- Linux: [musl](misc/COPYING.musl.txt)
 
 ---
 

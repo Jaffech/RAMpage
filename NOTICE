@@ -8,4 +8,16 @@ no third-party code. It links only against the platform C library, the POSIX
 threads library and libm; the Windows build additionally links advapi32 for a
 registry read and is statically linked against the MinGW-w64 runtime, which is
 distributed under its own permissive terms (mostly public domain and BSD-style,
-with the MinGW-w64 winpthreads component under the zlib/libpng licence).
+with the MinGW-w64 winpthreads component under the MIT and 3-clause BSD
+licences). The copyright and licence notices, which apply to every distributed
+Windows executable, are reproduced in misc/COPYING.MinGW-w64-runtime.txt and
+misc/COPYING.winpthreads.txt.
+
+The Linux release binary (RAMpage_v<version>_linux) is statically linked against
+the musl C library, which is distributed under the MIT licence. Its copyright
+and licence notice, which applies to every distributed Linux binary, is
+reproduced in misc/COPYING.musl.txt.
+
+Both binaries contain GCC startup code, the Windows executable also parts of
+libgcc. Both are covered by the GNU General Public License with the GCC Runtime
+Library Exception, which permits this use.
