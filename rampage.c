@@ -5149,12 +5149,11 @@ soakretain_done:;
  * phase at the moment of the write.
  *
  * Heat is the other lever, retention roughly halves per ~10 K. The DIMM
- * temperature follows sustained traffic, not the ACT rate (SPD hub sensor,
- * research/DIMM_Temperatur_Messung.md): the streaming tests form the
- * plateau, the old busy waits sat ~4 K below it. Unlike SoakRetain no
- * thread sleeps -- every thread heats while its other half rests, so the
- * modules stay on the plateau. SoakRetain keeps the longer rest (seconds)
- * at half the heat.
+ * temperature follows sustained traffic, not the ACT rate (measured at the
+ * SPD hub sensor): the streaming tests form the plateau, the old busy waits
+ * sat ~4 K below it. Unlike SoakRetain no thread sleeps -- every thread
+ * heats while its other half rests, so the modules stay on the plateau.
+ * SoakRetain keeps the longer rest (seconds) at half the heat.
  *
  * Patterns from soak_word(): both polarities and both checkerboard phases,
  * true/anti cells cannot be told apart from the outside. The index runs
@@ -5165,10 +5164,9 @@ soakretain_done:;
  * toggles the bus. It reads and writes random lines (16 reads in flight,
  * then 16 line writes), which gave the highest DIMM temperature of four
  * heaters measured on air cooling (+1.5 K over a sequential NT-store
- * stream; research/RAMpage_Messpaket). Its last pass writes the next
- * pattern, which starts that half's rest. Heater data is not verified (as
- * in SoakRetain): only the load counts, and that half is checked in the
- * next iteration anyway.
+ * stream). Its last pass writes the next pattern, which starts that half's
+ * rest. Heater data is not verified (as in SoakRetain): only the load
+ * counts, and that half is checked in the next iteration anyway.
  *
  * All writes are NT stores. A cached copy of the line is evicted by them, so
  * the rest really happens in DRAM and the verification reads from DRAM,
@@ -5347,10 +5345,9 @@ hotretain_done:;
  * stored in Feistel word order with normal stores, i.e. scattered RFOs and
  * write-backs. At tWTR_L -5 and tCL -2 DependentChain and PointerChase fail
  * within 2-4 s, RdRdStress (sequential writes) does not.
- * Review 14.11.2026, research/Review_Tests_0-4/. Chain over lines since
- * v0.12.0 (point 10; before: a word chain that verified one word per line):
- * an iteration is about 4x shorter, 16 threads 909 M activates per second
- * against 488 M before (UMC, 03.12.2026).
+ * Chain over lines since v0.12.0 (before: a word chain that verified one
+ * word per line): an iteration is about 4x shorter, 16 threads 909 M
+ * activates per second against 488 M before (UMC, 03.12.2026).
  * ---------------------------------------------------------------------- */
 static uint64_t test_dependentchain(ThreadCtx *ctx)
 {
@@ -7215,9 +7212,9 @@ pmicloadstep_done:;
  * the core only partially filled.
  *
  * What the memory controller makes of it (measured 14.11.2026 on AM5,
- * 9800X3D, amd_umc CAS counters, research/Review_Tests_0-4/): NO masked
- * write. Per partial NT store the UMC issues one CAS read and one full CAS
- * write (1.05 / 0.98 per line; a full-line NT store: 0.00 / 1.00). The
+ * 9800X3D, amd_umc CAS counters): NO masked write. Per partial NT store the
+ * UMC issues one CAS read and one full CAS write (1.05 / 0.98 per line; a
+ * full-line NT store: 0.00 / 1.00). The
  * controller reads the line, merges the word and writes the whole line
  * back, so the DRAM-internal on-die-ECC read-modify-write (tCCD_L_WR) is
  * never entered. In the test itself CAS read/write is 1.09-1.12 (1.11
@@ -7226,8 +7223,7 @@ pmicloadstep_done:;
  * address, then the read of the neighbouring line in the same row - a
  * write-to-read switch in the same bank group at minimum distance, ~15 M
  * times per second and thread. That matches the timing sweep (tWTR_L -5:
- * FAIL after 1 s in both passes). Other platforms are unmeasured;
- * research/Review_Tests_0-4/proto/cal.c checks them in a minute.
+ * FAIL after 1 s in both passes). AM4 behaves the same (see DIAGNOSIS[]).
  *
  * The verification checks not only the target word but also the seven
  * words of the same line that were NOT written. Since every round reads
@@ -7548,9 +7544,9 @@ busturnaround_done:;
 
 /* --- RdRdStress ------------------------------------------------------------
  * Originally meant for tRDRD_SC/SD/DD (minimum distance between consecutive
- * reads by source). Measured (review 14.11.2026, research/Review_Tests_0-4/)
- * it is something else: after a short sequential write pass it reads
- * randomly over four regions, i.e. over the whole chunk - activate-heavy.
+ * reads by source). Measured (14.11.2026) it is something else: after a
+ * short sequential write pass it reads randomly over four regions, i.e.
+ * over the whole chunk - activate-heavy.
  * The timing sweep fits that: tRCD -3 fails after 2 s, tRP and tRAS within
  * a pass, while at tRDRD_SCL -3 it passed and six other tests failed.
  * Tightly consecutive reads come from streaming instead (a single

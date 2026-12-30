@@ -190,4 +190,8 @@ liegen:
 
 ---
 
+*Hinweis: Dieses Projekt steht in keiner Verbindung zum
+[Online-Speichertester RAMpage](https://github.com/schirmeier/rampage) der TU
+Dortmund; beide teilen nur den Namen.*
+
 Entwickelt mit Unterstützung von Claude (Anthropic).

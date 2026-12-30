@@ -182,4 +182,8 @@ binaries contain runtime libraries, whose licence notices are in `misc/`:
 
 ---
 
+*Note: this project is not related to the
+[RAMpage online memory tester](https://github.com/schirmeier/rampage) from TU
+Dortmund; the two only share the name.*
+
 Developed with the support of Claude (Anthropic).

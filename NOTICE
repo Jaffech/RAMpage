@@ -21,3 +21,12 @@ reproduced in misc/COPYING.musl.txt.
 Both binaries contain GCC startup code, the Windows executable also parts of
 libgcc. Both are covered by the GNU General Public License with the GCC Runtime
 Library Exception, which permits this use.
+
+The git history still contains older binaries that are no longer offered as
+releases. The Linux binaries committed before 2 December 2026 (0.8.11 to 0.11.4
+and the first builds of 0.12.0) are statically linked against the GNU C Library
+(glibc 2.44), which is covered by the GNU Lesser General Public License, version
+2.1 or later (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html, source:
+https://ftp.gnu.org/gnu/glibc/). They can be relinked with "make static" from
+the source of the same commit. The notices for the MinGW-w64 runtime above also
+apply to the older Windows executables.
