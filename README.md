@@ -39,7 +39,7 @@ RAMpage_v<version>.exe      (Windows)
 ```
 
 - The only CPU requirement is **AVX2**: every AMD Zen (Ryzen 1000 and newer)
-  and every Intel since Haswell (2013).
+  and Intel Core since Haswell (2013); many Pentium and Celeron models lack it.
 - Linux needs no root. Avoid `sudo`: it can garble the live progress line.
   On Windows the program asks for admin rights via UAC (larger usable buffer).
 - Close all other memory-intensive applications beforehand.
