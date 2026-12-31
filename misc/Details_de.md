@@ -4,6 +4,7 @@ Ergänzung zur [README](README_de.md): alles, was man für einen ersten Lauf
 nicht braucht.
 
 - [Einstellungen](#einstellungen): Signaltöne, Full Coverage, Profile, Größenskalierung
+- [Kommandozeile](#kommandozeile)
 - [Testreihenfolge und Presets](#testreihenfolge-und-presets)
 - [Fixe Stress-Fenster](#fixe-stress-fenster)
 - [Live-Anzeige](#live-anzeige)
@@ -93,6 +94,51 @@ Puffer je Thread geteilt durch 3,5 GiB, gerundet (2×64 GiB mit 16 Threads:
 dem Puffer wächst. Menü, Banner und Log zeigen den Faktor, Est. total rechnet
 ihn ein.
 
+## Kommandozeile
+
+Ohne Optionen öffnet das Programm das Menü. Mit einer beliebigen Option startet
+es sofort einen einzelnen Lauf und beendet sich danach, ohne Rückfrage davor
+oder danach.
+
+| Option | Bedeutung |
+|--------|-----------|
+| `--preset NAME` | `quick`, `standard`, `overnight`, `fclk`, `non-fclk` oder die Menünummer 1–5 |
+| `--profile NAME` | Profil aus `Profiles/`, gespeichert mit `[11]` |
+| `-m`, `--mem PCT` | Anteil des freien RAM in Prozent |
+| `-d`, `--duration SEC` | Time/Test in Sekunden |
+| `-p`, `--passes N` | Iterations |
+| `-T`, `--tests LIST` | Testnamen, Indizes und Bereiche, durch Kommas getrennt, oder `all` |
+| `--full-coverage` | wie `[10]` |
+| `--sound` | wie `[9]` |
+| `--ram-speed MTS` | wie `[7]`, nur für den Log-Kopf |
+| `-l`, `--list` | Tests auflisten |
+| `-h`, `--help` | Kurzhilfe |
+| `--version` | Programmversion |
+
+`--preset` oder `--profile` ist die Grundlage (Vorgabe: `standard`), `-m`, `-d`,
+`-p` und `-T` ändern einzelne Werte davon, in beliebiger Reihenfolge auf der
+Kommandozeile. Im Log steht dann wie nach `[8]` der Modus `Custom`. In Skripten
+besser Testnamen als Indizes verwenden: Ein Index kann sich zwischen Versionen
+verschieben, der Name bleibt.
+
+| Exit-Code | Bedeutung |
+|-----------|-----------|
+| 0 | Lauf vollständig, keine Fehler |
+| 1 | nicht gestartet: ungültige Option, Profil nicht gefunden, zu wenig freier RAM |
+| 2 | Speicherfehler gefunden |
+| 3 | vorzeitig abgebrochen (Q, Strg+C, SIGTERM), bis dahin ohne Fehler |
+
+```
+./RAMpage_v<version>_linux --preset quick && echo stabil
+./RAMpage_v<version>_linux --preset overnight -p 8 --full-coverage
+./RAMpage_v<version>_linux -m 80 -d 120 -p 2 -T 0-4,HotRetain
+```
+
+`Errorlogs/` und `Profiles/` liegen relativ zum aktuellen Verzeichnis. Unter
+Windows ein Terminal mit Administratorrechten verwenden; sonst öffnet UAC ein
+eigenes Fenster, das sich am Ende des Laufs schließt, und der Exit-Code geht
+verloren.
+
 ## Testreihenfolge und Presets
 
 Die Reihenfolge beruht auf Messung (Row-Activate-Zähler, Loaded-Latency-Sonde,
@@ -164,7 +210,7 @@ gesamten Lauf noch übrig ist (einmalig auch am Anfang als `Est. finish`). Die
 Schätzung beruht auf der konfigurierten Testanzahl/-dauer; ein übersprungener
 Test macht den Lauf früher fertig.
 
-Nach jedem Lauf, ob fertig oder abgebrochen, fragt das Programm `Return to menu
+Nach jedem Lauf aus dem Menü, ob fertig oder abgebrochen, fragt das Programm `Return to menu
 [y/n]?`: `y` führt mit den Einstellungen dieses Laufs zurück ins Menü, `n`
 beendet es (und schließt das Fenster, wenn es per Doppelklick geöffnet wurde).
 

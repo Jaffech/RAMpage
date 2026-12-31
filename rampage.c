@@ -7,7 +7,8 @@
  *
  * 30 tests (index 0-29, see TESTS[]) covering DRAM timings, refresh and
  * retention, DQ signal integrity, load transients and the Infinity Fabric.
- * No CLI mode - main() always enters run_interactive_menu().
+ * Without arguments main() enters run_interactive_menu(), any command line
+ * option starts a single run without the menu (see run_cli()).
  *
  * Build: make (Linux dev build) / make dist (both distributable binaries)
  *        gcc -O2 -march=native -Wall -Wextra -std=c11 -o rampage rampage.c \
@@ -20,6 +21,7 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdarg.h>
 #include <pthread.h>
 #include <time.h>
@@ -57,7 +59,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.12.2"
+#define RAMPAGE_VERSION "0.12.3"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -9286,7 +9288,7 @@ static const struct {
     /* ===== ProdCons is where the Quick & Dirty range used to end (0-14).
      * Since v0.9.0 that preset is an explicit list -- 0-4, 6-10, 12-14 plus
      * WriteFlood (21) and BidirectFabric (26), see QD_ORDER[] in case 1 of
-     * run_interactive_menu(). Neither ProdCons nor SameBankCycle is part of it. ===== */
+     * preset_apply(). Neither ProdCons nor SameBankCycle is part of it. ===== */
     { "CCDCross",        "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",         test_ccdcross,        ccdcross_avail },
     /* --- Midfield --- */
     { "FullRowConflict", "Paired 4K rows, inverse patterns, rotating row offset",            test_fullrowconflict, NULL },
@@ -9354,9 +9356,9 @@ static double planned_run_secs(const int *mask, int test_secs, int passes,
  * forward; which tests run and how often is unaffected, so the detection
  * rate over a full run is identical either way.
  * g_run_order_n == 0 means "index order"; anything else is an explicit
- * sequence of test indices. Cleared before every menu action (see the
- * switch in run_interactive_menu()), so only the preset that sets it uses
- * it and any later edit falls back to the index order. */
+ * sequence of test indices. Cleared wherever the test selection changes
+ * (preset_apply(), run_interactive_menu(), cli_config()), so only the preset
+ * that sets it uses it and any later edit falls back to the index order. */
 static int             g_run_order[NUM_TESTS];
 static int             g_run_order_n = 0;
 
@@ -9375,7 +9377,7 @@ static void set_run_order(const int *order, int n)
     g_run_order_n = n;
 }
 
-/* Quick & Dirty (case 1 of run_interactive_menu()), sorted by measured
+/* Quick & Dirty (case 1 of preset_apply()), sorted by measured
  * detection rate per 120 s pass, highest first. The mask is built from this
  * array, so the set and the run order cannot drift apart.
  *
@@ -9575,7 +9577,10 @@ static void stop_key_begin(void)
     static int hooked = 0;
     struct termios t;
 
-    if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &g_tty_saved) != 0)
+    /* Not as a background job ("rampage --preset quick &"): tcsetattr() would
+     * suspend the process there (SIGTTOU). */
+    if (!isatty(STDIN_FILENO) || tcgetpgrp(STDIN_FILENO) != getpgrp() ||
+        tcgetattr(STDIN_FILENO, &g_tty_saved) != 0)
         return;
     t = g_tty_saved;
     t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
@@ -9618,8 +9623,7 @@ static void stop_key_poll(void)
 /* =========================================================================
  * Help / main
  * ========================================================================= */
-/* The CLI flags (-m/-t/-p/-d/-T/-l/-h) were dropped in 4.5 -- everything now
- * runs through the interactive menu (see run_interactive_menu()).
+/* The command line options live in run_cli().
  * print_help() (formerly menu item [8] Help) was dropped completely in
  * v0.6.2 -- its content matched the README, the menu item was redundant, and
  * with the new [7] Edit RAM Frequency a number became free anyway. */
@@ -9933,14 +9937,176 @@ static int profile_load(const char *name, int *mem_pct, int *passes,
     return PROFILE_OK;
 }
 
-/* The presets correspond exactly to the CLI invocations documented in
- * README.md ("recommended runs") - only more convenient to select instead of
- * typing them yourself.
- * Shown ONLY if the program is started without any CLI flags at all
- * (argc == 1, see main()). Automation/scripts that pass -m/-p/-d/-T never see
- * this menu and behave exactly as before.
+/* Sets the configuration of the listed presets [1]-[5] and returns the name
+ * for the Mode field, NULL for any other number. The single place that holds
+ * these values: the menu and --preset both come through here. The unlisted
+ * presets stay in run_interactive_menu(). */
+static const char *preset_apply(int preset, int *mem_pct, int *passes,
+                                int *test_secs, int *test_mask)
+{
+    switch (preset) {
+    case 1: /* Quick & Dirty: 15 tests, 120 s, 2 passes = exactly 60 minutes.
+             * The 15 places and the 2 x 120 s budget are unchanged since
+             * v0.8.1; v0.9.0 changed which tests hold them and in what
+             * order they run.
+             *
+             * NO LONGER the index range 0-14 (v0.8.2 to v0.8.16), hence
+             * an explicit list -- same reason as is_fclk_test(). The
+             * indices below are the ones of v0.9.1, which sorted SameBankCycle
+             * in at 11 and moved everything from the former 11 on up by
+             * one; SameBankCycle itself is NOT part of the preset (one hit in
+             * 33 full-suite passes is too thin). Two
+             * swaps, both from the errorlog evaluation over 62 runs on
+             * five machines (points 2 and 4 of that evaluation):
+             *   TLBWalk (5)  -> WriteFlood (21)
+             *   ProdCons  (15) -> BidirectFabric  (26)
+             * TLBWalk produced 0 errors in 85 passes across every
+             * machine, mode and version, ProdCons 0 in 43 full-suite
+             * passes -- and ProdCons needs a median of 170 s to its find,
+             * more than the entire 120 s window, so it cannot contribute
+             * to a screening preset at all. BidirectFabric is the strongest
+             * detector of the suite on equal exposure, WriteFlood the
+             * fastest. Modelled detection on a faulty machine rises from
+             * 84 % to 91 % at an unchanged 60 minutes.
+             *
+             * The requirements still hold: two FCLK tests (FalseShare 13,
+             * BidirectFabric 26) and one tREFI test (HotRetain 14).
+             * CCDCross (16) deliberately stays OUT -- on single-CCD CPUs
+             * a "quick" preset would otherwise carry a test that only
+             * reports itself unavailable.
+             *
+             * DELIBERATELY still 15 tests and not the 10 best detectors,
+             * although 10 x 3 passes would model better (93 %): the
+             * corpus holds five machines, and they rank the tests almost
+             * independently of each other (Spearman +0.01). The set of
+             * the 10 best pooled detectors loses 7 of 18 error runs of
+             * the Quick & Dirty corpus, because those machines are found
+             * by exactly the low-rate tests -- RdRdStress, FalseShare,
+             * AddrBitReverse and PartialWrite hold 6 sole finds there. Breadth is
+             * the hedge against that; a narrower set would be fitted to
+             * the two machines that happen to dominate the corpus.
+             *
+             * RUN ORDER by measured detection rate instead of by index
+             * (see g_run_order). Rates pooled over the Quick & Dirty AND
+             * the full-suite runs of every faulty machine, counting only
+             * finds within 120 s -- pooling matters, the full-suite runs
+             * alone would sort RdRdStress and PartialWrite to the back although
+             * they are the fastest first detectors of the Q&D corpus.
+             * Costs nothing and does not change what runs: it only brings
+             * the first FAIL forward, from a median of 17 min to 3 min.
+             * That is what matters for the preset users abort.
+             *
+             * 2 passes of 120 s and NOT 1 pass of 240 s -- both give
+             * exactly 60 minutes, so it is decided by coverage.
+             * Measured (9800X3D, buffers of 19.3 and 7.3 GiB, extrapolated
+             * from those to 55 GiB):
+             * - Full sweep tests cover the chunk completely per iteration
+             *   anyway, FalseShare works in a fixed arena.
+             * - The window tests (PartialWrite, RowActSweep, RandomRowMix)
+             *   gain a second window placement with the second pass. That
+             *   only takes effect, however, since the placement is
+             *   determined via mix64(seed) instead of seed % span (see
+             *   mix64()).
+             * - A test that fails in pass 1 aborts its remaining time and
+             *   only gets another, differently seeded attempt with a
+             *   second pass. Measured across the corpus, a test that can
+             *   fire at all fires in only 42 % of its passes, so the
+             *   second attempt is worth a lot.
+             * - After 30 minutes there is a verdict on ALL 15 tests, with
+             *   1 x 240 s only on the first seven. Q&D is the preset that
+             *   gets aborted.
+             * The only thing against it is that every pass costs one
+             * started, unverified final iteration. At 2x32 GiB that
+             * measurably affects only AddrBitReverse and RandomRowMix and changes
+             * exactly one completed iteration over the whole run. */
+        *mem_pct   = DEFAULT_MEM_PERCENT;
+        *passes    = 2;
+        *test_secs = 120;
+        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 0;
+        for (int i = 0; i < QD_COUNT; i++)  test_mask[QD_ORDER[i]] = 1;
+        set_run_order(QD_ORDER, QD_COUNT);
+        return "Quick & Dirty";
+    case 2: /* Standard Test: all 30 tests, 3 passes of 150 s = 3.75 h.
+             * Previously 2 x 300 s (4.8 h). The same set of tests, only
+             * distributed differently: the coverage of the window tests
+             * depends on the PASS COUNT (every pass a new window
+             * placement), the duration per invocation only on the
+             * repetition rate - and that is long since saturated at
+             * thousands of iterations per invocation.
+             * Measured at 2x32 GiB: coverage 20.1 % -> 28.1 % with a
+             * runtime 1.2 h shorter at the same time. The lower bound for
+             * test_secs is around 122 s (below that AddrBitReverse, with 24 s
+             * per iteration, falls under a fifth of the window); this
+             * only became possible once RandomRowMix was windowed, before that
+             * the bound was 283 s.
+             * DEFAULT_PASSES/DEFAULT_TEST_SECS carry these values because
+             * the start configuration of the menu is exactly this preset
+             * (see run_interactive_menu()). The FCLK/non-FCLK presets (case 4/5) therefore
+             * carry their 2 x 300 s hard coded since v0.8.4. */
+        *mem_pct   = DEFAULT_MEM_PERCENT;
+        *passes    = DEFAULT_PASSES;
+        *test_secs = DEFAULT_TEST_SECS;
+        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+        set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+        return "Standard Test";
+    case 3: /* Overnight Burn-In: all 30 tests, 6 passes of 180 s = 9.0 h.
+             * Previously 3 x 600 s (14.5 h) - the same consideration as
+             * in case 2, even more pronounced here: coverage 28.1 % ->
+             * 47.7 % with 5.5 h less runtime. */
+        *mem_pct   = DEFAULT_MEM_PERCENT;
+        *passes    = 6;
+        *test_secs = 180;
+        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
+        set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+        return "Overnight Burn-In";
+    case 4: /* The 6 FCLK tests (index 13,15,16,22,26,29, see
+             * is_fclk_test() -- no longer contiguous since the v0.8.2
+             * resort), 2 passes.
+             * v0.8.1: CCDCross was added as the sixth and reports SKIP on
+             * single-CCD CPUs. */
+        *mem_pct   = DEFAULT_MEM_PERCENT;
+        *passes    = 2;
+        /* v0.8.4 fixed instead of DEFAULT_TEST_SECS: that now follows the
+         * Standard preset (150 s), this preset stays at 300 s. */
+        *test_secs = 300;
+        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = is_fclk_test(i);
+        set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+        return "FCLK Tests";
+    case 5: /* All tests EXCEPT the FCLK tests, since v0.8.5 3 passes of
+             * 150 s instead of 2 x 300 s -- the same consideration as
+             * with Standard/Overnight in v0.8.4: the coverage of the
+             * window tests depends on the pass count, not on test_secs.
+             * 24 x 150 x 3 = 10800 s (3.0 h) instead of the previous
+             * 23 x 300 x 2 = 13800 s (3.8 h) -- shorter and with a third
+             * window placement on top. [4] FCLK Tests deliberately stays
+             * at 2 x 300 s. */
+        *mem_pct   = DEFAULT_MEM_PERCENT;
+        *passes    = 3;
+        *test_secs = 150;
+        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = !is_fclk_test(i);
+        set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+        return "Non-FCLK Tests";
+    }
+    return NULL;
+}
+
+static void print_test_list(void)
+{
+    for (int i = 0; i < NUM_TESTS; i++)
+        printf("  %2d  %-15s  %s\n", i, TESTS[i].name, TESTS[i].desc);
+}
+
+/* "Profile: <name>" for the Mode field. Static, run_tests() logs it. */
+static const char *profile_mode(const char *name)
+{
+    static char label[16 + PROFILE_NAME_MAX];
+    snprintf(label, sizeof(label), "Profile: %s", name);
+    return label;
+}
+
+/* Entered when the program is started without arguments, see main().
  *
- * Presets [1]-[4] only set the configuration (switchable several times before
+ * Presets [1]-[5] only set the configuration (switchable several times before
  * starting) - [0] starts the test run with the configuration selected last,
  * [9] toggles the error sound (until v0.9.6: exit without testing). */
 static int run_interactive_menu(int *mem_pct, int *passes,
@@ -10088,153 +10254,9 @@ static int run_interactive_menu(int *mem_pct, int *passes,
         if (choice >= 1 && choice <= 5) g_timing_note[0] = '\0';
 
         switch (choice) {
-        case 1: /* Quick & Dirty: 15 tests, 120 s, 2 passes = exactly 60 minutes.
-                 * The 15 places and the 2 x 120 s budget are unchanged since
-                 * v0.8.1; v0.9.0 changed which tests hold them and in what
-                 * order they run.
-                 *
-                 * NO LONGER the index range 0-14 (v0.8.2 to v0.8.16), hence
-                 * an explicit list -- same reason as is_fclk_test(). The
-                 * indices below are the ones of v0.9.1, which sorted SameBankCycle
-                 * in at 11 and moved everything from the former 11 on up by
-                 * one; SameBankCycle itself is NOT part of the preset (one hit in
-                 * 33 full-suite passes is too thin). Two
-                 * swaps, both from the errorlog evaluation over 62 runs on
-                 * five machines (points 2 and 4 of that evaluation):
-                 *   TLBWalk (5)  -> WriteFlood (21)
-                 *   ProdCons  (15) -> BidirectFabric  (26)
-                 * TLBWalk produced 0 errors in 85 passes across every
-                 * machine, mode and version, ProdCons 0 in 43 full-suite
-                 * passes -- and ProdCons needs a median of 170 s to its find,
-                 * more than the entire 120 s window, so it cannot contribute
-                 * to a screening preset at all. BidirectFabric is the strongest
-                 * detector of the suite on equal exposure, WriteFlood the
-                 * fastest. Modelled detection on a faulty machine rises from
-                 * 84 % to 91 % at an unchanged 60 minutes.
-                 *
-                 * The requirements still hold: two FCLK tests (FalseShare 13,
-                 * BidirectFabric 26) and one tREFI test (HotRetain 14).
-                 * CCDCross (16) deliberately stays OUT -- on single-CCD CPUs
-                 * a "quick" preset would otherwise carry a test that only
-                 * reports itself unavailable.
-                 *
-                 * DELIBERATELY still 15 tests and not the 10 best detectors,
-                 * although 10 x 3 passes would model better (93 %): the
-                 * corpus holds five machines, and they rank the tests almost
-                 * independently of each other (Spearman +0.01). The set of
-                 * the 10 best pooled detectors loses 7 of 18 error runs of
-                 * the Quick & Dirty corpus, because those machines are found
-                 * by exactly the low-rate tests -- RdRdStress, FalseShare,
-                 * AddrBitReverse and PartialWrite hold 6 sole finds there. Breadth is
-                 * the hedge against that; a narrower set would be fitted to
-                 * the two machines that happen to dominate the corpus.
-                 *
-                 * RUN ORDER by measured detection rate instead of by index
-                 * (see g_run_order). Rates pooled over the Quick & Dirty AND
-                 * the full-suite runs of every faulty machine, counting only
-                 * finds within 120 s -- pooling matters, the full-suite runs
-                 * alone would sort RdRdStress and PartialWrite to the back although
-                 * they are the fastest first detectors of the Q&D corpus.
-                 * Costs nothing and does not change what runs: it only brings
-                 * the first FAIL forward, from a median of 17 min to 3 min.
-                 * That is what matters for the preset users abort.
-                 *
-                 * 2 passes of 120 s and NOT 1 pass of 240 s -- both give
-                 * exactly 60 minutes, so it is decided by coverage.
-                 * Measured (9800X3D, buffers of 19.3 and 7.3 GiB, extrapolated
-                 * from those to 55 GiB):
-                 * - Full sweep tests cover the chunk completely per iteration
-                 *   anyway, FalseShare works in a fixed arena.
-                 * - The window tests (PartialWrite, RowActSweep, RandomRowMix)
-                 *   gain a second window placement with the second pass. That
-                 *   only takes effect, however, since the placement is
-                 *   determined via mix64(seed) instead of seed % span (see
-                 *   mix64()).
-                 * - A test that fails in pass 1 aborts its remaining time and
-                 *   only gets another, differently seeded attempt with a
-                 *   second pass. Measured across the corpus, a test that can
-                 *   fire at all fires in only 42 % of its passes, so the
-                 *   second attempt is worth a lot.
-                 * - After 30 minutes there is a verdict on ALL 15 tests, with
-                 *   1 x 240 s only on the first seven. Q&D is the preset that
-                 *   gets aborted.
-                 * The only thing against it is that every pass costs one
-                 * started, unverified final iteration. At 2x32 GiB that
-                 * measurably affects only AddrBitReverse and RandomRowMix and changes
-                 * exactly one completed iteration over the whole run. */
-        {
-            *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 2;
-            *test_secs = 120;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 0;
-            for (int i = 0; i < QD_COUNT; i++)  test_mask[QD_ORDER[i]] = 1;
-            set_run_order(QD_ORDER, QD_COUNT);
-        }
-            active_preset = "Quick & Dirty";
-            continue;
-        case 2: /* Standard Test: all 30 tests, 3 passes of 150 s = 3.75 h.
-                 * Previously 2 x 300 s (4.8 h). The same set of tests, only
-                 * distributed differently: the coverage of the window tests
-                 * depends on the PASS COUNT (every pass a new window
-                 * placement), the duration per invocation only on the
-                 * repetition rate - and that is long since saturated at
-                 * thousands of iterations per invocation.
-                 * Measured at 2x32 GiB: coverage 20.1 % -> 28.1 % with a
-                 * runtime 1.2 h shorter at the same time. The lower bound for
-                 * test_secs is around 122 s (below that AddrBitReverse, with 24 s
-                 * per iteration, falls under a fifth of the window); this
-                 * only became possible once RandomRowMix was windowed, before that
-                 * the bound was 283 s.
-                 * DEFAULT_PASSES/DEFAULT_TEST_SECS carry these values because
-                 * the start configuration of the menu is exactly this preset
-                 * (see there). The FCLK/non-FCLK presets (case 4/5) therefore
-                 * carry their 2 x 300 s hard coded since v0.8.4. */
-            *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = DEFAULT_PASSES;
-            *test_secs = DEFAULT_TEST_SECS;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
-            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
-            active_preset = "Standard Test";
-            continue;
-        case 3: /* Overnight Burn-In: all 30 tests, 6 passes of 180 s = 9.0 h.
-                 * Previously 3 x 600 s (14.5 h) - the same consideration as
-                 * in case 2, even more pronounced here: coverage 28.1 % ->
-                 * 47.7 % with 5.5 h less runtime. */
-            *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 6;
-            *test_secs = 180;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = 1;
-            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
-            active_preset = "Overnight Burn-In";
-            continue;
-        case 4: /* The 6 FCLK tests (index 13,15,16,22,26,29, see
-                 * is_fclk_test() -- no longer contiguous since the v0.8.2
-                 * resort), 2 passes.
-                 * v0.8.1: CCDCross was added as the sixth and reports SKIP on
-                 * single-CCD CPUs. */
-            *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 2;
-            /* v0.8.4 fixed instead of DEFAULT_TEST_SECS: that now follows the
-             * Standard preset (150 s), this preset stays at 300 s. */
-            *test_secs = 300;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = is_fclk_test(i);
-            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
-            active_preset = "FCLK Tests";
-            continue;
-        case 5: /* All tests EXCEPT the FCLK tests, since v0.8.5 3 passes of
-                 * 150 s instead of 2 x 300 s -- the same consideration as
-                 * with Standard/Overnight in v0.8.4: the coverage of the
-                 * window tests depends on the pass count, not on test_secs.
-                 * 24 x 150 x 3 = 10800 s (3.0 h) instead of the previous
-                 * 23 x 300 x 2 = 13800 s (3.8 h) -- shorter and with a third
-                 * window placement on top. [4] FCLK Tests deliberately stays
-                 * at 2 x 300 s. */
-            *mem_pct   = DEFAULT_MEM_PERCENT;
-            *passes    = 3;
-            *test_secs = 150;
-            for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = !is_fclk_test(i);
-            set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
-            active_preset = "Non-FCLK Tests";
+        case 1: case 2: case 3: case 4: case 5:
+            active_preset = preset_apply(choice, mem_pct, passes, test_secs,
+                                         test_mask);
             continue;
         case 50: { /* not listed in the menu, personal preset: Timing Sweep.
                     * All 30 tests, 2 passes of 150 s (2.5 h, between Q&D's
@@ -10277,8 +10299,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             continue;
         case 6:
             printf("\n" COL_BOLD "Available tests:\n" COL_RESET);
-            for (int i = 0; i < NUM_TESTS; i++)
-                printf("  %2d  %-15s  %s\n", i, TESTS[i].name, TESTS[i].desc);
+            print_test_list();
             printf("\nPress Enter to return to menu...");
             fflush(stdout);
             if (!fgets(line, sizeof(line), stdin)) return 0;
@@ -10333,8 +10354,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
             { int v; if (parse_menu_choice(line, &v) && v > 0) *passes = v; }
 
             printf("\n" COL_BOLD "Available tests:\n" COL_RESET);
-            for (int i = 0; i < NUM_TESTS; i++)
-                printf("  %2d  %-15s  %s\n", i, TESTS[i].name, TESTS[i].desc);
+            print_test_list();
 
             printf("\n  Test indices (comma, 'all') [%s]: ", cur_tests);
             fflush(stdout);
@@ -10462,11 +10482,7 @@ static int run_interactive_menu(int *mem_pct, int *passes,
                 printf(COL_RED "\n  Profile '%s' is not a valid RAMpage "
                        "profile -- nothing changed.\n\n" COL_RESET, name);
             } else {
-                /* The label must outlive this function: main() logs it. */
-                static char profile_label[16 + PROFILE_NAME_MAX];
-                snprintf(profile_label, sizeof(profile_label), "Profile: %s",
-                         name);
-                active_preset = profile_label;
+                active_preset = profile_mode(name);
                 g_timing_note[0] = '\0';   /* see above the switch */
                 printf("\n  Loaded profile '%s'.\n\n", name);
             }
@@ -11296,11 +11312,346 @@ static int run_tests(int mem_pct, int nthreads, int passes, int test_secs,
     return (g_errors > 0) ? 2 : 0;
 }
 
+/* After every run, also for the early returns of run_tests() (no RAM, failed
+ * allocation): terminal back to normal, files closed, and the default signal
+ * handlers again -- Ctrl+C or closing the window at the question after the
+ * run or in the menu ends the program, as it did before the first run. */
+static void run_cleanup(void)
+{
+    stop_key_end();
+    if (g_csvfile) { fclose(g_csvfile); g_csvfile = NULL; }
+    if (g_logfile) { fclose(g_logfile); g_logfile = NULL; }
+    signal(SIGINT,  SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+#ifdef _WIN32
+    SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
+#else
+    signal(SIGHUP,  SIG_DFL);
+#endif
+    printf(COL_SHOW_CURSOR);
+}
+
+/* =========================================================================
+ * Command line
+ * ========================================================================= */
+/* Any option skips the menu and starts one run right away, without questions
+ * before or after it, so scripts can evaluate the exit code. Everything else
+ * is shared with the menu: preset_apply(), profile_load(), run_tests().
+ *
+ * Parsed by hand instead of getopt_long(): no hidden global state for the
+ * unit tests, and no further runtime code in the .exe that needs its own
+ * license text. The unlisted presets are deliberately not offered here. */
+enum { CLI_RUN = 0, CLI_HELP, CLI_LIST, CLI_VERSION };
+
+/* Exit codes 0-2 are those of run_tests(). */
+#define CLI_EXIT_USAGE   1
+#define CLI_EXIT_ABORTED 3
+
+typedef struct {
+    int         action;              /* CLI_RUN, ... */
+    int         mem_pct;             /* 0 = not given, as the next three */
+    int         test_secs;
+    int         passes;
+    int         ram_speed_mts;
+    int         have_tests;
+    int         tests[NUM_TESTS];    /* mask, only with have_tests */
+    int         preset;              /* 1-5, 0 = not given */
+    const char *profile;             /* NULL = not given */
+    int         full_coverage;
+    int         sound;
+} CliOptions;
+
+/* Index = preset number - 1, as in the menu. */
+static const char *const CLI_PRESETS[] = {
+    "quick", "standard", "overnight", "fclk", "non-fclk"
+};
+#define CLI_PRESET_COUNT ((int)(sizeof(CLI_PRESETS) / sizeof(CLI_PRESETS[0])))
+
+static const struct {
+    const char *sh, *lg;
+    char        id;
+    int         has_value;
+} CLI_OPTS[] = {
+    { "-m", "--mem",           'm', 1 },
+    { "-d", "--duration",      'd', 1 },
+    { "-p", "--passes",        'p', 1 },
+    { "-T", "--tests",         'T', 1 },
+    { NULL, "--preset",        'P', 1 },
+    { NULL, "--profile",       'L', 1 },
+    { NULL, "--ram-speed",     'r', 1 },
+    { NULL, "--full-coverage", 'c', 0 },
+    { NULL, "--sound",         's', 0 },
+    { "-l", "--list",          'l', 0 },
+    { "-h", "--help",          'h', 0 },
+    { NULL, "--version",       'V', 0 },
+};
+
+static void cli_print_help(void)
+{
+    printf(
+"RAMpage v%s - RAM stability tester\n"
+"\n"
+"Usage: rampage [options]\n"
+"\n"
+"Without options the interactive menu opens. With any option a single run\n"
+"starts right away, without a question before or after it.\n"
+"\n"
+"Base configuration (one of them, default: --preset standard)\n"
+"  --preset NAME       quick, standard, overnight, fclk, non-fclk (or 1-5)\n"
+"  --profile NAME      Profiles/NAME.profile, saved with [11] in the menu\n"
+"\n"
+"Changes to it\n"
+"  -m, --mem PCT       share of the free RAM in percent, 1-100\n"
+"  -d, --duration SEC  seconds per test\n"
+"  -p, --passes N      number of passes (Iterations in the menu)\n"
+"  -T, --tests LIST    test names, indices and ranges separated by commas,\n"
+"                      e.g. 0-4,13,HotRetain, or 'all'\n"
+"\n"
+"Independent of it\n"
+"  --full-coverage     windowed tests walk through the whole buffer\n"
+"  --sound             sound on a failed test and at the end of the run\n"
+"  --ram-speed MTS     RAM frequency for the log header\n"
+"\n"
+"Information\n"
+"  -l, --list          list the tests with index and name\n"
+"  -h, --help          this text\n"
+"  --version           program version\n"
+"\n"
+"Exit code: 0 = no errors, 1 = not started (options, RAM), 2 = memory errors\n"
+"found, 3 = stopped early without an error so far.\n"
+"Errorlogs/ and Profiles/ are relative to the current directory.\n",
+        RAMPAGE_VERSION);
+#ifdef _WIN32
+    printf(
+"Start it from a terminal with administrator rights, otherwise Windows opens a\n"
+"separate window that closes at the end of the run.\n");
+#endif
+}
+
+/* 1 = val is an integer in [lo, hi]. */
+static int cli_parse_int(const char *val, int lo, int hi, int *out)
+{
+    int v;
+    if (!parse_menu_choice(val, &v) || v < lo || v > hi) return 0;
+    *out = v;
+    return 1;
+}
+
+/* Test name -> index, upper/lower case ignored, -1 = unknown. */
+static int cli_test_by_name(const char *name)
+{
+    for (int i = 0; i < NUM_TESTS; i++) {
+        const char *a = name, *b = TESTS[i].name;
+        while (*a && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+            a++;
+            b++;
+        }
+        if (*a == '\0' && *b == '\0') return i;
+    }
+    return -1;
+}
+
+/* "all" or a comma list of names, indices and ranges into mask[]. Names,
+ * because an index can move between versions and a name in a script then
+ * still means the same test. Strict, unlike [8] in the menu: a script does
+ * not see a warning, so one bad entry rejects the whole list.
+ * Returns 1, or 0 with the reason in err. */
+static int cli_parse_tests(const char *list, int *mask, char *err, size_t errsz)
+{
+    char buf[1024];
+
+    for (int i = 0; i < NUM_TESTS; i++) mask[i] = 0;
+    if (strlen(list) >= sizeof(buf)) {
+        snprintf(err, errsz, "the test list is too long");
+        return 0;
+    }
+    snprintf(buf, sizeof(buf), "%s", list);
+    if (strcmp(trim_line(buf), "all") == 0) {
+        for (int i = 0; i < NUM_TESTS; i++) mask[i] = 1;
+        return 1;
+    }
+
+    for (char *next = buf; next; ) {
+        char *tok = next;
+        char *comma = strchr(tok, ',');
+        next = comma ? comma + 1 : NULL;
+        if (comma) *comma = '\0';
+        tok = trim_line(tok);
+
+        int from, to;
+        char *dash = strchr(tok, '-');
+        if (dash) {
+            *dash = '\0';
+            int ok = cli_parse_int(tok, 0, NUM_TESTS - 1, &from) &&
+                     cli_parse_int(dash + 1, 0, NUM_TESTS - 1, &to) &&
+                     from <= to;
+            *dash = '-';
+            if (!ok) {
+                snprintf(err, errsz, "invalid test range '%.40s'", tok);
+                return 0;
+            }
+        } else if (cli_parse_int(tok, 0, NUM_TESTS - 1, &from)) {
+            to = from;
+        } else {
+            from = to = cli_test_by_name(tok);
+            if (from < 0) {
+                snprintf(err, errsz, "unknown test '%.40s' (see --list)", tok);
+                return 0;
+            }
+        }
+        for (int i = from; i <= to; i++) mask[i] = 1;
+    }
+    return 1;
+}
+
+/* Reads the arguments into *o. Returns 1, or 0 with the reason in err.
+ * --help, --list and --version win over whatever follows them. */
+static int cli_parse(int argc, char **argv, CliOptions *o, char *err, size_t errsz)
+{
+    const int nopts = (int)(sizeof(CLI_OPTS) / sizeof(CLI_OPTS[0]));
+
+    memset(o, 0, sizeof(*o));
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        const char *eq  = (strncmp(arg, "--", 2) == 0) ? strchr(arg, '=') : NULL;
+        size_t      len = eq ? (size_t)(eq - arg) : strlen(arg);
+        const char *val = "";
+        int         k;
+
+        for (k = 0; k < nopts; k++) {
+            if (CLI_OPTS[k].sh && strcmp(arg, CLI_OPTS[k].sh) == 0) break;
+            if (strlen(CLI_OPTS[k].lg) == len &&
+                strncmp(arg, CLI_OPTS[k].lg, len) == 0) break;
+        }
+        if (k == nopts) {
+            snprintf(err, errsz, "unknown option '%.40s'", arg);
+            return 0;
+        }
+        if (CLI_OPTS[k].has_value) {
+            if (eq) {
+                val = eq + 1;
+            } else if (i + 1 < argc) {
+                val = argv[++i];
+            } else {
+                snprintf(err, errsz, "%s needs a value", CLI_OPTS[k].lg);
+                return 0;
+            }
+        } else if (eq) {
+            snprintf(err, errsz, "%s takes no value", CLI_OPTS[k].lg);
+            return 0;
+        }
+
+        int ok = 1;
+        switch (CLI_OPTS[k].id) {
+        case 'h': o->action = CLI_HELP;    return 1;
+        case 'l': o->action = CLI_LIST;    return 1;
+        case 'V': o->action = CLI_VERSION; return 1;
+        case 'c': o->full_coverage = 1;    break;
+        case 's': o->sound = 1;            break;
+        /* same limits as profile_load() */
+        case 'm': ok = cli_parse_int(val, 1, 100, &o->mem_pct);           break;
+        case 'd': ok = cli_parse_int(val, 1, 1000000, &o->test_secs);     break;
+        case 'p': ok = cli_parse_int(val, 1, 1000000, &o->passes);        break;
+        case 'r': ok = cli_parse_int(val, 1, 1000000, &o->ram_speed_mts); break;
+        case 'L': o->profile = val; ok = profile_name_ok(val);            break;
+        case 'T':
+            if (!cli_parse_tests(val, o->tests, err, errsz)) return 0;
+            o->have_tests = 1;
+            break;
+        case 'P':
+            ok = cli_parse_int(val, 1, CLI_PRESET_COUNT, &o->preset);
+            for (int n = 0; n < CLI_PRESET_COUNT && !ok; n++)
+                if (strcmp(val, CLI_PRESETS[n]) == 0) { o->preset = n + 1; ok = 1; }
+            break;
+        }
+        if (!ok) {
+            snprintf(err, errsz, "invalid value '%.40s' for %s", val,
+                     CLI_OPTS[k].lg);
+            return 0;
+        }
+    }
+    if (o->preset && o->profile) {
+        snprintf(err, errsz, "--preset and --profile exclude each other");
+        return 0;
+    }
+    return 1;
+}
+
+/* Resolves the options into a run configuration: preset or profile first, the
+ * single values on top, regardless of their order on the command line. As
+ * with [8] in the menu a changed value turns the Mode into "Custom".
+ * Returns the Mode name, or NULL with the reason in err. */
+static const char *cli_config(const CliOptions *o, int *mem_pct, int *passes,
+                              int *test_secs, int *test_mask,
+                              char *err, size_t errsz)
+{
+    const char *mode;
+
+    if (o->profile) {
+        int rc = profile_load(o->profile, mem_pct, passes, test_secs, test_mask);
+        if (rc != PROFILE_OK) {
+            snprintf(err, errsz, rc == PROFILE_MISSING
+                     ? "profile '%s' not found in " PROFILE_DIR "/"
+                     : "profile '%s' is not a valid RAMpage profile", o->profile);
+            return NULL;
+        }
+        mode = profile_mode(o->profile);
+    } else {
+        mode = preset_apply(o->preset ? o->preset : 2, mem_pct, passes,
+                            test_secs, test_mask);
+    }
+
+    if (o->mem_pct)   { *mem_pct   = o->mem_pct;   mode = "Custom"; }
+    if (o->test_secs) { *test_secs = o->test_secs; mode = "Custom"; }
+    if (o->passes)    { *passes    = o->passes;    mode = "Custom"; }
+    if (o->have_tests) {
+        for (int i = 0; i < NUM_TESTS; i++) test_mask[i] = o->tests[i];
+        set_run_order(NULL, 0);   /* v0.9.0: index order, see g_run_order */
+        mode = "Custom";
+    }
+    return mode;
+}
+
+static int run_cli(int argc, char **argv)
+{
+    CliOptions  o;
+    char        err[160] = "";
+    const char *mode = NULL;
+    int         mem_pct = 0, passes = 0, test_secs = 0;
+    int         test_mask[NUM_TESTS] = { 0 };
+
+    if (cli_parse(argc, argv, &o, err, sizeof(err))) {
+        switch (o.action) {
+        case CLI_HELP:    cli_print_help();                         return 0;
+        case CLI_LIST:    print_test_list();                        return 0;
+        case CLI_VERSION: printf("RAMpage v%s (%s)\n", RAMPAGE_VERSION,
+                                 RAMPAGE_PLATFORM);                 return 0;
+        }
+        mode = cli_config(&o, &mem_pct, &passes, &test_secs, test_mask,
+                          err, sizeof(err));
+    }
+    if (!mode) {
+        fprintf(stderr, "rampage: %s\nSee --help for the options.\n", err);
+        return CLI_EXIT_USAGE;
+    }
+
+    g_full_coverage = o.full_coverage;
+    g_sound_alerts  = o.sound;
+    /* Before the run, as in the menu: only the newest log is looked at, and
+     * after this run that would no longer be the one of a crashed run. */
+    recover_dq_analysis();
+
+    int rc = run_tests(mem_pct, DEFAULT_THREADS, passes, test_secs, test_mask,
+                       o.ram_speed_mts, mode);
+    run_cleanup();
+    /* A stopped run is not a pass, a script must be able to tell. */
+    return (rc == 0 && g_interrupted) ? CLI_EXIT_ABORTED : rc;
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
     ram_enable_ansi_console();
+    if (argc > 1) return run_cli(argc, argv);
 
     int mem_pct       = DEFAULT_MEM_PERCENT;
     int nthreads      = DEFAULT_THREADS;
@@ -11317,10 +11668,6 @@ int main(int argc, char **argv)
 
     int rc = 0;
     for (;;) {
-        /* The CLI flags were dropped in 4.5 -- the configuration now runs
-         * exclusively through the interactive menu, and even an invocation
-         * without terminal interaction (e.g. started from a shortcut/a
-         * double click) ends up here. */
         if (!run_interactive_menu(&mem_pct, &passes, &test_secs, test_mask,
                                    &ram_speed_mts, &active_preset))
             return rc;
@@ -11328,23 +11675,7 @@ int main(int argc, char **argv)
         rc = run_tests(mem_pct, nthreads, passes, test_secs, test_mask,
                        ram_speed_mts, active_preset);
 
-        /* Also for the early returns of run_tests() (no RAM, failed
-         * allocation): terminal back to normal, files closed, and the
-         * default signal handlers again -- Ctrl+C or closing the window at
-         * the question below or in the menu ends the program, as it did
-         * before the first run. */
-        stop_key_end();
-        if (g_csvfile) { fclose(g_csvfile); g_csvfile = NULL; }
-        if (g_logfile) { fclose(g_logfile); g_logfile = NULL; }
-        signal(SIGINT,  SIG_DFL);
-        signal(SIGTERM, SIG_DFL);
-#ifdef _WIN32
-        SetConsoleCtrlHandler(console_ctrl_handler, FALSE);
-#else
-        signal(SIGHUP,  SIG_DFL);
-#endif
-        printf(COL_SHOW_CURSOR);
-
+        run_cleanup();
         if (!ask_return_to_menu()) return rc;
     }
 }

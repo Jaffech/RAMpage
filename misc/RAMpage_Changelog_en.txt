@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.3  -  Command line
+--------------------------------------------------------------------------------
+  - Command line options start a single run right away, without the menu
+    and without questions: --preset, --profile, -m (RAM %), -d (Time/Test),
+    -p (Iterations), -T (tests), --full-coverage, --sound, --ram-speed.
+    --help lists them all. Without options the menu opens as before.
+  - -T takes test names, indices and ranges (0-4,13,HotRetain). A name stays
+    valid when the index moves between versions.
+  - Exit code for scripts: 0 = no errors, 1 = not started, 2 = memory
+    errors, 3 = stopped early without an error so far.
+  - Linux: started as a background job (&), RAMpage leaves the terminal
+    alone, the stop key Q is not available then.
+  - The tests are unchanged from v0.12.2.
+--------------------------------------------------------------------------------
 v0.12.2  -  Version details and licence texts in the .exe
 --------------------------------------------------------------------------------
   - Windows: the .exe carries file description, file version, product name,

@@ -51,6 +51,8 @@ static char g_tmp[600];    /* scratch directory of the file tests */
         }                                                                  \
     } while (0)
 
+static void write_profile(const char *name, const char *text);
+
 static int test_index(const char *name)
 {
     for (int i = 0; i < NUM_TESTS; i++)
@@ -227,6 +229,210 @@ static void test_run_order(void)
     CHECK_INT(g_run_order_n, 0);
     set_run_order(ok, 0);
     CHECK_INT(g_run_order_n, 0);
+}
+
+/* The values of the listed presets, shared by the menu and --preset. */
+static void test_preset_apply(void)
+{
+    static const struct {
+        const char *mode;
+        int secs, passes, ntests;
+    } want[] = {
+        { "Quick & Dirty",     120, 2, 15 },
+        { "Standard Test",     150, 3, 30 },
+        { "Overnight Burn-In", 180, 6, 30 },
+        { "FCLK Tests",        300, 2,  6 },
+        { "Non-FCLK Tests",    150, 3, 24 },
+    };
+    int mem, passes, secs, mask[NUM_TESTS];
+
+    CHECK_INT(CLI_PRESET_COUNT, 5);
+    for (int p = 1; p <= 5; p++) {
+        mem = passes = secs = 0;
+        for (int i = 0; i < NUM_TESTS; i++) mask[i] = 7;
+        const char *mode = preset_apply(p, &mem, &passes, &secs, mask);
+        CHECK(mode != NULL);
+        if (!mode) continue;
+        CHECK_STR(mode, want[p - 1].mode);
+        CHECK_INT(mem, 90);
+        CHECK_INT(secs, want[p - 1].secs);
+        CHECK_INT(passes, want[p - 1].passes);
+        int n = 0;
+        for (int i = 0; i < NUM_TESTS; i++) {
+            CHECK(mask[i] == 0 || mask[i] == 1);
+            n += mask[i];
+        }
+        CHECK_INT(n, want[p - 1].ntests);
+        /* only Quick & Dirty brings its own order, all others clear it */
+        CHECK_INT(g_run_order_n, p == 1 ? QD_COUNT : 0);
+    }
+    CHECK(preset_apply(0, &mem, &passes, &secs, mask) == NULL);
+    CHECK(preset_apply(6, &mem, &passes, &secs, mask) == NULL);
+    CHECK(preset_apply(50, &mem, &passes, &secs, mask) == NULL);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Command line                                                             */
+/* ---------------------------------------------------------------------- */
+/* Splits a command line at blanks and parses it. */
+static int cli(const char *cmd, CliOptions *o, char *err, size_t errsz)
+{
+    static char buf[512];
+    char *argv[32];
+    int   argc = 0;
+
+    snprintf(buf, sizeof(buf), "rampage %s", cmd);
+    for (char *t = strtok(buf, " "); t && argc < 32; t = strtok(NULL, " "))
+        argv[argc++] = t;
+    err[0] = '\0';
+    return cli_parse(argc, argv, o, err, errsz);
+}
+
+static void test_cli_tests(void)
+{
+    int  mask[NUM_TESTS];
+    char err[160], buf[128];
+
+#define SEL(list, want) do {                                               \
+        CHECK(cli_parse_tests(list, mask, err, sizeof(err)));              \
+        format_test_mask(mask, buf, sizeof(buf));                          \
+        CHECK_STR(buf, want);                                              \
+    } while (0)
+    SEL("all", "all");
+    SEL("0-29", "all");
+    SEL("0", "0");
+    SEL("2,5,7", "2,5,7");
+    SEL("7, 5 ,2", "2,5,7");
+    SEL("0-4,13,26", "0,1,2,3,4,13,26");
+    SEL("3-3", "3");
+    SEL("2,2,1-3", "1,2,3");
+    SEL("LLCEvict,sharedchain", "0,29");
+    SEL("HotRetain,0-1", "0,1,14");
+#undef SEL
+    for (int i = 0; i < NUM_TESTS; i++) {
+        CHECK_INT(cli_test_by_name(TESTS[i].name), i);
+        CHECK(strchr(TESTS[i].name, '-') == NULL);   /* '-' marks a range */
+    }
+
+    static const char *const bad[] = {
+        "", ",", "1,", ",1", "1,,2", "30", "-1", "4-0", "0-30", "1-", "1-2-3",
+        "abc", "LLC", "LLCEvictX", "1 2", "all,1", "4294967297", NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        err[0] = '\0';
+        CHECK(!cli_parse_tests(bad[i], mask, err, sizeof(err)));
+        CHECK(err[0] != '\0');
+    }
+    static char lng[2000];
+    memset(lng, '1', sizeof(lng) - 1);
+    CHECK(!cli_parse_tests(lng, mask, err, sizeof(err)));
+}
+
+static void test_cli_parse(void)
+{
+    CliOptions o;
+    char       err[160];
+
+    CHECK(cli("-m 80 -d 60 -p 4 -T 1,2", &o, err, sizeof(err)));
+    CHECK_INT(o.action, CLI_RUN);
+    CHECK_INT(o.mem_pct, 80);
+    CHECK_INT(o.test_secs, 60);
+    CHECK_INT(o.passes, 4);
+    CHECK(o.have_tests && !o.tests[0] && o.tests[1] && o.tests[2]);
+    CHECK_INT(o.preset, 0);
+    CHECK(!o.full_coverage && !o.sound && !o.profile);
+
+    CHECK(cli("--mem=70 --duration 90 --passes=2 --tests=all --full-coverage "
+              "--sound --ram-speed 6000", &o, err, sizeof(err)));
+    CHECK_INT(o.mem_pct, 70);
+    CHECK_INT(o.test_secs, 90);
+    CHECK_INT(o.passes, 2);
+    CHECK_INT(o.ram_speed_mts, 6000);
+    CHECK(o.have_tests && o.full_coverage && o.sound);
+
+    static const char *const names[] = {
+        "quick", "standard", "overnight", "fclk", "non-fclk"
+    };
+    for (int i = 0; i < 5; i++) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "--preset %s", names[i]);
+        CHECK(cli(cmd, &o, err, sizeof(err)) && o.preset == i + 1);
+        snprintf(cmd, sizeof(cmd), "--preset=%d", i + 1);
+        CHECK(cli(cmd, &o, err, sizeof(err)) && o.preset == i + 1);
+    }
+    CHECK(cli("--profile My_1.x", &o, err, sizeof(err)));
+    CHECK(o.profile && strcmp(o.profile, "My_1.x") == 0);
+
+    CHECK(cli("--help", &o, err, sizeof(err)) && o.action == CLI_HELP);
+    CHECK(cli("-m 5 -h --nope", &o, err, sizeof(err)) && o.action == CLI_HELP);
+    CHECK(cli("-l", &o, err, sizeof(err)) && o.action == CLI_LIST);
+    CHECK(cli("--version", &o, err, sizeof(err)) && o.action == CLI_VERSION);
+
+    static const char *const bad[] = {
+        "-x", "--nope", "quick", "-", "--", "--me 5", "--memory 5", "-m",
+        "--mem", "-m 0", "-m 101", "-m abc", "-m 5x", "-m=5", "--mem=", "-d 0",
+        "-d -5", "-p 0", "-p 1000001", "-T 30", "-T", "--preset 0",
+        "--preset 6", "--preset 50", "--preset fast", "--preset",
+        "--profile ../x", "--profile .x", "--ram-speed 0", "--sound=1",
+        "--full-coverage=on", "--preset quick --profile a", NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        int ok = cli(bad[i], &o, err, sizeof(err));
+        if (ok) printf("      accepted: %s\n", bad[i]);
+        CHECK(!ok);
+        CHECK(err[0] != '\0');
+    }
+}
+
+/* Runs in the scratch directory (profiles). */
+static void test_cli_config(void)
+{
+    CliOptions  o;
+    char        err[160], buf[128];
+    int         mem, passes, secs, mask[NUM_TESTS];
+    const char *mode;
+
+#define CFG(cmd) (cli(cmd, &o, err, sizeof(err)) ?                         \
+        cli_config(&o, &mem, &passes, &secs, mask, err, sizeof(err)) : NULL)
+    /* no base given: the start configuration of the menu */
+    mode = CFG("--sound");
+    CHECK(mode && strcmp(mode, "Standard Test") == 0);
+    CHECK(mem == 90 && secs == 150 && passes == 3);
+
+    /* single values on top of the preset, in either order; the run order of
+     * Quick & Dirty stays as long as the selection does */
+    for (int k = 0; k < 2; k++) {
+        mode = CFG(k ? "-p 5 --preset quick" : "--preset quick -p 5");
+        CHECK(mode && strcmp(mode, "Custom") == 0);
+        CHECK(mem == 90 && secs == 120 && passes == 5);
+        CHECK_INT(g_run_order_n, QD_COUNT);
+    }
+    mode = CFG("--preset quick --full-coverage --ram-speed 6000");
+    CHECK(mode && strcmp(mode, "Quick & Dirty") == 0);
+    mode = CFG("--preset quick -T 0,29");
+    CHECK(mode && strcmp(mode, "Custom") == 0);
+    CHECK_INT(g_run_order_n, 0);
+    format_test_mask(mask, buf, sizeof(buf));
+    CHECK_STR(buf, "0,29");
+
+    for (int i = 0; i < NUM_TESTS; i++) mask[i] = (i == 3 || i == 8);
+    set_run_order(NULL, 0);
+    CHECK(profile_save("cli", 44, 7, 33, mask));
+    mode = CFG("--profile cli");
+    CHECK(mode && strcmp(mode, "Profile: cli") == 0);
+    CHECK(mem == 44 && secs == 33 && passes == 7);
+    format_test_mask(mask, buf, sizeof(buf));
+    CHECK_STR(buf, "3,8");
+    mode = CFG("--profile cli -m 50");
+    CHECK(mode && strcmp(mode, "Custom") == 0);
+    CHECK(mem == 50 && secs == 33 && passes == 7);
+
+    CHECK(CFG("--profile missing") == NULL);
+    CHECK(strstr(err, "not found") != NULL);
+    write_profile("broken", "nonsense\n");
+    CHECK(CFG("--profile broken") == NULL);
+    CHECK(strstr(err, "not a valid") != NULL);
+#undef CFG
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1419,6 +1625,9 @@ int main(void)
     run("test families",           test_families);
     run("presets (QD, FCLK, scaled)", test_presets);
     run("run order",               test_run_order);
+    run("preset values",           test_preset_apply);
+    run("CLI: test list",          test_cli_tests);
+    run("CLI: options",            test_cli_parse);
     run("parse_menu_choice",       test_parse_menu_choice);
     run("size scale / run time",   test_size_scale);
     run("thread region alignment", test_thread_chunk);
@@ -1450,6 +1659,7 @@ int main(void)
         run("profile helpers",     test_profile_helpers);
         run("profile roundtrip",   test_profile_roundtrip);
         run("profile parsing",     test_profile_parsing);
+        run("CLI: configuration",  test_cli_config);
 
         DIR *d = opendir(PROFILE_DIR);
         struct dirent *e;

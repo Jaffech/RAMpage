@@ -4,6 +4,7 @@ Supplement to the [README](../README.md): everything a first run does not
 need.
 
 - [Settings](#settings): sound, full coverage, profiles, size scale
+- [Command line](#command-line)
 - [Test order and presets](#test-order-and-presets)
 - [Fixed stress windows](#fixed-stress-windows)
 - [Live display](#live-display)
@@ -89,6 +90,48 @@ threads: ×2). AddrBitReverse and RdRdStress scale along because their iteration
 time grows with the buffer. Menu, banner and log show the factor, Est. total
 includes it.
 
+## Command line
+
+Without options the program opens the menu. With any option it starts a single
+run right away and exits afterwards, without a question before or after it.
+
+| Option | Meaning |
+|--------|---------|
+| `--preset NAME` | `quick`, `standard`, `overnight`, `fclk`, `non-fclk` or the menu number 1–5 |
+| `--profile NAME` | profile from `Profiles/`, saved with `[11]` |
+| `-m`, `--mem PCT` | share of the free RAM in percent |
+| `-d`, `--duration SEC` | Time/Test in seconds |
+| `-p`, `--passes N` | Iterations |
+| `-T`, `--tests LIST` | test names, indices and ranges, comma-separated, or `all` |
+| `--full-coverage` | as `[10]` |
+| `--sound` | as `[9]` |
+| `--ram-speed MTS` | as `[7]`, log header only |
+| `-l`, `--list` | list the tests |
+| `-h`, `--help` | short help |
+| `--version` | program version |
+
+`--preset` or `--profile` is the base (default: `standard`), `-m`, `-d`, `-p`
+and `-T` change single values of it, in any order on the command line. The log
+then carries the mode `Custom`, as after `[8]`. Prefer test names over indices
+in scripts: an index can move between versions, a name stays.
+
+| Exit code | Meaning |
+|-----------|---------|
+| 0 | run complete, no errors |
+| 1 | not started: invalid option, profile not found, not enough free RAM |
+| 2 | memory errors found |
+| 3 | stopped early (Q, Ctrl+C, SIGTERM) without an error so far |
+
+```
+./RAMpage_v<version>_linux --preset quick && echo stable
+./RAMpage_v<version>_linux --preset overnight -p 8 --full-coverage
+./RAMpage_v<version>_linux -m 80 -d 120 -p 2 -T 0-4,HotRetain
+```
+
+`Errorlogs/` and `Profiles/` are relative to the current directory. On Windows
+use a terminal with administrator rights; otherwise UAC opens a separate window
+that closes at the end of the run, and the exit code is lost.
+
 ## Test order and presets
 
 The order is based on measurement (row-activate counters, loaded-latency probe,
@@ -155,7 +198,7 @@ finished test, `Run remaining : Xh Ym  (ETA HH:MM)` shows what is left of the
 whole run (also once at the start as `Est. finish`). It is based on the
 configured test count/duration, so a skipped test makes the finish earlier.
 
-After every run, finished or stopped, the program asks `Return to menu [y/n]?`:
+After every run started from the menu, finished or stopped, the program asks `Return to menu [y/n]?`:
 `y` goes back to the menu with the settings of that run, `n` exits (and closes
 the window if it was opened by a double click).
 

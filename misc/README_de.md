@@ -98,6 +98,19 @@ Actual Testsettings
 Mehr zu Signaltönen, Full Coverage, Profilen und der Größenskalierung bei
 großen Kits: [Details_de.md](Details_de.md#einstellungen).
 
+### Kommandozeile
+
+Mit einer beliebigen Option entfällt das Menü, und es startet sofort ein
+einzelner Lauf, z. B. aus einem Skript:
+
+```
+./RAMpage_v<version>_linux --preset quick
+./RAMpage_v<version>_linux -m 80 -d 120 -p 2 -T 0-4,HotRetain
+```
+
+`--help` listet alle Optionen; Exit-Codes und Beispiele stehen in
+[Details_de.md](Details_de.md#kommandozeile).
+
 ## Tests (Index 0–29, sortiert nach Härtegrad)
 
 Die Reihenfolge beruht auf Messung, gewichtet damit, wie einzigartig ein Test

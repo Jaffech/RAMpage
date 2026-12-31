@@ -92,6 +92,19 @@ Actual Testsettings
 More on sound, full coverage, profiles and the size scale for large kits:
 [misc/Details.md](misc/Details.md#settings).
 
+### Command line
+
+With any option the menu is skipped and a single run starts right away, e.g.
+from a script:
+
+```
+./RAMpage_v<version>_linux --preset quick
+./RAMpage_v<version>_linux -m 80 -d 120 -p 2 -T 0-4,HotRetain
+```
+
+`--help` lists all options; exit codes and examples are in
+[misc/Details.md](misc/Details.md#command-line).
+
 ## Tests (Index 0–29, sorted by severity)
 
 The order is based on measurement, weighted by how uniquely a test covers a

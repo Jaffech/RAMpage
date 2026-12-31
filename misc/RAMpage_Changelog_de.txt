@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.3  -  Kommandozeile
+--------------------------------------------------------------------------------
+  - Optionen auf der Kommandozeile starten sofort einen einzelnen Lauf ohne
+    Menue und Rueckfragen: --preset, --profile, -m (RAM %), -d (Time/Test),
+    -p (Iterations), -T (Tests), --full-coverage, --sound, --ram-speed.
+    --help listet alle. Ohne Optionen oeffnet sich wie bisher das Menue.
+  - -T nimmt Testnamen, Indizes und Bereiche (0-4,13,HotRetain). Ein Name
+    bleibt gueltig, wenn sich der Index zwischen Versionen verschiebt.
+  - Exit-Code fuer Skripte: 0 = keine Fehler, 1 = nicht gestartet,
+    2 = Speicherfehler, 3 = vorzeitig abgebrochen, bis dahin ohne Fehler.
+  - Linux: als Hintergrundjob gestartet (&) laesst RAMpage das Terminal in
+    Ruhe, die Stopptaste Q gibt es dann nicht.
+  - Die Tests sind gegenueber v0.12.2 unveraendert.
+--------------------------------------------------------------------------------
 v0.12.2  -  Versionsangaben und Lizenztexte in der .exe
 --------------------------------------------------------------------------------
   - Windows: die .exe traegt Dateibeschreibung, Dateiversion, Produktname,
