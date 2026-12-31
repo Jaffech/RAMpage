@@ -1,2 +1,49 @@
+// Windows resources of RAMpage, compiled by windres (see Makefile).
+//
+// Version details: fill the "Details" tab of the file properties. The
+// version is not written here, the Makefile passes it on from
+// RAMPAGE_VERSION in rampage.c:
+//   RAMPAGE_VER      0.12.2 (shown as text)
+//   RAMPAGE_VER_NUM  0,12,2,0 (Windows requires four numbers)
+//   RAMPAGE_EXE      RAMpage_v0.12.2.exe
+//
+// Licence texts: the MinGW-w64 runtime and winpthreads are linked in
+// statically, their terms require the notices to come with every copy. As
+// resources they travel with the .exe itself.
+#pragma code_page(65001)
+#define STR_(x) #x
+#define STR(x)  STR_(x)
+
 1 ICON "rampage.ico"
 1 24 "rampage.manifest"
+MINGW_LICENSE RCDATA "../misc/COPYING.MinGW-w64-runtime.txt"
+WINPTHREADS_LICENSE RCDATA "../misc/COPYING.winpthreads.txt"
+
+1 VERSIONINFO
+FILEVERSION    RAMPAGE_VER_NUM
+PRODUCTVERSION RAMPAGE_VER_NUM
+FILEFLAGSMASK  0x3f
+FILEFLAGS      0x0
+FILEOS         0x40004   // VOS_NT_WINDOWS32
+FILETYPE       0x1       // VFT_APP
+FILESUBTYPE    0x0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"     // English (US), Unicode
+    BEGIN
+      VALUE "CompanyName",      "Jaffech"
+      VALUE "FileDescription",  "RAMpage - RAM Stability Tester"
+      VALUE "FileVersion",      STR(RAMPAGE_VER)
+      VALUE "InternalName",     "RAMpage"
+      VALUE "LegalCopyright",   "Copyright © 2026 Jaffech"
+      VALUE "OriginalFilename", STR(RAMPAGE_EXE)
+      VALUE "ProductName",      "RAMpage"
+      VALUE "ProductVersion",   STR(RAMPAGE_VER)
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

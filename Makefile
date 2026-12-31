@@ -63,6 +63,8 @@ MANIFEST = assets/rampage.manifest
 DESKTOP  = assets/rampage.desktop
 LOGO     = assets/RAMpage512.png
 RES      = rampage_res.o
+# Lizenztexte der statisch gelinkten Laufzeit, liegen als Ressource in der .exe
+WINLIC   = misc/COPYING.MinGW-w64-runtime.txt misc/COPYING.winpthreads.txt
 
 # Version aus rampage.c (#define RAMPAGE_VERSION "0.8.13"). Die beiden
 # verteilbaren Binaries tragen Version und Plattform im Namen, damit ein
@@ -71,6 +73,13 @@ RES      = rampage_res.o
 VERSION   = $(shell sed -n 's/.*RAMPAGE_VERSION "\([0-9.]*\)".*/\1/p' $(SRC) | head -1)
 LINUX_BIN = RAMpage_v$(VERSION)_linux
 WIN_BIN   = RAMpage_v$(VERSION).exe
+
+# Versionsangaben fuer die Dateieigenschaften der .exe (VERSIONINFO in
+# rampage.rc). Windows verlangt dort zusaetzlich vier Zahlen: aus "0.12.2"
+# wird 0,12,2,0.
+comma  = ,
+RCDEFS = -DRAMPAGE_VER=$(VERSION) -DRAMPAGE_EXE=$(WIN_BIN) \
+         -DRAMPAGE_VER_NUM=$(subst .,$(comma),$(VERSION)),0
 
 # User-lokale Desktop-Integration (kein root). PREFIX ueberschreibbar.
 PREFIX  ?= $(HOME)/.local
@@ -104,8 +113,8 @@ $(LINUX_BIN): $(SRC)
 windows: $(WIN_BIN)
 	@rm -f $(RES)
 
-$(RES): $(RC) $(ICO) $(MANIFEST)
-	$(WINDRES) $(RC) -O coff -o $@
+$(RES): $(RC) $(ICO) $(MANIFEST) $(WINLIC) $(SRC)
+	$(WINDRES) $(RCDEFS) $(RC) -O coff -o $@
 
 $(WIN_BIN): $(SRC) $(RES)
 	$(WINCC) $(DISTFLAGS) $(DISTISA) -o $@ $(SRC) $(RES) $(WINLDFLAGS)

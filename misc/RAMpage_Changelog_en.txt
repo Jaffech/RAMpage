@@ -3,6 +3,18 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.2  -  Version details and licence texts in the .exe
+--------------------------------------------------------------------------------
+  - Windows: the .exe carries file description, file version, product name,
+    product version and copyright. The "Details" tab of the file properties
+    thus names program and version, even after renaming the file.
+  - Windows: the licence texts of the MinGW-w64 runtime and of winpthreads
+    are embedded in the .exe as resources. Both licences require the notices
+    with every copy, this way they travel with the file.
+  - The licence texts of all built-in runtime libraries (Linux: musl) are in
+    misc/ and attached to the release, NOTICE refers to them.
+  - The tests are unchanged from v0.12.1.
+--------------------------------------------------------------------------------
 v0.12.1  -  Closing check gaps
 --------------------------------------------------------------------------------
   - ProdCons/CCDCross: the producer checks the word it is about to

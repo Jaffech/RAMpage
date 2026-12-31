@@ -3,6 +3,19 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.2  -  Versionsangaben und Lizenztexte in der .exe
+--------------------------------------------------------------------------------
+  - Windows: die .exe traegt Dateibeschreibung, Dateiversion, Produktname,
+    Produktversion und Copyright. Der Reiter "Details" in den
+    Dateieigenschaften nennt damit Programm und Version, auch nach einem
+    Umbenennen.
+  - Windows: die Lizenztexte der MinGW-w64-Runtime und von winpthreads
+    liegen als Ressource in der .exe. Beide Lizenzen verlangen die Hinweise
+    bei jeder Weitergabe, so reisen sie mit der Datei.
+  - Die Lizenztexte aller eingebauten Laufzeitbibliotheken (Linux: musl)
+    liegen in misc/ und haengen am Release, NOTICE verweist darauf.
+  - Die Tests sind gegenueber v0.12.1 unveraendert.
+--------------------------------------------------------------------------------
 v0.12.1  -  Pruefluecken geschlossen
 --------------------------------------------------------------------------------
   - ProdCons/CCDCross: der Producer prueft das Wort, das er ueberschreibt.
