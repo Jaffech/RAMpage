@@ -59,7 +59,7 @@
  * user (see changelog) -- adjust this single spot on a version bump, the
  * rest of the program pulls it from here.
  * ---------------------------------------------------------------------- */
-#define RAMPAGE_VERSION "0.12.3"
+#define RAMPAGE_VERSION "0.12.4"
 
 /* Platform tag for the log/CSV header: a pooled error statistics set has to
  * be able to tell a native Windows run from a Linux one (and from a Wine
@@ -2288,13 +2288,18 @@ static const DiagEntry DIAGNOSIS[] = {
      * longest coherency path there (CCD -> IOD -> CCD). An error here with
      * the remaining FCLK tests clean points at the IOD share rather than at
      * the fabric clock in general.
-     * v0.9.3: VDDIO removed here -- it supplies the memory interface, not
-     * the fabric, and the path this test walks never touches DRAM. The two
-     * VDDG rails are what feeds the CCD and IOD fabric halves, so they take
-     * its place. */
+     * v0.9.3: the two VDDG rails added, they feed the CCD and IOD fabric
+     * halves.
+     * v0.12.4: DRAM timings added and VDDIO back in. It had been removed in
+     * v0.9.3 because this path "never touches DRAM", which is wrong: the
+     * producer flushes every slot right after the store, so each dirty line
+     * is written back to DRAM (UMC counters with emulated L3 domains on a
+     * 9800X3D: 459 million CAS reads/s and 448 million CAS writes/s, 61 %
+     * bus). The timings are those of ProdCons, which has the same access
+     * scheme; on a multi-CCD CPU they are not measured yet. */
     { "CCDCross",     "FCLK/IOD marginal - cross-CCD coherency path unstable",
-                       "",
-                       "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V",
+                       "tRP +2, tCL +2",
+                       "SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V, VDDIO +0.02V",
                        "FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO" },
     /* v0.12.0: renamed from FourActWindow. 567 million ACT/s at 16 threads,
      * 38 % of the bound from tRRD_S and tFAW: the activate window is never
@@ -2395,7 +2400,7 @@ static const DiagEntry DIAGNOSIS[] = {
     { "NTBurstFlushInv",  "IMC write-queue overflow under sustained write pressure (same load as WriteFlood)",
                        "tWR +6, tCCDL_WR2 +4",
                        "", "" },
-    { "RowHopping",     "Row activation rate too high - precharge/activate cycle between neighboring rows violated",
+    { "RowHopping",     "Row activate/precharge under 4K page writes and column-wise reads",
                        "tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8",
                        "VPP +0.02V", "Lower RAM temperature (airflow)" },
     /* v0.9.3: the old suggestion "Align sub-channel timings" was not
@@ -4091,24 +4096,31 @@ actburst_done:;
     return err;
 }
 
-/* --- 9. Row Cross ---------------------------------------------------------
- * Writes into row A, reads immediately from row B - maximizes row
- * activations (tRAS, tRC, tRRD). Rotates pattern and distances between
- * iterations. Especially effective with tight tRRD_S/tRRD_L timings.
+/* --- RowHopping (Row Cross until v0.10.7) --------------------------------
+ * Writes every second 4 KiB row of the window, flushes each one right after
+ * its write and then verifies them all column-wise. The activates (tRP,
+ * tRAS, tRCD, tRRD_L) come from the row writes, the write-backs and that
+ * verification, with all threads competing for the same banks.
  *
- * Three corrections in this version:
- *   - Distances are now even (2/4/6/8 instead of 1/2/4/8). The write loop
- *     runs in steps of two, so odd distances pointed at a row that was
- *     never written in this pass -- the precharge probe hit garbage instead
- *     of a defined pattern.
- *   - Write direction descending. With an ascending direction the probe row
- *     r+gap had not been written yet at the time of the probe; descending,
- *     the pattern of this pass is there, and the conflict pair therefore has
- *     a defined relation to each other.
- *   - Patterns rotate between solid pairs with row-wise inversion (worst
- *     case for tRP: after too short a precharge the bitlines are still
- *     biased towards the row activated last) and the previous address
- *     pattern, which covers pure addressing errors.
+ * A "row" here is DRAM_ROW = 4 KiB of addresses, not a DRAM row: on the
+ * measured AM5 mapping its 64 lines are spread over eight banks, eight
+ * lines each.
+ *
+ * Patterns rotate between solid pairs with row-wise inversion (worst case
+ * for tRP: after too short a precharge the bitlines are still biased
+ * towards the row activated last) and an address pattern, which covers pure
+ * addressing errors.
+ *
+ * v0.12.4: the read probe is gone. After each row write the first line of
+ * the row 2/4/6/8 rows further up was meant to be read, to force a
+ * precharge. The pointer was not volatile, so the compiler dropped the load
+ * (checked in the binaries of v0.12.0 to v0.12.3). Do not bring it back:
+ *   - With a real load nothing changes on the bus (300 vs 289 million
+ *     ACT/s, 16 threads). On the measured AM5 mapping the four distances
+ *     practically always land in another bank.
+ *   - The probed line would stay in the cache and the verification would
+ *     check it there instead of in DRAM, line 0 of nearly every row. Since
+ *     v0.12.1 no flush of the whole window evicts it any more.
  * ---------------------------------------------------------------------- */
 
 /* phase 0-2: solid patterns, inverted depending on row parity -> adjacent
@@ -4131,8 +4143,8 @@ static inline uint64_t rowhopping_word(uint64_t seed, size_t r, size_t i,
 /* Which rows an iteration writes: 0 = even, 1 = odd. v0.12.1 (review of
  * tests 20-24, point 72): up to 0.12.0 only even rows were ever written and
  * verified, half of every window went unchecked. The parity holds for 16
- * iterations (all 4 x 4 combinations of distance and pattern) and starts
- * the other way round in every second pass. */
+ * iterations (all four patterns, four iterations each) and starts the other
+ * way round in every second pass. */
 static inline size_t rowhopping_parity(uint64_t iter, int pass)
 {
     return (size_t)(((iter >> 4) + (uint64_t)pass) & 1);
@@ -4159,64 +4171,50 @@ static uint64_t test_rowhopping(ThreadCtx *ctx)
             wbuf = ctx->buf + win_off;
             p    = (uint64_t *)wbuf;
         }
-        /* Choose distances: 2, 4, 6, 8 rows between write and read row.
-         * Even values so that r+gap is a written row as well (the loop
-         * advances in steps of two). */
         size_t par = rowhopping_parity(iter, ctx->pass);
-        size_t gap = (size_t[]){2, 4, 6, 8}[iter % 4];
-        if (gap + par + 1 > rows) gap = 2;   /* rows >= 4 */
 
         uint64_t seed = ctx->seed ^ (iter * 0xFEDCBA9876543210ULL);
         uint64_t bytes_iter = 0;
-        /* Not iter % 4: otherwise the pattern would be tied firmly to the
-         * distance and there would be only 4 instead of 16 combinations. */
         int      phase = (int)((iter / 4) & 3);
 
         /* Rows are counted from row `par` of the window on, so r stays even
          * and the pattern functions are unchanged. Largest even start index
-         * with par + r + gap < rows. */
+         * with par + r < rows (rows >= 4). Up to v0.12.3 the distance of the
+         * read probe was subtracted as well, which left the last rows of
+         * every window unwritten and unchecked. */
         uint64_t *pp = p + par * words_per_row;
-        size_t r_max = rows - par - gap - 1;
+        size_t r_max = rows - par - 1;
         r_max -= (r_max & 1);
 
-        /* Phase 1: write every second row, immediately read the row at
-         * distance `gap` (1/2/4/8, rotating per iteration)
-         * -> forces the IMC into frequent row precharge/activate cycles */
-        /* Descending (rr counts up, r counts down) -- size_t-safe, without
+        /* Phase 1: write every second row and flush it right away.
+         * Descending (rr counts up, r counts down) -- size_t-safe, without
          * an underflow at the lower end. */
         for (size_t rr = 0; rr <= r_max && !g_stop; rr += 2) {
             size_t r = r_max - rr;
             /* C-11: mid-loop deadline check (pattern as in test_rowhammer) -
-             * already substantial work per row (full row write + precharge
-             * probe), hence unmasked as in the model. */
+             * already substantial work per row (full row write + flush),
+             * hence unmasked as in the model. */
             if (ctx->use_deadline && deadline_passed(&ctx->deadline)) {
                 __atomic_fetch_add(&g_bytes_done, bytes_iter, __ATOMIC_RELAXED);
                 goto rowhopping_done;
             }
-            uint64_t *wr = pp + r       * words_per_row;
-            uint64_t *rd = pp + (r+gap) * words_per_row;
+            uint64_t *wr = pp + r * words_per_row;
 
             /* Write row r */
             for (size_t i = 0; i < words_per_row; i++)
                 wr[i] = rowhopping_word(seed, r, i, phase);
             _mm_mfence();
-            /* Evict the write row as well: without this the 4 KiB stay in the
-             * cache, the row is never really closed and the following access
-             * to rd produces no precharge cycle. */
+            /* Write the row back to DRAM right away: without this the 4 KiB
+             * stay in the cache and the verification below reads them
+             * there. Ends with an mfence. */
             flush_buffer((const uint8_t *)wr, DRAM_ROW);
 
-            /* Immediately activate different row (forces precharge of r) */
-            _mm_clflush((void*)rd);
-            _mm_mfence();
-            (void)rd[0];
-            _mm_mfence();
-
-            bytes_iter += DRAM_ROW + 8; /* row write + 8-byte precharge probe */
+            bytes_iter += DRAM_ROW; /* row write */
         }
         /* v0.12.1 (review of tests 20-24, point 71): no flush of the whole
          * window here any more. Every row checked below was flushed right
-         * after its write, the probe line as well, so the verification
-         * reads DRAM without it; the second pass over 64 MiB of clflush
+         * after its write and not read since, so the verification reads
+         * DRAM without it; the second pass over 64 MiB of clflush
          * took 16 % of the time (prototype: +21 % iterations, bus 48 ->
          * 60 %). */
         _mm_mfence();
@@ -4226,8 +4224,8 @@ static uint64_t test_rowhopping(ThreadCtx *ctx)
          * Same rationale as in FullRowConflict: reading row-wise sequentially,
          * only 1 out of 64 cache lines read followed an activate, the rest
          * were prefetch-covered row hits. A transient tRCD read error thus
-         * had only 1/64 of the opportunities. In column order every access
-         * is a row miss, at an unchanged read volume. */
+         * had only 1/64 of the opportunities. In column order far more
+         * reads follow an activate, at an unchanged read volume. */
         {
             static const size_t LINES_PER_ROW = DRAM_ROW / CACHE_LINE;
             static const size_t CL_WORDS      = CACHE_LINE / sizeof(uint64_t);
@@ -6031,9 +6029,10 @@ static uint64_t test_rmwstorm(ThreadCtx *ctx)
  *     bank-parallel (ascending scan over many pages): a bank is only
  *     touched again once all the others have had their turn, which is
  *     wrong for tRP/tRAS/tRC.
- *   - FullRowConflict/RowHopping/Hammer assume the bank conflict via a guessed
+ *   - FullRowConflict/Hammer assume the bank conflict via a guessed
  *     address distance (see the bankset_discover() comment for why that does
- *     not hold) and additionally write full 4 KiB rows -- 64 cache lines run
+ *     not hold), RowHopping aims at none. FullRowConflict and RowHopping
+ *     additionally write full 4 KiB rows -- 64 cache lines run
  *     over the bus per activation, so the conflict rate per unit of time
  *     stays low.
  * Here both are reversed: the address set is MEASURED instead of guessed,
@@ -8405,6 +8404,12 @@ static uint64_t test_prodcons(ThreadCtx *ctx)
  * could land -- every single transfer inevitably runs over IOD and Infinity
  * Fabric. That is the longest coherency path the hardware offers.
  *
+ * It is NOT a fabric-only test: the producer flushes every slot right after
+ * the store, so each dirty line is written back to DRAM and a consumer that
+ * comes later reads it from there (UMC counters with emulated L3 domains:
+ * 61 % bus, the same as ProdCons). A DRAM error can therefore show up here
+ * as well, see the entry in DIAGNOSIS[].
+ *
  * On single-domain CPUs (9800X3D, 5800X3D, 8700F) the test is structurally
  * impossible and reports SKIP via ccdcross_avail() before threads start --
  * it does NOT silently degenerate into ProdCons there, otherwise the result
@@ -9289,12 +9294,12 @@ static const struct {
      * Since v0.9.0 that preset is an explicit list -- 0-4, 6-10, 12-14 plus
      * WriteFlood (21) and BidirectFabric (26), see QD_ORDER[] in case 1 of
      * preset_apply(). Neither ProdCons nor SameBankCycle is part of it. ===== */
-    { "CCDCross",        "Cross-CCD coherency storm — IOD/Fabric only (multi-CCD)",         test_ccdcross,        ccdcross_avail },
+    { "CCDCross",        "Cross-CCD coherency storm — IOD/Fabric + DRAM (multi-CCD)",       test_ccdcross,        ccdcross_avail },
     /* --- Midfield --- */
     { "FullRowConflict", "Paired 4K rows, inverse patterns, rotating row offset",            test_fullrowconflict, NULL },
     { "RandomData",      "Pseudo-random data (new seed each iter)",                         test_randomdata,      NULL },
     { "PMICLoadStep",    "Duty-cycled load transients — PMIC/VRM droop (1–20 kHz sweep)",   test_pmicloadstep,    NULL },
-    { "RowHopping",      "Cross-row activate stress (tRAS / tRC / tRRD)",                   test_rowhopping,      NULL },
+    { "RowHopping",      "4K rows, flushed at once + read back column-wise (tRAS / tRC)",   test_rowhopping,      NULL },
     { "WriteFlood",      "NT-store write-queue flood (tWR stress)",                         test_writeflood,      NULL },
     { "FabricFlood",     "Parallel random CL-requests — Infinity Fabric flood",             test_fabricflood,     NULL },
     /* --- Measured weak, but the only access to their mechanism:

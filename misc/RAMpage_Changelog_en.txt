@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.4  -  Corrected test descriptions
+--------------------------------------------------------------------------------
+  - RowHopping: read probe removed, the compiler had dropped its load from
+    the binaries anyway. With a real load nothing changes on the bus (300 vs
+    289 million activates/s), and the probed line would then be verified in
+    the cache instead of in DRAM.
+  - RowHopping: the last rows of every window are written and verified as
+    well, the distance of the probe used to leave them out.
+  - RowHopping: description and diagnosis name what the test does, the
+    suggested values are unchanged.
+  - CCDCross: description corrected, the test does reach DRAM (every slot is
+    flushed after the store). The diagnosis now also names tRP +2, tCL +2
+    (as in ProdCons) and VDDIO +0.02V.
+--------------------------------------------------------------------------------
 v0.12.3  -  Command line
 --------------------------------------------------------------------------------
   - Command line options start a single run right away, without the menu

@@ -132,7 +132,7 @@ failure mechanism ([details](misc/Details.md#test-order-and-presets)).
 | 17 | FullRowConflict | Pairs of 4K rows with inverse patterns, row offset moves on every 16 iterations — on the measured AM5 mapping the pairs do not land in the same bank |
 | 18 | RandomData      | Pseudo-random data patterns, new seed every iteration |
 | 19 | PMICLoadStep    | Duty-cycled load transients (1–20 kHz sweep) — voltage droop when the regulator cannot follow |
-| 20 | RowHopping      | Cross-row activations — stresses tRAS, tRC, tRRD_S/tRRD_L |
+| 20 | RowHopping      | 4K rows, flushed at once and read back column-wise — stresses tRAS, tRC, tRRD_L |
 | 21 | WriteFlood      | NT-store write-queue flood — tWR under maximum write pressure |
 | 22 | FabricFlood     | Parallel random cache-line requests — Infinity Fabric flood (FCLK) |
 | 23 | ActBurst        | Maximum activate/precharge rate on a MEASURED bank, plus verification of the cells in that bank |

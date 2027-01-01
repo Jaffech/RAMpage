@@ -3,6 +3,20 @@
 ================================================================================
 
 --------------------------------------------------------------------------------
+v0.12.4  -  Testbeschreibungen berichtigt
+--------------------------------------------------------------------------------
+  - RowHopping: Lese-Sonde entfernt, ihr Load fehlte in den Binaries ohnehin
+    (vom Compiler gestrichen). Mit echtem Load aendert sich am Bus nichts
+    (300 statt 289 Mio. Activates/s), und die gelesene Line wuerde danach im
+    Cache statt im DRAM geprueft.
+  - RowHopping: auch die letzten Rows jedes Fensters werden geschrieben und
+    geprueft, der Abstand der Sonde liess sie bisher aus.
+  - RowHopping: Beschreibung und Diagnose nennen, was der Test tut, die
+    empfohlenen Werte bleiben gleich.
+  - CCDCross: Beschreibung berichtigt, der Test erreicht den DRAM (jeder Slot
+    wird nach dem Store geflusht). Die Diagnose nennt jetzt auch tRP +2,
+    tCL +2 (wie bei ProdCons) und VDDIO +0.02V.
+--------------------------------------------------------------------------------
 v0.12.3  -  Kommandozeile
 --------------------------------------------------------------------------------
   - Optionen auf der Kommandozeile starten sofort einen einzelnen Lauf ohne

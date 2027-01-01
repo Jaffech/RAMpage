@@ -138,7 +138,7 @@ seinen Fehlermechanismus abdeckt ([Details](Details_de.md#testreihenfolge-und-pr
 | 17 | FullRowConflict | Paare aus 4K-Rows mit inversen Mustern, der Row-Versatz wandert alle 16 Iterationen — auf dem gemessenen AM5-Mapping liegen die Paare nicht in derselben Bank |
 | 18 | RandomData      | Pseudo-zufällige Datenmuster, neuer Seed jede Iteration |
 | 19 | PMICLoadStep    | Getaktete Lastsprünge (1–20 kHz Sweep) — Spannungseinbruch, wenn der Regler nicht folgen kann |
-| 20 | RowHopping      | Cross-Row-Aktivierungen — stresst tRAS, tRC, tRRD_S/tRRD_L |
+| 20 | RowHopping      | 4K-Rows, sofort geflusht und spaltenweise zurückgelesen — stresst tRAS, tRC, tRRD_L |
 | 21 | WriteFlood      | NT-Store Write-Queue-Flood — tWR unter maximalem Schreibdruck |
 | 22 | FabricFlood     | Parallele zufällige Cache-Line-Requests — Infinity Fabric Flood (FCLK) |
 | 23 | ActBurst        | Maximale Activate-/Precharge-Rate auf einer GEMESSENEN Bank, plus Verifikation der Zellen dieser Bank |

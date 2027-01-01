@@ -263,11 +263,11 @@ Exit codes: `0` – all tests passed, `2` – errors found (RAM or FCLK unstable
 | 13 | FalseShare      | FCLK marginal — retry capacity exceeded | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 14 | HotRetain       | Retention at full heat — tREFI too long for the weakest cells | tREFI -5000, tRFC +15 | VDD +0.02V | Lower RAM temperature (airflow) |
 | 15 | ProdCons        | FCLK marginal — Fabric unstable/in error correction | tRP +2, tCL +2 | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
-| 16 | CCDCross        | FCLK/IOD marginal — cross-CCD coherency path unstable | - | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO |
+| 16 | CCDCross        | FCLK/IOD marginal — cross-CCD coherency path unstable | tRP +2, tCL +2 | SoC Voltage +/-0.02V, VDDG_CCD/VDDG_IOD +0.02V, VDDIO +0.02V | FCLK -33 MHz; check UCLK=MCLK coupling; reduce PBO/CO |
 | 17 | FullRowConflict | Data corruption in paired 4K pages with inverse patterns | tRP/tRAS +1 and tRC +1/2 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 18 | RandomData      | General data corruption, broad timing spectrum | Loosen primary timings and retest individual tests | Slightly raise VDD/VDDQ | - |
 | 19 | PMICLoadStep    | Voltage droop under load transients — regulator cannot follow | - | VDD/VDDQ +0.02V | Raise VDDIO slightly; note the PMIC voltage lock on some kits |
-| 20 | RowHopping      | Row activation rate too high — precharge/activate cycle between neighboring rows violated | tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
+| 20 | RowHopping      | Row activate/precharge under 4K page writes and column-wise reads | tRAS/tRC +1, tRRD_L +2, last tRRD_S +2 / tFAW +8 | VPP +0.02V | Lower RAM temperature (airflow) |
 | 21 | WriteFlood      | IMC write-queue overflow under sustained write pressure | tWR +6, tCCDL_WR2 +4 | - | Resistances: ProcDqDs / RttWr |
 | 22 | FabricFlood     | FCLK marginal — Fabric unstable/in error correction | - | SoC Voltage +/-0.02V | FCLK -33 MHz; reduce PBO/CO |
 | 23 | ActBurst        | Row cycle marginal in one bank — sense amp/charge restore under maximum activate rate (the log names ActBurstAgg for the two hammered lines: row cycle marginal on the hammered rows themselves, restore/precharge cut short) | tRP +2, tRAS +2, tRC +2 | Slightly raise VPP/VDD | Lower RAM temperature (airflow) |
